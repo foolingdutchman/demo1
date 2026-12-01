@@ -45,6 +45,7 @@ async function initOrderDocumentsPage() {
 	let currentDocuments = [];
 	let currentRelatedDocuments = [];
 	let currentWaybills = [];
+	let waybillEditors = new Map();
 	let pollingTimer = null;
 	let pollingInFlight = false;
 	let analysisGeneration = 0;
@@ -59,6 +60,10 @@ async function initOrderDocumentsPage() {
 		relatedDocuments = [],
 		waybills = [],
 	) {
+		const scrollPositions = new Map(
+			[...waybillEditors].map(([number, editor]) => [number, editor.scrollLeft]),
+		);
+		waybillEditors = new Map();
 		currentHasIntermediary = hasIntermediary;
 		currentDocuments = documents;
 		currentRelatedDocuments = relatedDocuments;
@@ -100,6 +105,12 @@ async function initOrderDocumentsPage() {
 					uploadedAt.className = "meta";
 					uploadedAt.textContent = `${App.t("site.uploaded_at")}: ${file.created_at || "—"}`;
 					item.append(summary, uploadedAt);
+					if (file.analysis?.coo_parser) {
+						const warning = document.createElement("div");
+						warning.className = "notice";
+						warning.textContent = App.t("order.document.coo_review_warning");
+						item.append(warning);
+					}
 					if (file.analysis_status === "failed") {
 						const warning = document.createElement("div");
 						warning.className = "notice";
@@ -229,6 +240,16 @@ async function initOrderDocumentsPage() {
 						}
 					});
 					fileRow.append(fileName);
+					if (file.analysis?.coo_parser) {
+						const review = document.createElement("button");
+						review.type = "button";
+						review.className = "secondary";
+						review.textContent = App.t("order.document.coo_review");
+						review.addEventListener("click", () => {
+							if (!reviewOpen) showReviewDialog(file);
+						});
+						fileRow.append(review);
+					}
 					if (file.analysis_status === "failed") {
 						const retry = document.createElement("button");
 						retry.type = "button";
@@ -321,6 +342,7 @@ async function initOrderDocumentsPage() {
 			for (const waybill of waybills) {
 				const wrapper = document.createElement("div");
 				wrapper.className = "waybill-editor";
+				waybillEditors.set(waybill.BL_NUMBER, wrapper);
 				const sourceIds = waybill.related_document_ids || [waybill.related_document_id];
 				const sources = relatedDocuments.filter((document) => sourceIds.includes(document.id));
 				const caption = document.createElement("div");
@@ -348,6 +370,7 @@ async function initOrderDocumentsPage() {
 				const actionCell = document.createElement("td");
 
 				function renderRow() {
+					const scrollLeft = wrapper.scrollLeft;
 					displayRow.replaceChildren();
 					for (const [field] of [
 						...WAYBILL_METADATA_FIELDS,
@@ -393,9 +416,11 @@ async function initOrderDocumentsPage() {
 						documentButton("packing-lists", "waybill.create_packing", "waybill.packing_generating", "waybill.packing_generated"),
 					);
 					displayRow.append(actionCell);
+					wrapper.scrollLeft = scrollLeft;
 				}
 
 				function renderEditRow() {
+					const scrollLeft = wrapper.scrollLeft;
 					displayRow.replaceChildren();
 					inputs.clear();
 					for (const [field] of WAYBILL_METADATA_FIELDS) {
@@ -427,6 +452,7 @@ async function initOrderDocumentsPage() {
 						cancel.disabled = true;
 						App.setNotice("");
 						try {
+							const previousNumber = waybill.BL_NUMBER;
 							const result = await App.api(
 								`/api/orders/${id}/waybills/${encodeURIComponent(waybill.BL_NUMBER)}`,
 								{
@@ -438,6 +464,10 @@ async function initOrderDocumentsPage() {
 								},
 							);
 							Object.assign(waybill, result.waybill || {});
+							if (waybillEditors.get(previousNumber) === wrapper) {
+								waybillEditors.delete(previousNumber);
+								waybillEditors.set(waybill.BL_NUMBER, wrapper);
+							}
 							status.textContent = App.t("waybill.saved");
 							renderRow();
 						} catch (error) {
@@ -449,6 +479,7 @@ async function initOrderDocumentsPage() {
 					actions.append(confirm, cancel);
 					actionCell.replaceChildren(actions);
 					displayRow.append(actionCell);
+					wrapper.scrollLeft = scrollLeft;
 				}
 
 				tbody.append(displayRow);
@@ -458,6 +489,9 @@ async function initOrderDocumentsPage() {
 				section.append(wrapper);
 			}
 			list.append(section);
+			for (const [number, editor] of waybillEditors) {
+				if (scrollPositions.has(number)) editor.scrollLeft = scrollPositions.get(number);
+			}
 		}
 	}
 
@@ -500,6 +534,18 @@ async function initOrderDocumentsPage() {
 		recognized.rows = 2;
 		recognized.value = file.recognized_text || file.analysis?.text || "";
 		textLabel.append(recognized);
+		let cooDetails;
+		if (file.analysis?.coo_parser) {
+			cooDetails = document.createElement("label");
+			cooDetails.className = "review-field";
+			cooDetails.textContent = App.t("order.document.coo_fields");
+			const details = document.createElement("textarea");
+			details.readOnly = true;
+			details.rows = 12;
+			details.value = JSON.stringify(file.analysis.coo_parser, (key, value) =>
+				["raw_ocr_by_region", "ocr_items_by_region"].includes(key) ? undefined : value, 2);
+			cooDetails.append(details);
+		}
 		const actions = document.createElement("div");
 		actions.className = "app-dialog-actions";
 		const cancel = document.createElement("button");
@@ -533,7 +579,9 @@ async function initOrderDocumentsPage() {
 			}
 		});
 		actions.append(cancel, save);
-		dialog.append(title, summaryLabel, textLabel, actions);
+		dialog.append(title, summaryLabel, textLabel);
+		if (cooDetails) dialog.append(cooDetails);
+		dialog.append(actions);
 		overlay.append(dialog);
 		document.body.append(overlay);
 	}
@@ -565,7 +613,11 @@ async function initOrderDocumentsPage() {
 						(current) => current.id === file.id && current.analysis_status === "failed",
 					),
 			);
-			render(data.documents, data.has_intermediary, files, data.waybills || []);
+			const waybills = data.waybills || [];
+			if (JSON.stringify([data.documents, Boolean(data.has_intermediary), files, waybills])
+				!== JSON.stringify([currentDocuments, currentHasIntermediary, currentRelatedDocuments, currentWaybills])) {
+				render(data.documents, data.has_intermediary, files, waybills);
+			}
 			reviewQueue.push(...newlyCompleted);
 			if (newlyFailed.length) {
 				document.getElementById("document-analysis-loading")?.remove();

@@ -31,6 +31,66 @@ test("waybill detail table scrolls horizontally instead of wrapping fields", () 
 	);
 });
 
+test("waybill scrolling survives polling, reordering and bill number edits", async () => {
+	const elements = new Map();
+	const document = {
+		body: element(), documentElement: { lang: "en" }, addEventListener() {},
+		createElement: element,
+		getElementById(id) {
+			if (!elements.has(id)) elements.set(id, element());
+			return elements.get(id);
+		},
+	};
+	let tick;
+	let waybills = [{ BL_NUMBER: "BL-1" }, { BL_NUMBER: "BL-2" }];
+	let related = [{ id: 1, filename: "pending.pdf", analysis_status: "pending" }];
+	const context = vm.createContext({
+		document, window: { document, location: { href: "" } },
+		location: { search: "?id=5" }, URLSearchParams,
+		setInterval(callback) { tick = callback; return 1; }, clearInterval() {},
+		App: {
+			t(key) { return key; }, setNotice() {},
+			async api(path, options = {}) {
+				if (options.method === "PATCH") {
+					waybills = waybills.map((bill) => bill.BL_NUMBER === "BL-1"
+						? { BL_NUMBER: "BL-NEW" } : bill);
+					return { waybill: { BL_NUMBER: "BL-NEW" } };
+				}
+				return {
+					documents: [], has_intermediary: false,
+					related_documents: related, waybills,
+				};
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext(docs, context);
+	vm.runInContext("initAuthenticatedPage = async () => true", context);
+	await vm.runInContext("initOrderDocumentsPage()", context);
+	const editors = () => elements.get("order-docs-list").children.at(-1).children.slice(1);
+	let [first, second] = editors();
+	first.scrollLeft = 850;
+	second.scrollLeft = 430;
+	await tick();
+	assert.equal(editors()[0], first);
+	assert.equal(editors()[1], second);
+
+	waybills = [waybills[1], waybills[0]];
+	related = [{ ...related[0], summary: "updated" }];
+	await tick();
+	[first, second] = editors();
+	assert.equal(first.scrollLeft, 430);
+	assert.equal(second.scrollLeft, 850);
+	const row = second.children[1].children[1].children[0];
+	row.children[21].children[0].events.click();
+	assert.equal(second.scrollLeft, 850);
+	await row.children[21].children[0].children[0].events.click();
+	assert.equal(second.scrollLeft, 850);
+	related = [{ ...related[0], summary: "updated again" }];
+	await tick();
+	assert.equal(editors()[1].scrollLeft, 850);
+});
+
 test("waybill invoice button saves the selected bill and reloads documents", async () => {
 	const elements = new Map();
 	const document = {
@@ -130,6 +190,50 @@ test("waybill packing list button saves and reloads the selected bill", async ()
 	assert.equal(elements.get("order-docs-status").textContent, "waybill.packing_generated");
 	assert.equal(elements.get("order-docs-list").children[1].children[2]
 		.children[0].children[0].children[0].textContent, "packing.pdf");
+});
+
+test("origin certificate results remain available for review", async () => {
+	const elements = new Map();
+	const document = {
+		body: element(), documentElement: { lang: "en" }, addEventListener() {},
+		createElement: element,
+		getElementById(id) {
+			if (!elements.has(id)) elements.set(id, element());
+			return elements.get(id);
+		},
+	};
+	const context = vm.createContext({
+		document, window: { document, location: { href: "" } },
+		location: { search: "?id=5" }, URLSearchParams,
+		App: {
+			t(key) { return key; }, setNotice() {},
+			async api() {
+				return {
+					documents: [], waybills: [],
+					related_documents: [{
+						id: 8, filename: "coo.pdf", analysis_status: "complete",
+						analysis: { coo_parser: {
+							conflicting_fields: ["BL_NUMBER"],
+							pages: [{ certificate: { certificate_no: "COO-123" }, ocr_items_by_region: { hidden: true } }],
+						} },
+					}],
+				};
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext(docs, context);
+	vm.runInContext("initAuthenticatedPage = async () => true", context);
+	await vm.runInContext("initOrderDocumentsPage()", context);
+	const related = elements.get("order-docs-list").children[1];
+	assert.equal(related.children[1].children[0].children[2].textContent, "order.document.coo_review_warning");
+	const button = related.children[2].children[0].children[0].children[1];
+	assert.equal(button.textContent, "order.document.coo_review");
+	button.events.click();
+	const dialog = document.body.children[0].children[0];
+	assert.match(dialog.children[3].children[0].value, /COO-123/);
+	assert.match(dialog.children[3].children[0].value, /BL_NUMBER/);
+	assert.doesNotMatch(dialog.children[3].children[0].value, /ocr_items_by_region/);
 });
 
 test("background recognition closes the loading dialog on failure and retains completed reviews", async () => {

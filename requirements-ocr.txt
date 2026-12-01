@@ -1,3 +1,6 @@
 paddlepaddle==3.2.2
 paddleocr>=3.7,<4
 numpy>=1.24,<2.4
+opencv-contrib-python>=4.10,<5
+pypdfium2>=4,<6
+openpyxl>=3.1,<4

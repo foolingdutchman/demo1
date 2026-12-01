@@ -31,7 +31,7 @@ def build_image_analysis(locale: str) -> dict[str, str]:
 	}
 
 
-def extract_document_ocr_text(document_bytes, extension):
+def _run_document_ocr(document_bytes, extension, coo=False):
 	workspace = Path(__file__).resolve().parent
 	python = workspace / ".venv-ocr" / "Scripts" / "python.exe"
 	worker = workspace / "paddleocr_worker.py"
@@ -43,10 +43,13 @@ def extract_document_ocr_text(document_bytes, extension):
 		input_path = Path(temp_dir) / f"document{extension}"
 		output_path = Path(temp_dir) / "result.json"
 		input_path.write_bytes(document_bytes)
+		command = [str(python), str(worker), str(input_path), str(output_path)]
+		if coo:
+			command.append("--coo")
 		result = subprocess.run(
-			[str(python), str(worker), str(input_path), str(output_path)],
+			command,
 			capture_output=True,
-			timeout=300,
+			timeout=900 if coo else 300,
 			check=False,
 			env={**os.environ, "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True"},
 		)
@@ -56,7 +59,16 @@ def extract_document_ocr_text(document_bytes, extension):
 			).strip()
 			raise RuntimeError(stderr or "PaddleOCR failed")
 		parsed = json.loads(output_path.read_text(encoding="utf-8"))
+	return parsed
+
+
+def extract_document_ocr_text(document_bytes, extension):
+	parsed = _run_document_ocr(document_bytes, extension)
 	return str(parsed.get("text") or "")
+
+
+def extract_coo_document(document_bytes, extension):
+	return _run_document_ocr(document_bytes, extension, coo=True)
 
 
 def extract_image_text(image_bytes, extension):
@@ -78,6 +90,11 @@ def analyze_image_shipping_document(filename, image_bytes, locale):
 	if not text.strip():
 		raise RuntimeError("OCR returned no text")
 	analysis = analyze_shipping_document_text(text)
+	if analysis["category"] == "certificate_of_origin":
+		from pdf_analysis import enrich_origin_certificate
+		analysis = enrich_origin_certificate(
+			analysis, extract_coo_document(image_bytes, extension)
+		)
 	analysis.update({
 		"source": "image",
 		"status": "recognized" if analysis["matched"] else "unrecognized",

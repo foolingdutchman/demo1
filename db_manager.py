@@ -966,6 +966,13 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
     if existing and existing[0] != order_id:
         analysis["waybill_error"] = "bl_number_conflict"
         return
+    linked = connection.execute(
+        "SELECT BL_NUMBER FROM waybill_documents WHERE related_document_id = ?",
+        (document_id,),
+    ).fetchone()
+    if category == "certificate_of_origin" and linked and linked[0] != number:
+        analysis["waybill_error"] = "bl_number_conflict"
+        return
     order = connection.execute(
         "SELECT product, origin FROM orders WHERE id = ? AND user_id = ?",
         (order_id, user_id),
@@ -1340,12 +1347,31 @@ def delete_order_related_document(user_id, order_id, document_id):
 def get_order_related_document_bytes(user_id, order_id, document_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
         return connection.execute(
-            """SELECT filename, content_type, content
+            """SELECT filename, content_type, content, category
                FROM order_related_documents
                WHERE id = ? AND user_id = ? AND order_id = ?
                  AND analysis_status = 'pending'""",
             (document_id, user_id, order_id),
         ).fetchone()
+
+
+def prepare_origin_certificate_reanalysis():
+    migration = "coo_parser_reanalysis_v1"
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if not connection.execute(
+            "SELECT 1 FROM data_migrations WHERE name = ?", (migration,)
+        ).fetchone():
+            connection.execute(
+                """UPDATE order_related_documents SET analysis_status = 'pending'
+                   WHERE category = 'certificate_of_origin'
+                     AND analysis_status IN ('complete', 'failed')"""
+            )
+            connection.execute("INSERT INTO data_migrations (name) VALUES (?)", (migration,))
+        return connection.execute(
+            """SELECT user_id, order_id, id FROM order_related_documents
+               WHERE analysis_status = 'pending' ORDER BY id"""
+        ).fetchall()
 
 
 def get_order_related_document(user_id, order_id, document_id):

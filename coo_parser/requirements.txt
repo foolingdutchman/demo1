@@ -1,0 +1,63 @@
+# COO Extraction Skill — Python implementation
+
+## What it does
+- Reads a scanned COO PDF or image.
+- Renders PDF pages at configurable DPI.
+- Applies light image enhancement.
+- OCRs separate layout regions for the supplied Sudan COO format.
+- OCRs the goods table by approximate column regions.
+- Extracts key fields conservatively.
+- Saves structured JSON and an Excel review workbook.
+- Saves region crops when `--debug-regions` is enabled.
+
+## Quick start (Windows PowerShell)
+
+```powershell
+cd coo_extraction_skill
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+Install PaddlePaddle compatible with your machine, then run:
+
+```powershell
+python -m coo_skill.cli "C:\path\to\certificate.pdf" --out output --debug-regions
+```
+
+## Expected output
+```text
+output/
+  coo_result.json
+  coo_result.xlsx
+  regions/
+    certificate_header.png
+    exporter.png
+    ...
+```
+
+## Calibrating the template
+Open the images in `output/regions/`. If text is clipped or a neighbouring column is included, adjust normalized coordinates in `coo_skill/templates.py`.
+
+For best results:
+1. Deskew/rotate the page before applying the template.
+2. Keep the full border and labels within each crop.
+3. Calibrate table column boundaries on at least 10 representative COO scans.
+4. Add a confidence threshold and human-review UI before using extracted values in trade documents.
+
+## Current scope
+This is a first working scaffold for a one-page Sudan COO template. It does not yet provide universal layout recognition, QR verification, stamp authentication, multi-page merging, or guaranteed table-cell reconstruction. The Excel output is a review worksheet, not a customs filing document.
+
+## API integration
+You can import the parser from FastAPI:
+```python
+from coo_skill.document import load_pages
+from coo_skill.ocr_engine import PaddleOCREngine
+from coo_skill.parser import parse_sudan_coo
+
+pages = load_pages(uploaded_file_path)
+engine = PaddleOCREngine(lang="en")
+result = parse_sudan_coo(pages[0], engine)
+```
+
+For production, instantiate the OCR engine once per worker process instead of once per request, and run OCR through a background task queue.

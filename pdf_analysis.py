@@ -4,6 +4,7 @@ from collections import Counter
 from io import BytesIO
 
 from i18n import translate
+from package_extraction import extract_package_pairs
 
 
 PDF_EXTENSIONS = {".pdf"}
@@ -219,6 +220,15 @@ def analyze_shipping_document_text(text):
             r"\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})"
         ),
     }
+    if category == "certificate_of_origin":
+        field_patterns["PACK_NUMBER"] = (
+            r"(?:NO\.?[ \t]+OF[ \t]+PACKAGES|PACKAGES?|BAGS?|BALES?)"
+            r"[ \t]*[:：]?[ \t]*([\d,]+)(?![\d,.])"
+        )
+        field_patterns["PACK_UNIT"] = (
+            r"(?:NO\.?[ \t]+OF[ \t]+PACKAGES|PACKAGES?)[ \t]*[:：]?[ \t]*[\d,]+[ \t]+"
+            r"(BAGS?|BALES?|PACKAGES?|PALLETS?|CASES?|CARTONS?)"
+        )
     for field, pattern in field_patterns.items():
         match = re.search(pattern, text or "", flags=re.IGNORECASE)
         if match:
@@ -269,6 +279,86 @@ def analyze_shipping_document_text(text):
     return analysis
 
 
+def enrich_origin_certificate(analysis, result):
+    pages = result.get("pages")
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("Certificate parser returned no pages")
+    mapping = {
+        "BL_NUMBER": ("transport", "bl_no"),
+        "certificate_number": ("certificate", "certificate_no"),
+        "COUNTRY_OF_ORIGIN": ("certificate", "country"),
+        "DEPARTURE_DATE": ("transport", "departure_date_raw"),
+        "VOYAGE_NUMBER": ("transport", "vessel"),
+        "PORT_OF_LOADING": ("transport", "port_of_loading"),
+        "PORT_OF_DISCHARGE": ("transport", "port_of_discharge"),
+        "COO_INOVICE_NUMBER": ("goods", "invoice_no"),
+        "COO_INVOICE_DATE": ("goods", "invoice_date_raw"),
+        "BL_NET_WEIGHT": ("goods", "net_weight_raw"),
+        "GROSS_WEIGHT": ("goods", "gross_weight_raw"),
+        "PACK_NUMBER": ("goods", "package_number"),
+        "PACK_UNIT": ("goods", "package_unit"),
+    }
+    candidates = {name: [] for name in mapping}
+    ambiguous_packages = False
+    for page in pages:
+        if not isinstance(page, dict) or page.get("document_type") != "CERTIFICATE_OF_ORIGIN":
+            raise ValueError("Invalid certificate parser result")
+        for field, (section, key) in mapping.items():
+            groups = page.get(section)
+            groups = groups if isinstance(groups, list) else [groups]
+            for group in groups:
+                if isinstance(group, dict):
+                    value = group.get(key)
+                    if isinstance(value, str) and value.strip():
+                        candidates[field].append(" ".join(value.split()))
+        goods_items = page.get("goods")
+        goods_items = goods_items if isinstance(goods_items, list) else [goods_items]
+        for goods in goods_items:
+            if not isinstance(goods, dict):
+                continue
+            description = goods.get("description_raw")
+            pairs = extract_package_pairs(description if isinstance(description, str) else "")
+            if len(pairs) > 1:
+                ambiguous_packages = True
+            elif len(pairs) == 1:
+                number, unit = next(iter(pairs))
+                candidates["PACK_NUMBER"].append(number)
+                candidates["PACK_UNIT"].append(unit)
+
+    fields = dict(analysis["fields"])
+    conflicts = []
+    for field, values in candidates.items():
+        existing = fields.get(field) or fields.get(field.lower())
+        values = ([existing] if existing else []) + values
+        if not values:
+            continue
+        normalized = {str(value).upper().replace(",", "").strip() for value in values}
+        if field == "PACK_UNIT":
+            normalized = {value.removesuffix("S") for value in normalized}
+        if len(normalized) > 1:
+            fields.pop(field, None)
+            fields.pop(field.lower(), None)
+            conflicts.append(field)
+        else:
+            fields[field] = existing if existing else values[-1]
+    if ambiguous_packages or any(field in conflicts for field in ("PACK_NUMBER", "PACK_UNIT")):
+        for field in ("PACK_NUMBER", "PACK_UNIT"):
+            fields.pop(field, None)
+            fields.pop(field.lower(), None)
+            conflicts.append(field)
+    if any(fields.get(field) for field in ("BL_NET_WEIGHT", "GROSS_WEIGHT")):
+        if fields.get("WEIGHT_UNIT") and fields["WEIGHT_UNIT"].upper() not in ("KG", "KGS"):
+            for field in ("BL_NET_WEIGHT", "GROSS_WEIGHT"):
+                if candidates[field]:
+                    fields.pop(field, None)
+                    conflicts.append(field)
+        elif any(candidates[field] for field in ("BL_NET_WEIGHT", "GROSS_WEIGHT")):
+            fields["WEIGHT_UNIT"] = "KGS"
+    analysis["fields"] = fields
+    analysis["coo_parser"] = {"pages": pages, "conflicting_fields": sorted(set(conflicts))}
+    return analysis
+
+
 def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
     page_count, text = extract_pdf_text(pdf_bytes, locale)
     needs_ocr = len(text.strip()) < 30
@@ -292,6 +382,11 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
         part for part in (text, ocr_text) if part.strip()
     ).strip()
     analysis = analyze_shipping_document_text(combined_text)
+    if analysis["category"] == "certificate_of_origin":
+        from image_analysis import extract_coo_document
+        analysis = enrich_origin_certificate(
+            analysis, extract_coo_document(pdf_bytes, ".pdf")
+        )
     analysis["source"] = "pdf"
     analysis["page_count"] = page_count
     analysis["text_source"] = "text_and_ocr" if text and ocr_text else (

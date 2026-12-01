@@ -20,6 +20,7 @@ import import_invoice
 import import_packinglist
 import order_manager
 import outcall_api
+import pdf_analysis
 import purchase_contract
 import quotation_manager
 import products_pricing
@@ -86,6 +87,54 @@ CORS_ORIGINS = {
 ANALYZING_RELATED_DOCUMENTS = set()
 ANALYZING_RELATED_DOCUMENTS_LOCK = threading.Lock()
 RELATED_DOCUMENT_ANALYSIS_SLOTS = threading.BoundedSemaphore(2)
+
+
+def analyze_related_document(user_id, order_id, document_id, locale):
+    failed = False
+    try:
+        with RELATED_DOCUMENT_ANALYSIS_SLOTS:
+            stored = db_manager.get_order_related_document_bytes(
+                user_id, order_id, document_id
+            )
+            if stored is None:
+                return
+            filename, _content_type, content, previous_category = stored
+            extension = Path(filename).suffix.lower()
+            if extension in PDF_EXTENSIONS:
+                analysis = analyze_pdf_shipping_document(content, locale)
+            else:
+                analysis = analyze_image_shipping_document(filename, content, locale)
+            if previous_category == "certificate_of_origin" and analysis["category"] != previous_category:
+                analysis.update({
+                    "category": previous_category, "category_label": previous_category,
+                    "fields": {}, "waybill": None, "matched": True,
+                })
+                if "status" in analysis:
+                    analysis["status"] = "recognized"
+                analysis = pdf_analysis.enrich_origin_certificate(
+                    analysis, image_analysis.extract_coo_document(content, extension)
+                )
+            db_manager.update_order_related_analysis(document_id, user_id, order_id, analysis)
+    except Exception:
+        failed = True
+        logging.exception("Could not analyze related document %s", document_id)
+    finally:
+        with ANALYZING_RELATED_DOCUMENTS_LOCK:
+            if failed:
+                try:
+                    db_manager.fail_order_related_analysis(document_id, user_id, order_id)
+                except db_manager.DatabaseError:
+                    logging.exception("Could not record analysis failure for document %s", document_id)
+            ANALYZING_RELATED_DOCUMENTS.discard(document_id)
+
+
+def resume_pending_document_analysis(documents, locale):
+    for user_id, order_id, document_id in documents:
+        with ANALYZING_RELATED_DOCUMENTS_LOCK:
+            if document_id in ANALYZING_RELATED_DOCUMENTS:
+                continue
+            ANALYZING_RELATED_DOCUMENTS.add(document_id)
+        analyze_related_document(user_id, order_id, document_id, locale)
 
 
 def build_preview(filename, upload_id, file_bytes, locale):
@@ -682,40 +731,7 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _analyze_related_document(
         self, user_id, order_id, document_id, locale
     ):
-        failed = False
-        try:
-            with RELATED_DOCUMENT_ANALYSIS_SLOTS:
-                stored = db_manager.get_order_related_document_bytes(
-                    user_id, order_id, document_id
-                )
-                if stored is None:
-                    return
-                filename, _content_type, content = stored
-                extension = Path(filename).suffix.lower()
-                if extension in PDF_EXTENSIONS:
-                    analysis = analyze_pdf_shipping_document(content, locale)
-                else:
-                    analysis = analyze_image_shipping_document(
-                        filename, content, locale
-                    )
-                db_manager.update_order_related_analysis(
-                    document_id, user_id, order_id, analysis
-                )
-        except Exception:
-            failed = True
-            logging.exception(
-                "Could not analyze related document %s", document_id
-            )
-        finally:
-            with ANALYZING_RELATED_DOCUMENTS_LOCK:
-                if failed:
-                    try:
-                        db_manager.fail_order_related_analysis(document_id, user_id, order_id)
-                    except db_manager.DatabaseError:
-                        logging.exception(
-                            "Could not record analysis failure for document %s", document_id
-                        )
-                ANALYZING_RELATED_DOCUMENTS.discard(document_id)
+        analyze_related_document(user_id, order_id, document_id, locale)
 
     def _queue_pending_document_analysis(
         self, user_id, order_id, documents, locale
@@ -1577,9 +1593,15 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 def main():
     db_manager.initialize_database()
+    pending = db_manager.prepare_origin_certificate_reanalysis()
     address = (SERVER_HOST, SERVER_PORT)
     server = HTTPServer(address, ApiHandler)
     console_locale = get_locale(os.environ.get("LANG", ""))
+    if pending:
+        threading.Thread(
+            target=resume_pending_document_analysis,
+            args=(pending, console_locale), daemon=True,
+        ).start()
     print(translate(console_locale, "server.started", url=f"http://{address[0]}:{address[1]}"))
     try:
         server.serve_forever()

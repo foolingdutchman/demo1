@@ -10,8 +10,8 @@ from paddleocr import PaddleOCR
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit("Usage: paddleocr_worker.py IMAGE OUTPUT")
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--coo"):
+        raise SystemExit("Usage: paddleocr_worker.py IMAGE OUTPUT [--coo]")
     source_path = Path(sys.argv[1])
     output_path = Path(sys.argv[2])
     ocr = PaddleOCR(
@@ -20,6 +20,25 @@ def main():
         use_doc_unwarping=False,
         use_textline_orientation=False,
     )
+    if len(sys.argv) == 4:
+        from coo_parser import parse_sudan_coo
+        from coo_parser.parser import load_pages
+        from coo_parser.templates import PaddleOCREngine
+
+        pages = load_pages(str(source_path))
+        engine = PaddleOCREngine(engine=ocr)
+        results = [parse_sudan_coo(page, engine) for page in pages]
+        if not any(
+            text.strip()
+            for result in results
+            for text in result["raw_ocr_by_region"].values()
+        ):
+            raise RuntimeError("Certificate OCR returned no text")
+        output_path.write_text(
+            json.dumps({"pages": results}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return
     text_lines = []
     if source_path.suffix.lower() == ".pdf":
         import pypdfium2 as pdfium

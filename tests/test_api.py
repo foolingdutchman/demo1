@@ -26,6 +26,7 @@ import pdf_analysis
 import pandas as pd
 from openpyxl import Workbook
 from pypdf import PdfReader
+from tests.test_coo_integration import certificate_result
 
 
 class ApiIntegrationTests(unittest.TestCase):
@@ -1721,6 +1722,9 @@ DATE: 11/5/2026
         )
         with patch.object(
             image_analysis, "extract_document_ocr_text", return_value=text
+        ), patch.object(
+            image_analysis, "extract_coo_document",
+            return_value={"pages": [{"document_type": "CERTIFICATE_OF_ORIGIN"}]},
         ):
             analysis = image_analysis.analyze_image_shipping_document(
                 "origin.png", b"png-content", "en"
@@ -1817,6 +1821,88 @@ DATE: 11/5/2026
         ):
             with self.assertRaises(subprocess.TimeoutExpired):
                 image_analysis.analyze_image_shipping_document("bill.png", b"image", "en")
+
+    def test_coo_package_fields_are_written_to_linked_waybill(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        document = db_manager.create_order_related_document(1, 1, "origin.png", "image/png", b"image")
+        result = certificate_result()
+        result["pages"][0]["goods"][0]["description_raw"] = "5 CONTAINERS\n600 BALES"
+        analysis = pdf_analysis.enrich_origin_certificate(
+            pdf_analysis.analyze_shipping_document_text("CERTIFICATE OF ORIGIN"), result
+        )
+        db_manager.update_order_related_analysis(document["id"], 1, 1, analysis)
+        waybill = db_manager.list_waybills(1, 1)[0]
+        self.assertEqual((waybill["PACK_NUMBER"], waybill["PACK_UNIT"]), ("600", "BALES"))
+        self.assertIn(document["id"], waybill["related_document_ids"])
+
+    def test_existing_coo_reanalysis_runs_once_and_retains_link(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        document = db_manager.create_order_related_document(1, 1, "origin.png", "image/png", b"image")
+        db_manager.update_order_related_analysis(document["id"], 1, 1, {
+            "category": "certificate_of_origin",
+            "fields": {"BL_NUMBER": "BL-123", "VOYAGE_NUMBER": "old"},
+            "text": "old reviewed text",
+        })
+        jobs = db_manager.prepare_origin_certificate_reanalysis()
+        self.assertEqual(jobs, [(1, 1, document["id"])])
+        pending = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(pending["analysis_status"], "pending")
+        self.assertEqual(pending["recognized_text"], "old reviewed text")
+        with patch.object(api_server, "analyze_image_shipping_document", return_value={
+            "category": None, "category_label": "unrecognized", "fields": {},
+            "text": "new OCR", "matched": False, "waybill": None, "status": "unrecognized",
+        }), patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()):
+            api_server.resume_pending_document_analysis(jobs, "en")
+        updated = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(updated["analysis_status"], "complete")
+        self.assertEqual(updated["recognized_text"], "old reviewed text")
+        self.assertEqual(updated["analysis"]["status"], "recognized")
+        self.assertEqual(updated["analysis"]["coo_parser"]["pages"][0]["goods"][0]["hs_code_raw"], "5201000001")
+        self.assertEqual(db_manager.list_waybills(1, 1)[0]["VOYAGE_NUMBER"], "MV EXAMPLE 123N")
+        self.assertEqual(db_manager.prepare_origin_certificate_reanalysis(), [])
+
+    def test_reanalysis_failure_and_conflicting_bill_do_not_overwrite_existing_link(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        doc = db_manager.create_order_related_document(1, 1, "origin.png", "image/png", b"image")
+        original = {"category": "certificate_of_origin", "fields": {
+            "BL_NUMBER": "BL-OLD", "VOYAGE_NUMBER": "original"
+        }, "text": "old text"}
+        db_manager.update_order_related_analysis(doc["id"], 1, 1, original)
+        jobs = db_manager.prepare_origin_certificate_reanalysis()
+        with patch.object(api_server, "analyze_image_shipping_document", side_effect=RuntimeError("test failure")):
+            api_server.resume_pending_document_analysis(jobs, "en")
+        failed = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(failed["analysis_status"], "failed")
+        self.assertEqual(failed["analysis"], original)
+        self.assertEqual(db_manager.retry_order_related_analysis(doc["id"], 1, 1), "pending")
+        with patch.object(api_server, "analyze_image_shipping_document", return_value={
+            "category": "certificate_of_origin", "fields": {
+                "BL_NUMBER": "BL-NEW", "VOYAGE_NUMBER": "different",
+            }, "text": "new",
+        }):
+            api_server.resume_pending_document_analysis([(1, 1, doc["id"])], "en")
+        waybills = db_manager.list_waybills(1, 1)
+        self.assertEqual(len(waybills), 1)
+        self.assertEqual((waybills[0]["BL_NUMBER"], waybills[0]["VOYAGE_NUMBER"]), ("BL-OLD", "original"))
+        self.assertEqual(db_manager.list_order_related_documents(1, 1)[0]["analysis"]["waybill_error"], "bl_number_conflict")
 
     def test_analysis_worker_start_failure_is_recorded(self):
         self.assertEqual(self.register().code, 201)
