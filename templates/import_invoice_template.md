@@ -1,20 +1,27 @@
-Commercial Invoice
-	Date: {coo_invoice_date}
-	Invoice No: {coo_invoice_no}
-Seller: {seller}
-ADD: {seller_address}
+<style>
+td, th {
+   border: none!important;
+}
+</style>
 
-Buyer: {buyer}
-ADD: {buyer_address}
+**Commercial Invoice**
+	**Date:** {coo_invoice_date}
+	**Invoice No:** {coo_invoice_no}
+**Seller:** {seller}
+**ADD:** {seller_address}
 
-CONTRACT NO.: {contract_no}
-B/L NO.: {bl_no}
-VESSEL& VOYAGE NO.: {vessel_voyage_no} 
-COMMODITY: {product}
+**Buyer:** {buyer}
+**ADD:** {buyer_address}
 
-| DESCRIPTION                   | PRICE /({price_term}) ({unit_price_currency}) | QUANTITY ({quantity_unit}) | TOTAL AMOUNT (USD) |
+**CONTRACT NO.:** {contract_no}
+**B/L NO.:** {bl_no}
+**VESSEL& VOYAGE NO.:** {vessel_voyage_no}
+**COMMODITY:** {product}
+
+| **DESCRIPTION**                   | **PRICE /({price_term}) ({unit_price_currency})** | **QUANTITY ({quantity_unit})** | **TOTAL AMOUNT (USD)** |
 |:------------------------------|:------------------------------|:---------------|:--------------------|
 |  {product} {pack_unit} in CONTAINERS   | {unit_price}                       | {quantity}     | {total_amount}         |
-| PAYMENT： |  100% T/T IN ADVANCE.                                                                    |
-| Beneficiary information:      |                               |                |                    |
+| **PAYMENT：** |  100% T/T IN ADVANCE.                                                                    |
+| **Beneficiary information:**      |                               |                |                    |
 
+	

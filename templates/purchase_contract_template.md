@@ -1,13 +1,13 @@
 
-SALES CONTRACT
+**SALES CONTRACT**
 
-Contract No.: {contract_no}	     Date: {date}
+**Contract No.:** {contract_no}	     **Date:** {date}
 
-Seller:	{seller}
-Add:	{seller_address}
+**Seller:**	{seller}
+**Add:**	{seller_address}
 
-Buyer:	{buyer}
-Add:	{buyer_address}
+**Buyer:**	{buyer}
+**Add:**	{buyer_address}
 
 The buyer hereby confirmed having bought from the seller the following goods on terms and conditions as specified below:
 
@@ -48,4 +48,4 @@ The People’s Republic of China.
 }
 
 
-The Seller {seller}   	The buyer {buyer}
+**The Seller** {seller}   	**The buyer** {buyer}
