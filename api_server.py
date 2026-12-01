@@ -10,12 +10,14 @@ import os
 from pathlib import Path
 import re
 import threading
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import ai_analysis
 import auth_manager
 import db_manager
 import image_analysis
+import import_invoice
+import import_packinglist
 import order_manager
 import outcall_api
 import purchase_contract
@@ -83,6 +85,7 @@ CORS_ORIGINS = {
 }
 ANALYZING_RELATED_DOCUMENTS = set()
 ANALYZING_RELATED_DOCUMENTS_LOCK = threading.Lock()
+RELATED_DOCUMENT_ANALYSIS_SLOTS = threading.BoundedSemaphore(2)
 
 
 def build_preview(filename, upload_id, file_bytes, locale):
@@ -568,6 +571,12 @@ class ApiHandler(BaseHTTPRequestHandler):
                         404, "user_not_found", self._t("profile.not_found")
                     )
                     return
+                contract_order = {
+                    **orders[0],
+                    "package_unit": db_manager.get_latest_waybill_pack_unit(
+                        user_id, order_id
+                    ),
+                }
                 generated = []
                 for document_type in missing_types:
                     party_role = (
@@ -580,7 +589,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         f"{document_type.replace('_', '-')}-{order_id}.pdf",
                         "application/pdf",
                         purchase_contract.build_contract_pdf(
-                            orders[0], username, profile, party_role
+                            contract_order, username, profile, party_role
                         ),
                     ))
                 db_manager.create_order_documents(
@@ -658,38 +667,54 @@ class ApiHandler(BaseHTTPRequestHandler):
                 500, "database_error", self._t("request.database_write_error")
             )
             return
-        self._queue_pending_document_analysis(
-            user_id, order_id, documents, self._locale()
-        )
+        try:
+            self._queue_pending_document_analysis(
+                user_id, order_id, documents, self._locale()
+            )
+        except db_manager.DatabaseError:
+            logging.exception("Could not queue document analysis for order %s", order_id)
+            self._send_error_json(
+                500, "database_error", self._t("request.database_write_error")
+            )
+            return
         self._send_json({"documents": documents}, 201)
 
     def _analyze_related_document(
-        self, user_id, order_id, document_id, filename, content, locale
+        self, user_id, order_id, document_id, locale
     ):
+        failed = False
         try:
-            extension = Path(filename).suffix.lower()
-            if extension in PDF_EXTENSIONS:
-                analysis = analyze_pdf_shipping_document(content, locale)
-            else:
-                analysis = analyze_image_shipping_document(
-                    filename, content, locale
+            with RELATED_DOCUMENT_ANALYSIS_SLOTS:
+                stored = db_manager.get_order_related_document_bytes(
+                    user_id, order_id, document_id
                 )
-            db_manager.update_order_related_analysis(
-                document_id, user_id, order_id, analysis
-            )
-            if analysis.get("category") == "bill_of_lading":
-                db_manager.upsert_waybill(
-                    user_id,
-                    order_id,
-                    document_id,
-                    analysis.get("waybill") or analysis.get("fields", {}),
+                if stored is None:
+                    return
+                filename, _content_type, content = stored
+                extension = Path(filename).suffix.lower()
+                if extension in PDF_EXTENSIONS:
+                    analysis = analyze_pdf_shipping_document(content, locale)
+                else:
+                    analysis = analyze_image_shipping_document(
+                        filename, content, locale
+                    )
+                db_manager.update_order_related_analysis(
+                    document_id, user_id, order_id, analysis
                 )
-        except (PdfAnalysisError, db_manager.DatabaseError, RuntimeError):
+        except Exception:
+            failed = True
             logging.exception(
                 "Could not analyze related document %s", document_id
             )
         finally:
             with ANALYZING_RELATED_DOCUMENTS_LOCK:
+                if failed:
+                    try:
+                        db_manager.fail_order_related_analysis(document_id, user_id, order_id)
+                    except db_manager.DatabaseError:
+                        logging.exception(
+                            "Could not record analysis failure for document %s", document_id
+                        )
                 ANALYZING_RELATED_DOCUMENTS.discard(document_id)
 
     def _queue_pending_document_analysis(
@@ -703,26 +728,49 @@ class ApiHandler(BaseHTTPRequestHandler):
                 if document_id in ANALYZING_RELATED_DOCUMENTS:
                     continue
                 ANALYZING_RELATED_DOCUMENTS.add(document_id)
-            stored = db_manager.get_order_related_document_bytes(
-                user_id, order_id, document_id
-            )
-            if stored is None:
+            try:
+                threading.Thread(
+                    target=self._analyze_related_document,
+                    args=(user_id, order_id, document_id, locale),
+                    daemon=True,
+                ).start()
+            except RuntimeError:
+                logging.exception("Could not start analysis for document %s", document_id)
                 with ANALYZING_RELATED_DOCUMENTS_LOCK:
-                    ANALYZING_RELATED_DOCUMENTS.discard(document_id)
-                continue
-            filename, _content_type, content = stored
-            threading.Thread(
-                target=self._analyze_related_document,
-                args=(
-                    user_id,
-                    order_id,
-                    document_id,
-                    filename,
-                    content,
-                    locale,
-                ),
-                daemon=True,
-            ).start()
+                    try:
+                        db_manager.fail_order_related_analysis(document_id, user_id, order_id)
+                    finally:
+                        ANALYZING_RELATED_DOCUMENTS.discard(document_id)
+
+    def _handle_retry_related_analysis(self, user_id, order_id, document_id):
+        try:
+            with ANALYZING_RELATED_DOCUMENTS_LOCK:
+                result = db_manager.retry_order_related_analysis(
+                    document_id, user_id, order_id
+                )
+            if result == "pending":
+                self._queue_pending_document_analysis(
+                    user_id, order_id,
+                    [{"id": document_id, "analysis_status": "pending"}],
+                    self._locale(),
+                )
+        except db_manager.DatabaseError:
+            logging.exception("Could not retry analysis for document %s", document_id)
+            self._send_error_json(
+                500, "database_error", self._t("request.database_write_error")
+            )
+            return
+        if result == "not_found":
+            self._send_error_json(
+                404, "document_not_found", self._t("order.document_not_found")
+            )
+            return
+        if result == "not_failed":
+            self._send_error_json(
+                409, "analysis_not_failed", self._t("order.document.retry_unavailable")
+            )
+            return
+        self._send_json({"ok": True}, 202)
 
     def _handle_save_related_document_review(
         self, user_id, order_id, document_id
@@ -756,14 +804,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"ok": True})
 
-    def _handle_update_waybill(self, user_id, order_id, document_id):
+    def _handle_update_waybill(self, user_id, order_id, document_id=None, number=None):
         fields = self._read_json()
         if fields is None:
             return
         try:
-            waybill = db_manager.upsert_waybill(
-                user_id, order_id, document_id, fields
-            )
+            if number is not None:
+                waybill = db_manager.update_waybill(user_id, order_id, number, fields)
+            else:
+                waybill = db_manager.upsert_waybill(
+                    user_id, order_id, document_id, fields
+                )
         except ValueError:
             self._send_error_json(
                 400, "invalid_waybill", self._t("waybill.invalid")
@@ -781,6 +832,61 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             return
         self._send_json({"waybill": waybill})
+
+    def _handle_generate_waybill_document(self, user_id, username, order_id, number, document_type):
+        try:
+            orders = db_manager.list_orders(user_id, order_id)
+            waybill = next(
+                (item for item in db_manager.list_waybills(user_id, order_id)
+                 if item["BL_NUMBER"] == number),
+                None,
+            )
+            if not orders or waybill is None:
+                self._send_error_json(404, "waybill_not_found", self._t("waybill.not_found"))
+                return
+            profile = db_manager.get_user_profile(user_id)
+            if profile is None:
+                self._send_error_json(404, "user_not_found", self._t("profile.not_found"))
+                return
+            order = orders[0]
+            roles = (
+                ("supplier_intermediary", "intermediary_user")
+                if order.get("intermediary_id") else ("direct",)
+            )
+            safe_number = re.sub(r"[^A-Za-z0-9._-]+", "-", number).strip(".-")[:60] or "waybill"
+            is_invoice = document_type == "invoices"
+            category = "commercial_invoice" if is_invoice else "packing_list"
+            prefix = "invoice" if is_invoice else "packing-list"
+            generate = import_invoice.build_invoice_pdf if is_invoice else import_packinglist.build_packinglist_pdf
+            documents = [
+                (
+                    f"{prefix}-{order_id}-{safe_number}-{role.replace('_', '-')}.pdf",
+                    generate(order, waybill, username, profile, role),
+                )
+                for role in roles
+            ]
+            if not db_manager.create_waybill_generated_documents(user_id, order_id, number, documents, category):
+                self._send_error_json(404, "waybill_not_found", self._t("waybill.not_found"))
+                return
+        except import_invoice.InvalidInvoiceWeight:
+            self._send_error_json(400, "invalid_invoice_weight", self._t("waybill.invoice_weight_invalid"))
+            return
+        except import_invoice.InvoiceGenerationError:
+            logging.exception("Could not generate invoice for order %s", order_id)
+            self._send_error_json(500, "invoice_failed", self._t("waybill.invoice_failed"))
+            return
+        except import_packinglist.InvalidPackingListWeight:
+            self._send_error_json(400, "invalid_packing_list_weight", self._t("waybill.packing_weight_invalid"))
+            return
+        except import_packinglist.PackingListGenerationError:
+            logging.exception("Could not generate packing list for order %s", order_id)
+            self._send_error_json(500, "packing_list_failed", self._t("waybill.packing_failed"))
+            return
+        except (db_manager.DatabaseError, json.JSONDecodeError):
+            logging.exception("Could not save invoice for order %s", order_id)
+            self._send_error_json(500, "database_error", self._t("request.database_write_error"))
+            return
+        self._send_json({"ok": True}, 201)
 
     def _handle_delete_related_document(self, user_id, order_id, document_id):
         try:
@@ -1285,6 +1391,30 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlsplit(self.path)
+        generated_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)/(invoices|packing-lists)", parsed.path
+        )
+        if generated_match is not None and int(generated_match.group(1)) < 2 ** 63:
+            user = self._require_user()
+            if user is not None:
+                self._handle_generate_waybill_document(
+                    user[0], user[1], int(generated_match.group(1)),
+                    unquote(generated_match.group(2)), generated_match.group(3),
+                )
+            return
+        retry_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/related-documents/"
+            r"([1-9][0-9]{0,18})/analysis", parsed.path
+        )
+        if retry_match is not None and all(
+            int(value) < 2 ** 63 for value in retry_match.groups()
+        ):
+            user = self._require_user()
+            if user is not None:
+                self._handle_retry_related_analysis(
+                    user[0], int(retry_match.group(1)), int(retry_match.group(2))
+                )
+            return
         if parsed.path == "/api/suppliers":
             user = self._require_user()
             if user is not None:
@@ -1338,6 +1468,17 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         parsed = urlsplit(self.path)
+        number_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)", parsed.path
+        )
+        if number_match is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_update_waybill(
+                    user[0], int(number_match.group(1)),
+                    number=unquote(number_match.group(2)),
+                )
+            return
         waybill_match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/related-documents/"
             r"([1-9][0-9]*)/waybill",

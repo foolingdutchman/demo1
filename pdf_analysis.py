@@ -40,13 +40,16 @@ def extract_pdf_text(pdf_bytes, locale="zh-CN"):
         from pypdf import PdfReader
         from pypdf.errors import PdfReadError
     except ImportError as error:
-        raise PdfAnalysisError(translate(locale, "pdf.missing_library")) from error
+        raise PdfAnalysisError(
+            translate(locale, "pdf.missing_library")) from error
 
     try:
         reader = PdfReader(BytesIO(pdf_bytes))
-        text = "\n".join(page.extract_text() or "" for page in reader.pages).strip()
+        text = "\n".join(page.extract_text()
+                         or "" for page in reader.pages).strip()
     except (PdfReadError, OSError, ValueError) as error:
-        raise PdfAnalysisError(translate(locale, "pdf.read_error", error=error)) from error
+        raise PdfAnalysisError(
+            translate(locale, "pdf.read_error", error=error)) from error
 
     return len(reader.pages), text
 
@@ -55,7 +58,8 @@ def build_pdf_analysis(pdf_bytes, locale="zh-CN"):
     page_count, text = extract_pdf_text(pdf_bytes, locale)
     word_count = len(re.findall(r"\b[\w'-]+\b", text))
     tokens = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]", text.lower())
-    frequent = Counter(token for token in tokens if len(token) > 1).most_common(10)
+    frequent = Counter(token for token in tokens if len(
+        token) > 1).most_common(10)
     return {
         "type": "pdf",
         "page_count": page_count,
@@ -68,6 +72,61 @@ def build_pdf_analysis(pdf_bytes, locale="zh-CN"):
     }
 
 
+def _origin_certificate_fields(text):
+    fields = {}
+    combined_voyage = re.search(
+        r"(?im)^[ \t]*VESSEL[ \t]+NAME[ \t]*/[ \t]*VOY(?:AGE)?\.?"
+        r"[ \t]*(?:NO\.?|NUMBER)[ \t]*[:：][ \t]*([^\r\n]*)",
+        text,
+    )
+    if combined_voyage:
+        fields["VOYAGE_NUMBER"] = combined_voyage.group(1).strip()
+
+    lines = text.splitlines()
+    invoice_labels = [
+        (index, match.group(1).strip())
+        for index, line in enumerate(lines)
+        if (match := re.fullmatch(r"[ \t]*INV[ \t]*[:：][ \t]*(.*?)[ \t]*", line, re.IGNORECASE))
+    ]
+    if len(invoice_labels) != 1:
+        return fields
+    invoice_index, invoice_inline = invoice_labels[0]
+    section = []
+    for line in lines[invoice_index + 1:invoice_index + 41]:
+        if re.match(r"[ \t]*1[3-9][.)]", line):
+            break
+        section.append(line)
+    date_labels = [
+        (index, match.group(1).strip())
+        for index, line in enumerate(section)
+        if (match := re.fullmatch(r"[ \t]*DATE[ \t]*[:：][ \t]*(.*?)[ \t]*", line, re.IGNORECASE))
+    ]
+    if re.fullmatch(r"[A-Z0-9][A-Z0-9/_.-]*", invoice_inline, re.IGNORECASE):
+        fields["COO_INOVICE_NUMBER"] = invoice_inline
+    if len(date_labels) != 1:
+        return fields
+    date_index, date_inline = date_labels[0]
+    if not invoice_inline:
+        candidates = [
+            line.strip() for line in section[:date_index]
+            if re.fullmatch(
+                r"(?=[A-Z0-9/_.-]*[A-Z])(?=[A-Z0-9/_.-]*\d)"
+                r"[A-Z0-9]+(?:[/_.-][A-Z0-9]+)+",
+                line.strip(), re.IGNORECASE,
+            )
+        ]
+        if len(candidates) == 1:
+            fields["COO_INOVICE_NUMBER"] = candidates[0]
+    if "COO_INOVICE_NUMBER" in fields:
+        dates = [
+            value.strip() for value in [date_inline, *section[date_index + 1:date_index + 13]]
+            if re.fullmatch(r"\d{1,4}[-/.]\d{1,2}[-/.]\d{2,4}", value.strip())
+        ]
+        if len(set(dates)) == 1:
+            fields["COO_INVOICE_DATE"] = dates[0]
+    return fields
+
+
 def analyze_shipping_document_text(text):
     normalized = re.sub(r"\s+", " ", text or "").strip()
     lowered = normalized.lower()
@@ -75,7 +134,12 @@ def analyze_shipping_document_text(text):
         category: sum(lowered.count(keyword.lower()) for keyword in keywords)
         for category, keywords in SHIPPING_DOCUMENT_KEYWORDS.items()
     }
-    category = max(scores, key=scores.get) if scores and max(scores.values()) else None
+    category = max(scores, key=scores.get) if scores and max(
+        scores.values()) else None
+    for certificate in ("phytosanitary_certificate", "certificate_of_origin"):
+        if scores[certificate]:
+            category = certificate
+            break
     fields = {}
     field_patterns = {
         "document_number": (
@@ -97,9 +161,16 @@ def analyze_shipping_document_text(text):
         ),
         "consignee": r"CONSIGNEE\s*[:：]?\s*([^\n\r]{2,120})",
         "BL_NUMBER": (
-            r"(?:(?:B/?L|BL)\s*(?:NO\.?|NUMBER)\s*|"
-            r"BILL\s+OF\s+LADING\s+(?:NO\.?|NUMBER)\s*)"
-            r"[:：]?\s*([A-Z0-9][A-Z0-9/_.-]{2,})"
+            r"(?:(?:B/?L|BL)[ \t]*(?:NO\.?|NUMBER)[ \t]*|"
+            r"BILL[ \t]+OF[ \t]+LADING[ \t]+(?:NO\.?|NUMBER)[ \t]*|"
+            r"提单号(?:码)?[ \t]*)"
+            r"[:：]?[ \t]*([A-Z0-9][A-Z0-9/_.-]{2,})"
+        ),
+        "certificate_number": (
+            r"(?:CERTIFICATE(?:\s+OF\s+ORIGIN)?|"
+            r"PHYTOSANITARY\s+CERTIFICATE|产地证|原产地证|植检证)"
+            r"[ \t]*(?:NO\.?|NUMBER|号(?:码)?)[ \t]*[:：]?[ \t]*"
+            r"([A-Z0-9][A-Z0-9/_.-]{2,})"
         ),
         "BL_NET_WEIGHT": (
             r"(?:NET\s+WEIGHT|NET\s+WT\.?)\s*[:：]?\s*([\d,.]+)|"
@@ -156,9 +227,14 @@ def analyze_shipping_document_text(text):
                 match.group(0),
             )
             fields[field] = re.sub(r"\s+", " ", value).strip(" :-\t")
-    if category == "bill_of_lading":
-        fields.setdefault("BL_NUMBER", fields.get("document_number", ""))
-    return {
+    if category == "certificate_of_origin":
+        origin_fields = _origin_certificate_fields(text or "")
+        for field, value in origin_fields.items():
+            if value:
+                fields[field] = value
+            else:
+                fields.pop(field, None)
+    analysis = {
         "category": category,
         "category_label": {
             None: "unrecognized",
@@ -190,6 +266,7 @@ def analyze_shipping_document_text(text):
             else None
         ),
     }
+    return analysis
 
 
 def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
@@ -206,12 +283,11 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
         pass
     ocr_text = ""
     if needs_ocr:
-        try:
-            from image_analysis import extract_document_ocr_text
+        from image_analysis import extract_document_ocr_text
 
-            ocr_text = extract_document_ocr_text(pdf_bytes, ".pdf")
-        except (FileNotFoundError, OSError, RuntimeError, ValueError):
-            ocr_text = ""
+        ocr_text = extract_document_ocr_text(pdf_bytes, ".pdf")
+        if not ocr_text.strip() and not text.strip():
+            raise PdfAnalysisError("OCR returned no text")
     combined_text = "\n".join(
         part for part in (text, ocr_text) if part.strip()
     ).strip()
@@ -242,7 +318,8 @@ def run_streamlit_app():
     st.title(translate(locale, "pdf.title"))
     st.write(translate(locale, "pdf.upload_intro"))
 
-    uploaded_file = st.file_uploader(translate(locale, "pdf.upload"), type="pdf")
+    uploaded_file = st.file_uploader(
+        translate(locale, "pdf.upload"), type="pdf")
     if uploaded_file is None:
         return
 
@@ -268,13 +345,17 @@ def run_streamlit_app():
         st.subheader(translate(locale, "pdf.results"))
         st.metric(translate(locale, "pdf.pages"), page_count)
         st.metric(translate(locale, "pdf.characters"), len(text))
-        st.metric(translate(locale, "pdf.words"), len(re.findall(r"\b[\w'-]+\b", text)))
+        st.metric(translate(locale, "pdf.words"),
+                  len(re.findall(r"\b[\w'-]+\b", text)))
         if text:
-            st.text_area(translate(locale, "pdf.extracted_text"), text, height=500)
+            st.text_area(translate(locale, "pdf.extracted_text"),
+                         text, height=500)
             tokens = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]", text.lower())
-            frequent = Counter(token for token in tokens if len(token) > 1).most_common(10)
+            frequent = Counter(token for token in tokens if len(
+                token) > 1).most_common(10)
             if frequent:
-                words = ", ".join(f"{word} ({count})" for word, count in frequent)
+                words = ", ".join(
+                    f"{word} ({count})" for word, count in frequent)
                 st.write(translate(locale, "pdf.frequent_words", words=words))
         else:
             st.info(translate(locale, "pdf.no_text"))

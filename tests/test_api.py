@@ -7,8 +7,10 @@ from http.cookiejar import CookieJar
 from http.server import HTTPServer
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
@@ -678,7 +680,11 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(waybill["BL_NET_WEIGHT"], "100000")
         self.assertEqual(waybill["GROSS_WEIGHT"], "120000")
         all_waybills = json.loads(self.request("/api/waybills").read())["waybills"]
-        self.assertEqual(len(all_waybills), 2)
+        self.assertEqual(len(all_waybills), 1)
+        self.assertEqual(
+            set(all_waybills[0]["related_document_ids"]),
+            {document["id"] for document in uploaded_documents},
+        )
         self.assertTrue(all(
             item["order_id"] == order_id for item in all_waybills
         ))
@@ -1237,6 +1243,458 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(combined_weight["BL_NET_WEIGHT"], "98500")
         self.assertEqual(combined_weight["WEIGHT_UNIT"], "KGS")
 
+    def test_waybill_documents_merge_and_preserve_order_ownership(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            for user_id in (1, 2):
+                connection.execute(
+                    """INSERT INTO orders
+                       (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                        supplier_quote_basis, pricing_inputs, pricing_result, product, origin)
+                       VALUES (?, '', 1, 1, '', '{}', '{}', 'cotton', 'Sudan')""",
+                    (user_id,),
+                )
+        def analyze(user_id, order_id, text):
+            document = db_manager.create_order_related_document(
+                user_id, order_id, "document.pdf", "application/pdf", b"pdf"
+            )
+            result = pdf_analysis.analyze_shipping_document_text(text)
+            db_manager.update_order_related_analysis(document["id"], user_id, order_id, result)
+            return document["id"], result
+
+        origin_id, origin = analyze(1, 1, (
+            "CERTIFICATE OF ORIGIN\nCertificate No: COO-123\n"
+            "Bill of Lading No: BL-123\nInvoice No: INV-123\nCountry of Origin: Sudan"
+        ))
+        self.assertEqual(origin["category"], "certificate_of_origin")
+        bill_id, _ = analyze(1, 1, (
+            "BILL OF LADING\nB/L No: BL-123\nNet Weight: 100 KGS\nVessel: COTTON STAR"
+        ))
+        plant_id, plant = analyze(1, 1, (
+            "PHYTOSANITARY CERTIFICATE\nCertificate No: PHY-456\nB/L No: BL-123"
+        ))
+        self.assertEqual(plant["category"], "phytosanitary_certificate")
+        second_id, _ = analyze(1, 1, "BILL OF LADING\nB/L No: BL-999")
+        waybills = {w["BL_NUMBER"]: w for w in db_manager.list_waybills(1, 1)}
+        self.assertEqual(set(waybills), {"BL-123", "BL-999"})
+        first = waybills["BL-123"]
+        self.assertEqual(first["COO_NUMBER"], "COO-123")
+        self.assertEqual(first["PHYTOSANITARY_NUMBER"], "PHY-456")
+        self.assertEqual(first["BL_NET_WEIGHT"], "100")
+        self.assertEqual(first["COO_INOVICE_NUMBER"], "INV-123")
+        self.assertEqual(first["COUNTRY_OF_ORIGIN"], "Sudan")
+        self.assertEqual(first["VESSEL"], "COTTON STAR")
+        self.assertEqual(set(first["related_document_ids"]), {origin_id, bill_id, plant_id})
+        _, missing = analyze(1, 1, "CERTIFICATE OF ORIGIN\nCertificate No: COO-UNKNOWN")
+        self.assertEqual(missing["waybill_error"], "missing_bl_number")
+        _, conflict = analyze(2, 2, "BILL OF LADING\nB/L No: BL-123")
+        self.assertEqual(conflict["waybill_error"], "bl_number_conflict")
+        self.assertEqual(db_manager.list_waybills(2), [])
+        self.assertIsNone(db_manager.update_waybill(2, 1, "BL-123", {"BL_NUMBER": "STOLEN"}))
+        with self.assertRaises(ValueError):
+            db_manager.update_waybill(1, 1, "BL-123", {"BL_NUMBER": "BL-999"})
+        self.assertEqual(db_manager.delete_order_related_document(2, 1, origin_id), 0)
+        self.assertEqual(db_manager.delete_order_related_document(1, 1, origin_id), 1)
+        updated = db_manager.update_waybill(1, 1, "BL-123", {"BL_NUMBER": "BL-NEW"})
+        self.assertEqual(set(updated["related_document_ids"]), {bill_id, plant_id})
+        self.assertEqual(updated["COO_NUMBER"], "COO-123")
+        db_manager.delete_order_related_document(1, 1, second_id)
+        self.assertEqual(db_manager.update_waybill(1, 1, "BL-999", {"VOYAGE_NUMBER": "V1"})["VOYAGE_NUMBER"], "V1")
+        db_manager.delete_order(1, 1)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM waybill_documents").fetchone()[0], 0)
+
+    def test_origin_certificate_table_text_populates_waybill_fields(self):
+        text = """CERTIFICATE OF ORIGIN
+B/L NO: BL-COO-123
+Vessel Name/Voy. No: MV EXAMPLE 123N
+Port of loading: EXAMPLE PORT
+INV:
+GWT:
+5X40HC
+5 CONTAINERS
+5201000001
+COTTON
+CONTAINERS
+TEST/062030
+550 BALES
+NET:
+DATE:
+100,000
+KGS
+11/5/2030
+13. Declaration by the Exporter:
+EXAMPLE PORT : 12/5/2030
+"""
+        parsed = pdf_analysis.analyze_shipping_document_text(text)
+        self.assertEqual(parsed["fields"]["VOYAGE_NUMBER"], "MV EXAMPLE 123N")
+        self.assertEqual(parsed["fields"]["COO_INOVICE_NUMBER"], "TEST/062030")
+        self.assertEqual(parsed["fields"]["COO_INVOICE_DATE"], "11/5/2030")
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        bill = db_manager.create_order_related_document(1, 1, "bill.pdf", "application/pdf", b"pdf")
+        db_manager.update_order_related_analysis(
+            bill["id"], 1, 1,
+            pdf_analysis.analyze_shipping_document_text(
+                "BILL OF LADING\nB/L No: BL-COO-123\nNet Weight: 100 KGS"
+            ),
+        )
+        origin = db_manager.create_order_related_document(1, 1, "origin.png", "image/png", b"image")
+        db_manager.update_order_related_analysis(origin["id"], 1, 1, parsed)
+        waybill = db_manager.list_waybills(1, 1)[0]
+        self.assertEqual(waybill["VOYAGE_NUMBER"], "MV EXAMPLE 123N")
+        self.assertEqual(waybill["COO_INOVICE_NUMBER"], "TEST/062030")
+        self.assertEqual(waybill["COO_INVOICE_DATE"], "11/5/2030")
+        self.assertEqual(waybill["BL_NET_WEIGHT"], "100")
+        self.assertEqual(set(waybill["related_document_ids"]), {bill["id"], origin["id"]})
+
+        ambiguous = pdf_analysis.analyze_shipping_document_text(
+            """CERTIFICATE OF ORIGIN
+B/L NO: BL-COO-123
+Vessel Name/Voy. No:
+INV:
+AAA/123
+BBB/456
+DATE:
+11/5/2026
+12/5/2026
+13. Declaration by the Exporter:
+"""
+        )
+        for field in ("VOYAGE_NUMBER", "COO_INOVICE_NUMBER", "COO_INVOICE_DATE"):
+            self.assertNotIn(field, ambiguous["fields"])
+        invoice_only = pdf_analysis.analyze_shipping_document_text(
+            "CERTIFICATE OF ORIGIN\nINV: INV/123\n13. Declaration"
+        )["fields"]
+        self.assertEqual(invoice_only["COO_INOVICE_NUMBER"], "INV/123")
+        ambiguous_dates = pdf_analysis.analyze_shipping_document_text(
+            "CERTIFICATE OF ORIGIN\nINV: INV/123\nDATE:\n"
+            "11/5/2026\n12/5/2026\n13. Declaration"
+        )["fields"]
+        self.assertEqual(ambiguous_dates["COO_INOVICE_NUMBER"], "INV/123")
+        self.assertNotIn("COO_INVOICE_DATE", ambiguous_dates)
+        other = db_manager.create_order_related_document(1, 1, "other.png", "image/png", b"image")
+        db_manager.update_order_related_analysis(other["id"], 1, 1, ambiguous)
+        unchanged = db_manager.list_waybills(1, 1)[0]
+        for field in ("VOYAGE_NUMBER", "COO_INOVICE_NUMBER", "COO_INVOICE_DATE"):
+            self.assertEqual(unchanged[field], waybill[field])
+
+    def test_existing_origin_certificate_backfill_runs_once(self):
+        text = """CERTIFICATE OF ORIGIN
+B/L No: BL-OLD-COO
+Vessel Name/Voy. No: MV COTTON 123N
+INV: INV/123
+DATE: 11/5/2026
+13. Declaration
+"""
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (2, '', 1, 1, '', '{}', '{}')"""
+            )
+        document = db_manager.create_order_related_document(1, 1, "origin.png", "image/png", b"image")
+        db_manager.update_order_related_analysis(document["id"], 1, 1, {
+            "category": "certificate_of_origin",
+            "fields": {"BL_NUMBER": "BL-OLD-COO", "VOYAGE_NUMBER": "MV"},
+            "text": text,
+        })
+        db_manager.update_waybill(1, 1, "BL-OLD-COO", {
+            "VOYAGE_NUMBER": "old", "COO_INOVICE_NUMBER": "old",
+            "COO_INVOICE_DATE": "old", "BL_NET_WEIGHT": "500",
+        })
+        db_manager.create_order_related_document(
+            2, 2, "other-origin.png", "image/png", b"image",
+            {"category": "certificate_of_origin", "text": text},
+        )
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                "DELETE FROM data_migrations WHERE name = 'origin_certificate_voyage_invoice_v1'"
+            )
+        db_manager.initialize_database()
+        waybill = db_manager.list_waybills(1, 1)[0]
+        self.assertEqual(waybill["VOYAGE_NUMBER"], "MV COTTON 123N")
+        self.assertEqual(waybill["COO_INOVICE_NUMBER"], "INV/123")
+        self.assertEqual(waybill["COO_INVOICE_DATE"], "11/5/2026")
+        self.assertEqual(waybill["BL_NET_WEIGHT"], "500")
+        self.assertEqual(db_manager.list_waybills(2, 2), [])
+        db_manager.update_waybill(1, 1, "BL-OLD-COO", {"VOYAGE_NUMBER": "manual"})
+        db_manager.initialize_database()
+        self.assertEqual(db_manager.list_waybills(1, 1)[0]["VOYAGE_NUMBER"], "manual")
+
+    def test_legacy_waybill_migration_preserves_documents(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("DROP TABLE waybill_documents")
+            connection.execute("DROP TABLE waybills")
+            connection.execute(
+                """CREATE TABLE waybills (
+                   id INTEGER PRIMARY KEY, order_id INTEGER, related_document_id INTEGER,
+                   BL_NUMBER TEXT, BL_NET_WEIGHT TEXT, created_at TEXT, updated_at TEXT)"""
+            )
+            connection.executemany(
+                "INSERT INTO waybills VALUES (?, 1, ?, 'BL-OLD', ?, '2026-01-01', '2026-01-01')",
+                [(1, 11, "100"), (2, 12, "")],
+            )
+        db_manager.initialize_database()
+        db_manager.initialize_database()
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
+            columns = {row[1]: row for row in connection.execute("PRAGMA table_info(waybills)")}
+            self.assertEqual(columns["BL_NUMBER"][5], 1)
+            self.assertEqual(connection.execute(
+                "SELECT BL_NET_WEIGHT FROM waybills WHERE BL_NUMBER = 'BL-OLD'"
+            ).fetchone(), ("100",))
+            self.assertEqual(connection.execute(
+                "SELECT related_document_id FROM waybill_documents ORDER BY related_document_id"
+            ).fetchall(), [(11,), (12,)])
+
+    def test_related_uploads_merge_and_waybill_remains_editable(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        class ImmediateThread:
+            def __init__(self, target, args, daemon):
+                self.target, self.args = target, args
+            def start(self):
+                self.target(*self.args)
+
+        boundary = "waybill-boundary"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="origin.pdf"\r\n'
+            "Content-Type: application/pdf\r\n\r\norigin\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="bill.pdf"\r\n'
+            "Content-Type: application/pdf\r\n\r\nbill\r\n"
+            f"--{boundary}--\r\n"
+        ).encode()
+        def recognize(content, locale):
+            return pdf_analysis.analyze_shipping_document_text({
+                b"origin": "CERTIFICATE OF ORIGIN\nCertificate No: COO-1\nB/L No: BL-101",
+                b"bill": "BILL OF LADING\nB/L No: BL-101\nNet Weight: 100 KGS",
+            }[content])
+        with patch.object(api_server, "analyze_pdf_shipping_document", side_effect=recognize), \
+             patch.object(api_server.threading, "Thread", ImmediateThread):
+            response = self.request(
+                "/api/orders/1/documents/related_documents", "POST", body,
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+        self.assertEqual(response.code, 201)
+        documents = json.loads(response.read())["documents"]
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(len(details["waybills"]), 1)
+        self.assertEqual(details["waybills"][0]["COO_NUMBER"], "COO-1")
+        self.assertEqual(details["waybills"][0]["BL_NET_WEIGHT"], "100")
+        for document in documents:
+            self.assertEqual(self.request(
+                f"/api/orders/1/related-documents/{document['id']}", "DELETE"
+            ).code, 200)
+        response = self.request(
+            "/api/orders/1/waybills/BL-101", "PATCH",
+            json.dumps({"BL_NUMBER": "BL/102", "PHYTOSANITARY_NUMBER": "PHY-1"}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(response.code, 200)
+        self.assertEqual(json.loads(response.read())["waybill"]["BL_NUMBER"], "BL/102")
+        response = self.request(
+            "/api/orders/1/waybills/BL%2F102", "PATCH",
+            json.dumps({"VOYAGE_NUMBER": "V-1"}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        self.assertEqual(response.code, 200)
+
+    def test_contract_uses_latest_updated_waybill_package_unit(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1000, 'CIF', '{}', '{}')"""
+            )
+        self.assertIsNone(db_manager.get_latest_waybill_pack_unit(1, 1))
+        for number, unit in (("BL-1", "BALES"), ("BL-2", "BAGS")):
+            document = db_manager.create_order_related_document(
+                1, 1, "bill.pdf", "application/pdf", b"pdf"
+            )
+            db_manager.update_order_related_analysis(
+                document["id"], 1, 1,
+                {"category": "bill_of_lading", "fields": {
+                    "BL_NUMBER": number, "PACK_UNIT": unit,
+                }},
+            )
+        self.assertEqual(db_manager.get_latest_waybill_pack_unit(1, 1), "BAGS")
+        db_manager.update_waybill(1, 1, "BL-1", {"PACK_UNIT": ""})
+        self.assertEqual(db_manager.get_latest_waybill_pack_unit(1, 1), "")
+        db_manager.update_waybill(1, 1, "BL-1", {"PACK_UNIT": "BALES"})
+        self.assertEqual(db_manager.get_latest_waybill_pack_unit(1, 1), "BALES")
+        self.assertIsNone(db_manager.get_latest_waybill_pack_unit(2, 1))
+        generated = self.request("/api/orders/1/documents/purchase_contract", "POST")
+        self.assertEqual(generated.code, 201)
+        response = self.request("/api/orders/1/documents/purchase_contract/content")
+        text = "".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(response.read())).pages)
+        self.assertIn("Packing: In BALES", " ".join(text.split()))
+        self.assertNotIn("Packing: In BAGS", " ".join(text.split()))
+
+    def test_waybill_invoice_generation_saves_linked_pdf_and_enforces_ownership(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                "INSERT INTO suppliers (user_id, short_name, company_name, company_address) "
+                "VALUES (1, 'supplier', 'Seller Ltd', 'Seller address')"
+            )
+            connection.execute(
+                "INSERT INTO suppliers (user_id, short_name, company_name, company_address) "
+                "VALUES (1, 'middle', 'Middle Ltd', 'Middle address')"
+            )
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result, supplier_id, intermediary_id)
+                   VALUES (1, '', 200, 1150, 'CIF', '{}', '{}', 1, 2)"""
+            )
+        source = db_manager.create_order_related_document(1, 1, "bill.pdf", "application/pdf", b"pdf")
+        db_manager.update_order_related_analysis(source["id"], 1, 1, {
+            "category": "bill_of_lading", "fields": {
+                "BL_NUMBER": "BL/42", "BL_NET_WEIGHT": "100000", "WEIGHT_UNIT": "KGS",
+                "PACK_UNIT": "BALES", "COO_INOVICE_NUMBER": "INV-42",
+            },
+        })
+        path = "/api/orders/1/waybills/BL%2F42/invoices"
+        self.assertEqual(self.request(path, "POST").code, 201)
+        data = json.loads(self.request("/api/orders/1/documents").read())
+        invoices = [d for d in data["related_documents"] if d["category"] == "commercial_invoice"]
+        self.assertEqual(len(invoices), 2)
+        self.assertTrue(all(d["id"] in data["waybills"][0]["related_document_ids"] for d in invoices))
+        for invoice, expected_party, expected_contract in (
+            (next(d for d in invoices if "supplier-intermediary" in d["filename"]), "Seller Ltd", "PC-000001-A"),
+            (next(d for d in invoices if "intermediary-user" in d["filename"]), "Middle Ltd", "PC-000001-B"),
+        ):
+            response = self.request(f"/api/orders/1/related-documents/{invoice['id']}/content")
+            self.assertEqual(response.headers.get_content_type(), "application/pdf")
+            text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(response.read())).pages)
+            for expected in (expected_party, expected_contract, "BL/42", "115,000.00", "BALES"):
+                self.assertIn(expected, text)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE orders SET intermediary_id = NULL WHERE id = 1")
+        second = db_manager.create_order_related_document(1, 1, "other.pdf", "application/pdf", b"pdf")
+        db_manager.update_order_related_analysis(second["id"], 1, 1, {
+            "category": "bill_of_lading", "fields": {
+                "BL_NUMBER": "BL-OTHER", "BL_NET_WEIGHT": "2", "WEIGHT_UNIT": "MT",
+                "PACK_UNIT": "BAGS",
+            },
+        })
+        self.assertEqual(self.request("/api/orders/1/waybills/BL-OTHER/invoices", "POST").code, 201)
+        by_bill = {w["BL_NUMBER"]: set(w["related_document_ids"]) for w in db_manager.list_waybills(1, 1)}
+        self.assertTrue(all(d["id"] in by_bill["BL/42"] for d in invoices))
+        self.assertTrue(all(d["id"] not in by_bill["BL-OTHER"] for d in invoices))
+        self.assertEqual(self.request(path, "POST").code, 201)
+        self.assertEqual(len(db_manager.list_order_related_documents(1, 1)), 6)
+        db_manager.update_waybill(1, 1, "BL/42", {"WEIGHT_UNIT": ""})
+        self.assertEqual(self.request(path, "POST").code, 400)
+        self.assertEqual(len(db_manager.list_order_related_documents(1, 1)), 6)
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        self.assertEqual(self.request(
+            "/api/auth", "POST",
+            json.dumps({
+                "mode": "register", "username": "other_user", "password": "SecretPass123",
+                "confirm_password": "SecretPass123",
+            }).encode(), {"Content-Type": "application/json"},
+        ).code, 201)
+        self.assertEqual(self.request(path, "POST").code, 404)
+        self.assertEqual(self.request(
+            f"/api/orders/1/related-documents/{invoices[0]['id']}/content"
+        ).code, 404)
+
+    def test_waybill_packing_lists_are_saved_and_owner_scoped(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.executemany(
+                "INSERT INTO suppliers (user_id, short_name, company_name, company_address) VALUES (1, ?, ?, ?)",
+                [("seller", "Seller Ltd", "Seller address"), ("middle", "Middle Ltd", "Middle address")],
+            )
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result, supplier_id, intermediary_id)
+                   VALUES (1, '', 200, 1150, 'CIF', '{}', '{}', 1, 2)"""
+            )
+        source = db_manager.create_order_related_document(1, 1, "bill.pdf", "application/pdf", b"pdf")
+        db_manager.update_order_related_analysis(source["id"], 1, 1, {
+            "category": "bill_of_lading", "fields": {
+                "BL_NUMBER": "BL/42", "BL_NET_WEIGHT": "100", "GROSS_WEIGHT": "110",
+                "WEIGHT_UNIT": "MT", "PACK_UNIT": "BALES", "PACK_NUMBER": "500",
+                "PORT_OF_LOADING": "PORT SUDAN", "PORT_OF_DISCHARGE": "QINGDAO",
+            },
+        })
+        path = "/api/orders/1/waybills/BL%2F42/packing-lists"
+        self.assertEqual(self.request(path, "POST").code, 201)
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        documents = [doc for doc in details["related_documents"] if doc["category"] == "packing_list"]
+        self.assertEqual(len(documents), 2)
+        self.assertTrue(all(doc["id"] in details["waybills"][0]["related_document_ids"] for doc in documents))
+        for document, party, contract in (
+            (next(doc for doc in documents if "supplier-intermediary" in doc["filename"]), "Seller Ltd", "PC-000001-A"),
+            (next(doc for doc in documents if "intermediary-user" in doc["filename"]), "Middle Ltd", "PC-000001-B"),
+        ):
+            response = self.request(f"/api/orders/1/related-documents/{document['id']}/content")
+            self.assertEqual(response.headers.get_content_type(), "application/pdf")
+            text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(response.read())).pages)
+            for expected in ("Packing List", party, contract, "BL/42", "BALES", "500", "100000", "110000"):
+                self.assertIn(expected, text)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE orders SET intermediary_id = NULL WHERE id = 1")
+        self.assertEqual(self.request(path, "POST").code, 201)
+        self.assertEqual(len(db_manager.list_order_related_documents(1, 1)), 4)
+        db_manager.update_waybill(1, 1, "BL/42", {"WEIGHT_UNIT": "LB"})
+        self.assertEqual(self.request(path, "POST").code, 400)
+        self.assertEqual(len(db_manager.list_order_related_documents(1, 1)), 4)
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        self.assertEqual(self.request(
+            "/api/auth", "POST",
+            json.dumps({
+                "mode": "register", "username": "other_user", "password": "SecretPass123",
+                "confirm_password": "SecretPass123",
+            }).encode(), {"Content-Type": "application/json"},
+        ).code, 201)
+        self.assertEqual(self.request(path, "POST").code, 404)
+        self.assertEqual(self.request(
+            f"/api/orders/1/related-documents/{documents[0]['id']}/content"
+        ).code, 404)
+
+    def test_legacy_migration_rejects_conflicts_without_data_loss(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("DROP TABLE waybill_documents")
+            connection.execute("DROP TABLE waybills")
+            connection.execute(
+                """CREATE TABLE waybills (
+                   id INTEGER PRIMARY KEY, order_id INTEGER, related_document_id INTEGER,
+                   BL_NUMBER TEXT, BL_NET_WEIGHT TEXT, created_at TEXT, updated_at TEXT)"""
+            )
+            connection.executemany(
+                "INSERT INTO waybills VALUES (?, 1, ?, 'BL-OLD', ?, '2026-01-01', '2026-01-01')",
+                [(1, 11, "100"), (2, 12, "200")],
+            )
+        with self.assertRaisesRegex(ValueError, "conflicting BL_NET_WEIGHT"):
+            db_manager.initialize_database()
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM waybills").fetchone()[0], 2)
+
     def test_image_only_pdf_uses_paddle_ocr(self):
         pdf_bytes = b"%PDF-image-only"
         with patch.object(
@@ -1270,6 +1728,215 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(analysis["category"], "certificate_of_origin")
         self.assertEqual(analysis["fields"]["document_number"], "COO-2026-88")
         self.assertEqual(analysis["fields"]["country_of_origin"], "Sudan")
+
+    def test_related_ocr_runs_in_background_and_failure_is_terminal(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        started = threading.Event()
+        release = threading.Event()
+        counter_lock = threading.Lock()
+        active = 0
+        max_active = 0
+        def failed_ocr(filename, content, locale):
+            nonlocal active, max_active
+            with counter_lock:
+                active += 1
+                max_active = max(max_active, active)
+                if active == 2:
+                    started.set()
+            try:
+                if not release.wait(5):
+                    raise RuntimeError("test timed out")
+                raise RuntimeError("OCR failed")
+            finally:
+                with counter_lock:
+                    active -= 1
+
+        boundary = "ocr-test-boundary"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="bill.png"\r\n'
+            "Content-Type: image/png\r\n\r\nimage\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="second.png"\r\n'
+            "Content-Type: image/png\r\n\r\nimage\r\n"
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="third.png"\r\n'
+            "Content-Type: image/png\r\n\r\nimage\r\n"
+            f"--{boundary}--\r\n"
+        ).encode()
+        with patch.object(api_server, "analyze_image_shipping_document", side_effect=failed_ocr) as analyze:
+            try:
+                response = self.request(
+                    "/api/orders/1/documents/related_documents", "POST", body,
+                    {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+                )
+                self.assertEqual(response.code, 201)
+                self.assertTrue(started.wait(2))
+                self.assertEqual(self.request("/api/health").code, 200)
+                pending = json.loads(self.request("/api/orders/1/documents").read())
+                self.assertTrue(all(
+                    item["analysis_status"] == "pending" for item in pending["related_documents"]
+                ))
+                release.set()
+                deadline = time.monotonic() + 5
+                while True:
+                    result = json.loads(self.request("/api/orders/1/documents").read())
+                    if all(item["analysis_status"] == "failed" for item in result["related_documents"]):
+                        break
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertEqual(analyze.call_count, 3)
+                self.assertEqual(max_active, 2)
+                self.assertTrue(all(item["analysis"] is None for item in result["related_documents"]))
+            finally:
+                release.set()
+
+    def test_ocr_failures_are_not_reported_as_success(self):
+        with patch.object(image_analysis, "extract_document_ocr_text", side_effect=RuntimeError("OCR failed")):
+            with self.assertRaisesRegex(RuntimeError, "OCR failed"):
+                image_analysis.analyze_image_shipping_document("bill.png", b"image", "en")
+            with patch.object(pdf_analysis, "extract_pdf_text", return_value=(1, "")):
+                with self.assertRaisesRegex(RuntimeError, "OCR failed"):
+                    pdf_analysis.analyze_pdf_shipping_document(b"%PDF-test")
+        with patch.object(image_analysis, "extract_document_ocr_text", return_value=""):
+            with self.assertRaisesRegex(RuntimeError, "no text"):
+                image_analysis.analyze_image_shipping_document("bill.png", b"image", "en")
+            with patch.object(pdf_analysis, "extract_pdf_text", return_value=(1, "")):
+                with self.assertRaisesRegex(pdf_analysis.PdfAnalysisError, "no text"):
+                    pdf_analysis.analyze_pdf_shipping_document(b"%PDF-test")
+        with patch.object(
+            image_analysis, "extract_document_ocr_text",
+            side_effect=subprocess.TimeoutExpired("ocr", 300),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                image_analysis.analyze_image_shipping_document("bill.png", b"image", "en")
+
+    def test_analysis_worker_start_failure_is_recorded(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        document = db_manager.create_order_related_document(
+            1, 1, "bill.png", "image/png", b"image"
+        )
+        with patch.object(api_server.threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            result = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(result["related_documents"][0]["id"], document["id"])
+        result = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(result["related_documents"][0]["analysis_status"], "failed")
+        with patch.object(api_server.threading.Thread, "start", side_effect=RuntimeError("no threads")):
+            response = self.request(
+                f"/api/orders/1/related-documents/{document['id']}/analysis", "POST"
+            )
+        self.assertEqual(response.code, 202)
+        result = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(result["related_documents"][0]["analysis_status"], "failed")
+
+    def test_retry_failed_ocr_reuses_file_and_rejects_duplicate_or_unauthorized_requests(self):
+        path = "/api/orders/1/related-documents/1/analysis"
+        self.assertEqual(self.request(path, "POST").code, 401)
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            for user_id in (1, 2):
+                connection.execute(
+                    """INSERT INTO orders
+                       (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                        supplier_quote_basis, pricing_inputs, pricing_result)
+                       VALUES (?, '', 1, 1, '', '{}', '{}')""",
+                    (user_id,),
+                )
+        document = db_manager.create_order_related_document(
+            1, 1, "bill.png", "image/png", b"original-image"
+        )
+        other = db_manager.create_order_related_document(
+            2, 2, "other.png", "image/png", b"other-image"
+        )
+        db_manager.fail_order_related_analysis(document["id"], 1, 1)
+        db_manager.fail_order_related_analysis(other["id"], 2, 2)
+        db_manager.update_order_related_review(document["id"], 1, 1, "review", "manual text")
+        self.assertEqual(self.request(
+            f"/api/orders/2/related-documents/{other['id']}/analysis", "POST"
+        ).code, 404)
+        self.assertEqual(self.request(
+            f"/api/orders/2/related-documents/{document['id']}/analysis", "POST"
+        ).code, 404)
+        started = threading.Event()
+        release = threading.Event()
+        def fail_again(filename, content, locale):
+            self.assertEqual(content, b"original-image")
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("test timed out")
+            raise RuntimeError("OCR failed again")
+
+        def wait_for_status(status):
+            deadline = time.monotonic() + 5
+            while True:
+                details = json.loads(self.request("/api/orders/1/documents").read())
+                current = details["related_documents"][0]
+                if current["analysis_status"] == status:
+                    return current, details
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+
+        with patch.object(api_server, "analyze_image_shipping_document", side_effect=fail_again) as analyze:
+            try:
+                self.assertEqual(self.request(path, "POST").code, 202)
+                self.assertTrue(started.wait(2))
+                self.assertEqual(self.request(path, "POST").code, 409)
+                self.assertEqual(analyze.call_count, 1)
+                release.set()
+                wait_for_status("failed")
+            finally:
+                release.set()
+        recognized = pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING\nB/L No: BL-RETRY\nNet Weight: 100 KGS"
+        )
+        with patch.object(api_server, "analyze_image_shipping_document", return_value=recognized) as analyze:
+            self.assertEqual(self.request(path, "POST").code, 202)
+            current, details = wait_for_status("complete")
+            self.assertEqual(analyze.call_count, 1)
+        self.assertEqual(current["id"], document["id"])
+        self.assertEqual(current["summary"], "review")
+        self.assertEqual(current["recognized_text"], "manual text")
+        self.assertEqual(details["waybills"][0]["BL_NUMBER"], "BL-RETRY")
+        self.assertEqual(self.request(path, "POST").code, 409)
+        self.assertEqual(self.request(
+            f"/api/orders/1/related-documents/{document['id']}/content"
+        ).read(), b"original-image")
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT COUNT(*) FROM order_related_documents WHERE order_id = 1"
+            ).fetchone()[0], 1)
+
+    def test_legacy_unavailable_ocr_is_marked_failed_for_retry(self):
+        failed = db_manager.create_order_related_document(
+            1, 1, "failed.png", "image/png", b"image",
+            {"status": "analysis_unavailable"},
+        )
+        completed = db_manager.create_order_related_document(
+            1, 1, "done.png", "image/png", b"image",
+            {"status": "unrecognized"},
+        )
+        db_manager.initialize_database()
+        db_manager.initialize_database()
+        documents = {
+            document["id"]: document
+            for document in db_manager.list_order_related_documents(1, 1)
+        }
+        self.assertEqual(documents[failed["id"]]["analysis_status"], "failed")
+        self.assertEqual(documents[completed["id"]]["analysis_status"], "complete")
 
     def upload(self, filename, content, content_type):
         boundary = "----test-boundary"

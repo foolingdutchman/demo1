@@ -74,27 +74,15 @@ def analyze_image_shipping_document(filename, image_bytes, locale):
 			"status": "unsupported_image",
 		})
 		return analysis
-	try:
-		text = extract_document_ocr_text(image_bytes, extension)
-		analysis = analyze_shipping_document_text(text)
-		analysis.update({
-			"source": "image",
-			"status": "recognized" if analysis["matched"] else "unrecognized",
-		})
-		return analysis
-	except (
-		FileNotFoundError,
-		json.JSONDecodeError,
-		OSError,
-		RuntimeError,
-		subprocess.SubprocessError,
-	):
-		analysis = analyze_shipping_document_text("")
-		analysis.update({
-			"source": "image",
-			"status": "analysis_unavailable",
-		})
-		return analysis
+	text = extract_document_ocr_text(image_bytes, extension)
+	if not text.strip():
+		raise RuntimeError("OCR returned no text")
+	analysis = analyze_shipping_document_text(text)
+	analysis.update({
+		"source": "image",
+		"status": "recognized" if analysis["matched"] else "unrecognized",
+	})
+	return analysis
 
 
 def is_image_file(uploaded_file: Any) -> bool:

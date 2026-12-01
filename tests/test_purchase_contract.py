@@ -42,6 +42,21 @@ class PurchaseContractTests(unittest.TestCase):
                 self.assertIn("2024/25 Crop", contract)
                 self.assertNotIn("{?", contract)
                 self.assertNotIn("{purity}", contract)
+                self.assertIn("Packing:\tIn —", contract)
+                if product_type == "cotton":
+                    self.assertIn("Special Conditions", contract)
+                else:
+                    self.assertNotIn("Special Conditions", contract)
+
+    def test_contract_uses_pack_unit_in_template(self):
+        order = {
+            "id": 1,
+            "quantity_tons": 10,
+            "supplier_price_usd_per_ton": 1000,
+            "package_unit": "BALES",
+        }
+        contract = purchase_contract.render_contract_text(order, "buyer")
+        self.assertIn("Packing:\tIn BALES", contract)
 
 
 if __name__ == "__main__":

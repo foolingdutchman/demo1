@@ -11,9 +11,10 @@ CONTRACT NO.: {contract_no}
 B/L NO.: {bl_no}
 VESSEL& VOYAGE NO.: {vessel_voyage_no} 
 COMMODITY: {product}
-| DESCRIPTION                   | PRICE /({price_term}) ({unit_price_currency}/{quantity_unit}) | QUANTITY ({quantity_unit}) | TOTAL AMOUNT ({unit_price_currency}) |
+
+| DESCRIPTION                   | PRICE /({price_term}) ({unit_price_currency}) | QUANTITY ({quantity_unit}) | TOTAL AMOUNT (USD) |
 |:------------------------------|:------------------------------|:---------------|:--------------------|
-|  {product} {pack_unit} in CONTAINERS   | {cif_price}                       | {quantity}     | {total_amount}         |
-| PAYMENT：100% T/T IN ADVANCE. |                               |               |                    |
+|  {product} {pack_unit} in CONTAINERS   | {unit_price}                       | {quantity}     | {total_amount}         |
+| PAYMENT： |  100% T/T IN ADVANCE.                                                                    |
 | Beneficiary information:      |                               |                |                    |
 

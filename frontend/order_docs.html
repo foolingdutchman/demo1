@@ -32,8 +32,8 @@
 		.actions { display: flex; flex-wrap: wrap; gap: 8px; }
 		.actions.related-actions { grid-column: 2 / -1; display: grid; gap: 8px; }
 		.related-document-actions { display: grid; gap: 8px; width: 100%; }
-		.related-document-row { display: grid; grid-template-columns: minmax(180px, 1fr) auto auto; align-items: center; gap: 8px; }
-		.related-document-name { min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
+		.related-document-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+		.related-document-name { flex: 1 1 180px; min-width: 0; overflow-wrap: anywhere; font-weight: 600; }
 		.related-upload-row { display: flex; padding-top: 4px; border-top: 1px solid #e7eceb; }
 		.related-upload-row .upload-row { margin-top: 8px; }
 		.delete { color: #a33b31; background: #fff0ed; border: 1px solid #f2d3ce; }
@@ -51,7 +51,7 @@
 		.waybill-table th:last-child, .waybill-table td:last-child { width: 150px; }
 		.waybill-row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 		footer { margin-top: 28px; color: #8792a4; font-size: 14px; text-align: center; }
-		@media (max-width: 700px) { header { align-items: flex-start; flex-direction: column; } main { padding: 0 16px; } .card { padding: 20px; } .document-row { grid-template-columns: 1fr; } .actions.related-actions { grid-column: auto; } .related-document-row { grid-template-columns: 1fr auto auto; } }
+		@media (max-width: 700px) { header { align-items: flex-start; flex-direction: column; } main { padding: 0 16px; } .card { padding: 20px; } .document-row { grid-template-columns: 1fr; } .actions.related-actions { grid-column: auto; } }
 	</style>
 </head>
 <body data-page="order-docs">
@@ -97,7 +97,7 @@
 	</main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="order_docs.js?v=20261127-1727"></script>
+	<script src="order_docs.js?v=20261201-ocr-retry"></script>
 	<script src="app.js?v=20261125-2025"></script>
 </body>
 </html>

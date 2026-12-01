@@ -39,6 +39,18 @@ py -3.12 -m venv .venv-ocr
 
 The main API keeps using `.venv` and invokes `.venv-ocr\Scripts\python.exe` for image OCR. OCR models are downloaded and cached on first use. No API key is required for related-document image recognition.
 
+Order-document recognition runs in background tasks, with at most two analyses running at once. Failed recognition is recorded on the documents page, where it can be retried using the stored file. Pending tasks are resumed when the order documents are opened after a server restart.
+
+Related bills of lading, certificates of origin, and phytosanitary certificates are linked to an order's waybill by their recognized bill of lading number. Multiple documents may contribute fields to one waybill; missing fields do not erase earlier recognized values. Documents without a recognized bill number, or with a number already belonging to another order, remain unlinked and show a warning. Deleting a document does not delete the waybill. Bill numbers are globally unique, and may be corrected in the waybill editor. On startup, legacy waybills are migrated with their document links; migration stops without discarding data if a legacy number is blank, belongs to multiple orders, or has conflicting field values.
+
+Certificates of origin can supply the combined vessel/voyage text and invoice number and date, including interleaved OCR table text. Existing recognized certificates are backfilled once, replacing those three fields where a value is reliably extracted; later manual edits are preserved on subsequent restarts.
+
+New purchase contracts use the `PACK_UNIT` of the order's most recently updated waybill; if it is missing, the contract shows `—`. Existing generated contracts are retained and are not automatically regenerated when a waybill changes.
+
+The waybill's Create invoice button generates PDFs from `templates/import_invoice_template.md` and saves them as related documents linked to that waybill. Each click creates a new snapshot; existing PDFs are not overwritten or automatically updated. Net weight and its supported unit (KG/KGS/KILO/KILOS or MT/MTS/TON/TONS) are required. The quantity is converted to metric tonnes and multiplied by the order's supplier price in USD/tonne; the displayed unit price follows the order (USC/lb for cotton, USD/MT for other products), while the total is in USD. Invoice date, invoice number, vessel/voyage and package unit come from the selected waybill; missing optional values show `—`. For orders with an intermediary, two invoices use the same parties, contract numbers and order price as the corresponding purchase contracts.
+
+The Create packing list button uses `templates/import_packinglist_template.md` and saves a new PDF snapshot linked to the selected waybill. It uses that waybill's package count, package unit, ports, vessel/voyage, invoice details, and net and gross weights. Weights are converted to kilograms using the waybill's weight unit; missing fields show `—`, while an invalid or unknown unit for a supplied weight prevents generation. Intermediary orders produce two packing lists with the corresponding contract parties.
+
 ## API
 
 All application data endpoints return JSON. Errors use the shape `{"error":{"code":"...","message":"..."}}`. The API uses an HTTP-only session cookie, so browser requests include credentials.
@@ -51,6 +63,10 @@ All application data endpoints return JSON. Errors use the shape `{"error":{"cod
 - `GET /api/cotton-quotations`, `PATCH /api/cotton-quotations/{row_number}` to list quotations and update editable fields with string values
 - `GET /api/orders` to list the signed-in user's orders, newest first; `POST /api/orders` to create an order from quotation fields and Sudan cotton pricing inputs
 - `GET`, `PATCH`, `DELETE /api/orders/{id}` to view, edit, or delete an order owned by the signed-in user. `PATCH` requires the complete quotation snapshot, pricing inputs, benchmark source, and delivery date; it recalculates the saved result.
+- `GET /api/waybills` lists the signed-in user's waybills. `PATCH /api/orders/{id}/waybills/{bill_number}` updates a waybill, including its bill number and certificate numbers; URL-encode the bill number.
+- `POST /api/orders/{id}/waybills/{bill_number}/invoices` creates and saves invoice PDF snapshots linked to the selected waybill.
+- `POST /api/orders/{id}/waybills/{bill_number}/packing-lists` creates and saves packing list PDF snapshots linked to the selected waybill.
+- `POST /api/orders/{id}/related-documents/{document_id}/analysis` retries recognition of a failed related document asynchronously.
 - `GET /api/uploads/{id}` and `GET /api/uploads/{id}?analyze=1`
 - `POST /api/uploads/{id}/ai-analysis` to analyze an uploaded file with the configured model API
 - `DELETE /api/uploads/{id}`

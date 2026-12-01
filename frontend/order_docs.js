@@ -16,6 +16,14 @@ const WAYBILL_FIELDS = [
 	["VOYAGE_NUMBER", "waybill.voyage_number"],
 	["COO_INOVICE_NUMBER", "waybill.coo_inovice_number"],
 	["COO_INVOICE_DATE", "waybill.coo_invoice_date"],
+	["COO_NUMBER", "waybill.coo_number"],
+	["PHYTOSANITARY_NUMBER", "waybill.phytosanitary_number"],
+	["VESSEL", "waybill.vessel"],
+	["PORT_OF_LOADING", "waybill.port_of_loading"],
+	["PORT_OF_DISCHARGE", "waybill.port_of_discharge"],
+	["COUNTRY_OF_ORIGIN", "waybill.country_of_origin"],
+	["ISSUE_DATE", "waybill.issue_date"],
+	["CONSIGNEE", "waybill.consignee"],
 ];
 const WAYBILL_METADATA_FIELDS = [
 	["product", "market.cotton_column.product"],
@@ -38,6 +46,8 @@ async function initOrderDocumentsPage() {
 	let currentRelatedDocuments = [];
 	let currentWaybills = [];
 	let pollingTimer = null;
+	let pollingInFlight = false;
+	let analysisGeneration = 0;
 	let reviewQueue = [];
 	let reviewOpen = false;
 	document.getElementById("order-docs-heading").textContent = App.t("order.number", { id });
@@ -90,6 +100,18 @@ async function initOrderDocumentsPage() {
 					uploadedAt.className = "meta";
 					uploadedAt.textContent = `${App.t("site.uploaded_at")}: ${file.created_at || "—"}`;
 					item.append(summary, uploadedAt);
+					if (file.analysis_status === "failed") {
+						const warning = document.createElement("div");
+						warning.className = "notice";
+						warning.textContent = App.t("order.document.analysis_failed");
+						item.append(warning);
+					}
+					if (file.analysis?.waybill_error) {
+						const warning = document.createElement("div");
+						warning.className = "meta";
+						warning.textContent = App.t(`waybill.${file.analysis.waybill_error}`);
+						item.append(warning);
+					}
 				} else {
 					const filename = document.createElement("div");
 					filename.className = "filename";
@@ -206,7 +228,37 @@ async function initOrderDocumentsPage() {
 							remove.disabled = false;
 						}
 					});
-					fileRow.append(fileName, download, remove);
+					fileRow.append(fileName);
+					if (file.analysis_status === "failed") {
+						const retry = document.createElement("button");
+						retry.type = "button";
+						retry.className = "secondary";
+						retry.textContent = App.t("order.document.retry_analysis");
+						retry.addEventListener("click", async () => {
+							retry.disabled = true;
+							showAnalysisNotice(App.t("order.document.retrying_analysis"));
+							try {
+								await App.api(`/api/orders/${id}/related-documents/${file.id}/analysis`, {
+									method: "POST",
+								});
+								analysisGeneration += 1;
+								render(
+									currentDocuments,
+									currentHasIntermediary,
+									currentRelatedDocuments.map((item) => item.id === file.id
+										? { ...item, analysis_status: "pending" } : item),
+									currentWaybills,
+								);
+								if (await pollAnalysis()) startPolling();
+							} catch (error) {
+								document.getElementById("document-analysis-loading")?.remove();
+								handleUnauthorized(error, next);
+								retry.disabled = false;
+							}
+						});
+						fileRow.append(retry);
+					}
+					fileRow.append(download, remove);
 					relatedActions.append(fileRow);
 				}
 				const input = document.createElement("input");
@@ -238,8 +290,7 @@ async function initOrderDocumentsPage() {
 							[...(result.documents || []), ...currentRelatedDocuments],
 							currentWaybills,
 						);
-						await pollAnalysis();
-						startPolling();
+						if (await pollAnalysis()) startPolling();
 						status.textContent = App.t("order.document.uploaded", {
 							filename: files.map((file) => file.name).join(", "),
 						});
@@ -258,127 +309,6 @@ async function initOrderDocumentsPage() {
 				actions.append(uploadRow);
 			}
 
-			function showAnalysisNotice(message) {
-				App.setNotice("");
-				const existing = document.getElementById("document-analysis-loading");
-				existing?.remove();
-				const overlay = document.createElement("div");
-				overlay.id = "document-analysis-loading";
-				overlay.className = "app-dialog-overlay";
-				const dialog = document.createElement("div");
-				dialog.className = "app-dialog";
-				const title = document.createElement("h2");
-				title.textContent = App.t("order.document.analysis_loading_title");
-				const content = document.createElement("p");
-				content.textContent = message;
-				dialog.append(title, content);
-				overlay.append(dialog);
-				document.body.append(overlay);
-			}
-
-			function showReviewDialog(file) {
-				reviewOpen = true;
-				const overlay = document.createElement("div");
-				overlay.className = "app-dialog-overlay";
-				const dialog = document.createElement("div");
-				dialog.className = "app-dialog document-review-dialog";
-				const title = document.createElement("h2");
-				title.textContent = App.t("order.document.review_title");
-				const summaryLabel = document.createElement("label");
-				summaryLabel.className = "review-field";
-				summaryLabel.textContent = App.t("order.document.summary");
-				const summary = document.createElement("textarea");
-				summary.rows = 2;
-				summary.value = file.summary || "";
-				summaryLabel.append(summary);
-				const textLabel = document.createElement("label");
-				textLabel.className = "review-field";
-				textLabel.textContent = App.t("order.document.recognized_text");
-				const recognized = document.createElement("textarea");
-				recognized.rows = 2;
-				recognized.value = file.recognized_text || file.analysis?.text || "";
-				textLabel.append(recognized);
-				const actions = document.createElement("div");
-				actions.className = "app-dialog-actions";
-				const cancel = document.createElement("button");
-				cancel.className = "app-dialog-cancel";
-				cancel.textContent = App.t("site.cancel");
-				const close = () => {
-					overlay.remove();
-					reviewOpen = false;
-					showNextReview();
-				};
-				cancel.addEventListener("click", close);
-				const save = document.createElement("button");
-				save.className = "app-dialog-confirm";
-				save.textContent = App.t("profile.save");
-				save.addEventListener("click", async () => {
-					save.disabled = true;
-					try {
-						await App.api(`/api/orders/${id}/related-documents/${file.id}`, {
-							method: "PATCH",
-							headers: { "Content-Type": "application/json" },
-							body: JSON.stringify({
-								summary: summary.value,
-								recognized_text: recognized.value,
-							}),
-						});
-						close();
-						await load();
-					} catch (error) {
-						handleUnauthorized(error, next);
-						save.disabled = false;
-					}
-				});
-				actions.append(cancel, save);
-				dialog.append(title, summaryLabel, textLabel, actions);
-				overlay.append(dialog);
-				document.body.append(overlay);
-			}
-
-			function showNextReview() {
-				if (reviewOpen || !reviewQueue.length) return;
-				showReviewDialog(reviewQueue.shift());
-			}
-
-			async function pollAnalysis() {
-				try {
-					const data = await App.api(`/api/orders/${id}/documents`);
-					const pending = (data.related_documents || []).filter(
-						(file) => file.analysis_status === "pending",
-					);
-					const newlyCompleted = (data.related_documents || []).filter(
-						(file) => file.analysis_status === "complete"
-							&& !currentRelatedDocuments.some(
-								(current) => current.id === file.id
-									&& current.analysis_status === "complete",
-							),
-					);
-					render(
-						data.documents,
-						data.has_intermediary,
-						data.related_documents || [],
-						data.waybills || [],
-					);
-					if (!pending.length) {
-						clearInterval(pollingTimer);
-						pollingTimer = null;
-						document.getElementById("document-analysis-loading")?.remove();
-						reviewQueue.push(...newlyCompleted);
-						showNextReview();
-					}
-				} catch (error) {
-					clearInterval(pollingTimer);
-					pollingTimer = null;
-					document.getElementById("document-analysis-loading")?.remove();
-					handleUnauthorized(error, next);
-				}
-			}
-
-			function startPolling() {
-				if (pollingTimer) clearInterval(pollingTimer);
-				pollingTimer = setInterval(pollAnalysis, 1500);
-			}
 			row.append(title, detail, actions);
 			list.append(row);
 		}
@@ -391,12 +321,11 @@ async function initOrderDocumentsPage() {
 			for (const waybill of waybills) {
 				const wrapper = document.createElement("div");
 				wrapper.className = "waybill-editor";
-				const source = relatedDocuments.find(
-					(document) => document.id === waybill.related_document_id,
-				);
+				const sourceIds = waybill.related_document_ids || [waybill.related_document_id];
+				const sources = relatedDocuments.filter((document) => sourceIds.includes(document.id));
 				const caption = document.createElement("div");
 				caption.className = "waybill-caption";
-				caption.textContent = source?.filename || "";
+				caption.textContent = sources.map((source) => source.filename).join(", ");
 				const table = document.createElement("table");
 				table.className = "waybill-table";
 				const thead = document.createElement("thead");
@@ -433,7 +362,36 @@ async function initOrderDocumentsPage() {
 					edit.className = "secondary";
 					edit.textContent = App.t("waybill.edit");
 					edit.addEventListener("click", renderEditRow);
-					actionCell.replaceChildren(edit);
+					function documentButton(type, label, generating, generated) {
+						const button = document.createElement("button");
+						button.type = "button";
+						button.textContent = App.t(label);
+						button.addEventListener("click", async () => {
+							button.disabled = true;
+							App.setNotice("");
+							status.textContent = App.t(generating);
+							try {
+								await App.api(
+									`/api/orders/${id}/waybills/${encodeURIComponent(waybill.BL_NUMBER)}/${type}`,
+									{ method: "POST" },
+								);
+								analysisGeneration += 1;
+								await load();
+								status.textContent = App.t(generated);
+							} catch (error) {
+								status.textContent = "";
+								handleUnauthorized(error, next);
+							} finally {
+								button.disabled = false;
+							}
+						});
+						return button;
+					}
+					actionCell.replaceChildren(
+						edit,
+						documentButton("invoices", "waybill.create_invoice", "waybill.invoice_generating", "waybill.invoice_generated"),
+						documentButton("packing-lists", "waybill.create_packing", "waybill.packing_generating", "waybill.packing_generated"),
+					);
 					displayRow.append(actionCell);
 				}
 
@@ -470,7 +428,7 @@ async function initOrderDocumentsPage() {
 						App.setNotice("");
 						try {
 							const result = await App.api(
-								`/api/orders/${id}/related-documents/${waybill.related_document_id}/waybill`,
+								`/api/orders/${id}/waybills/${encodeURIComponent(waybill.BL_NUMBER)}`,
 								{
 									method: "PATCH",
 									headers: { "Content-Type": "application/json" },
@@ -501,6 +459,141 @@ async function initOrderDocumentsPage() {
 			}
 			list.append(section);
 		}
+	}
+
+	function showAnalysisNotice(message) {
+		App.setNotice("");
+		document.getElementById("document-analysis-loading")?.remove();
+		const overlay = document.createElement("div");
+		overlay.id = "document-analysis-loading";
+		overlay.className = "app-dialog-overlay";
+		const dialog = document.createElement("div");
+		dialog.className = "app-dialog";
+		const title = document.createElement("h2");
+		title.textContent = App.t("order.document.analysis_loading_title");
+		const content = document.createElement("p");
+		content.textContent = message;
+		dialog.append(title, content);
+		overlay.append(dialog);
+		document.body.append(overlay);
+	}
+
+	function showReviewDialog(file) {
+		reviewOpen = true;
+		const overlay = document.createElement("div");
+		overlay.className = "app-dialog-overlay";
+		const dialog = document.createElement("div");
+		dialog.className = "app-dialog document-review-dialog";
+		const title = document.createElement("h2");
+		title.textContent = App.t("order.document.review_title");
+		const summaryLabel = document.createElement("label");
+		summaryLabel.className = "review-field";
+		summaryLabel.textContent = App.t("order.document.summary");
+		const summary = document.createElement("textarea");
+		summary.rows = 2;
+		summary.value = file.summary || "";
+		summaryLabel.append(summary);
+		const textLabel = document.createElement("label");
+		textLabel.className = "review-field";
+		textLabel.textContent = App.t("order.document.recognized_text");
+		const recognized = document.createElement("textarea");
+		recognized.rows = 2;
+		recognized.value = file.recognized_text || file.analysis?.text || "";
+		textLabel.append(recognized);
+		const actions = document.createElement("div");
+		actions.className = "app-dialog-actions";
+		const cancel = document.createElement("button");
+		cancel.className = "app-dialog-cancel";
+		cancel.textContent = App.t("site.cancel");
+		const close = () => {
+			overlay.remove();
+			reviewOpen = false;
+			showNextReview();
+		};
+		cancel.addEventListener("click", close);
+		const save = document.createElement("button");
+		save.className = "app-dialog-confirm";
+		save.textContent = App.t("profile.save");
+		save.addEventListener("click", async () => {
+			save.disabled = true;
+			try {
+				await App.api(`/api/orders/${id}/related-documents/${file.id}`, {
+					method: "PATCH",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						summary: summary.value,
+						recognized_text: recognized.value,
+					}),
+				});
+				close();
+				await load();
+			} catch (error) {
+				handleUnauthorized(error, next);
+				save.disabled = false;
+			}
+		});
+		actions.append(cancel, save);
+		dialog.append(title, summaryLabel, textLabel, actions);
+		overlay.append(dialog);
+		document.body.append(overlay);
+	}
+
+	function showNextReview() {
+		if (reviewOpen || !reviewQueue.length) return;
+		showReviewDialog(reviewQueue.shift());
+	}
+
+	async function pollAnalysis() {
+		if (pollingInFlight) return true;
+		pollingInFlight = true;
+		const generation = analysisGeneration;
+		try {
+			const data = await App.api(`/api/orders/${id}/documents`);
+			if (generation !== analysisGeneration) return true;
+			const files = data.related_documents || [];
+			const pending = files.some((file) => file.analysis_status === "pending");
+			const newlyCompleted = files.filter(
+				(file) => file.analysis_status === "complete"
+					&& !["commercial_invoice", "packing_list"].includes(file.analysis?.category)
+					&& !currentRelatedDocuments.some(
+						(current) => current.id === file.id && current.analysis_status === "complete",
+					),
+			);
+			const newlyFailed = files.filter(
+				(file) => file.analysis_status === "failed"
+					&& !currentRelatedDocuments.some(
+						(current) => current.id === file.id && current.analysis_status === "failed",
+					),
+			);
+			render(data.documents, data.has_intermediary, files, data.waybills || []);
+			reviewQueue.push(...newlyCompleted);
+			if (newlyFailed.length) {
+				document.getElementById("document-analysis-loading")?.remove();
+				App.setNotice(App.t("order.document.analysis_failed_files", {
+					filename: newlyFailed.map((file) => file.filename).join(", "),
+				}));
+			}
+			if (!pending) {
+				clearInterval(pollingTimer);
+				pollingTimer = null;
+				document.getElementById("document-analysis-loading")?.remove();
+				showNextReview();
+			}
+			return pending;
+		} catch (error) {
+			clearInterval(pollingTimer);
+			pollingTimer = null;
+			document.getElementById("document-analysis-loading")?.remove();
+			handleUnauthorized(error, next);
+			return false;
+		} finally {
+			pollingInFlight = false;
+		}
+	}
+
+	function startPolling() {
+		if (pollingTimer) clearInterval(pollingTimer);
+		pollingTimer = setInterval(pollAnalysis, 1500);
 	}
 
 	async function load() {

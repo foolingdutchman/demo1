@@ -24,6 +24,7 @@ TEMPLATE_PATH = Path(__file__).with_name("templates") / "purchase_contract_templ
 PRODUCT_CONDITION_RE = re.compile(
     r"^(\s*)\{\?product==([A-Z_]+):\s*(.*?)\}\s*$"
 )
+PRODUCT_BLOCK_START_RE = re.compile(r"^\s*\{\?product==([A-Z_]+):\s*$")
 USD_PER_TON_PER_USC_LB = Decimal("22.0462")
 PAGE_WIDTH, PAGE_HEIGHT = A4
 MARGIN = 42
@@ -134,6 +135,7 @@ def build_contract_context(order, username, profile=None, party_role="direct"):
         "alfatoxin": _number(order.get("aflatoxin_ppb")),
         "protein": _number(order.get("protein_percent")),
         "quantity": _number(quantity, 3),
+        "package_unit": _text(order.get("package_unit")),
         "shipment_date": _text(order.get("delivery_date")),
         "unit_price": _number(
             price_usd_per_ton / USD_PER_TON_PER_USC_LB
@@ -153,7 +155,18 @@ def render_contract_text(order, username, template_text=None, profile=None, part
         raise ContractGenerationError("Purchase contract template is unavailable") from error
     values = build_contract_context(order, username, profile, party_role)
     template_lines = []
+    block_product = None
     for line in template.splitlines():
+        if block_product is not None:
+            if line.strip() == "}":
+                block_product = None
+            elif block_product == values["product_code"]:
+                template_lines.append(line)
+            continue
+        block_start = PRODUCT_BLOCK_START_RE.fullmatch(line)
+        if block_start:
+            block_product = block_start.group(1)
+            continue
         condition = PRODUCT_CONDITION_RE.fullmatch(line)
         if condition is None:
             template_lines.append(line)
@@ -161,6 +174,8 @@ def render_contract_text(order, username, template_text=None, profile=None, part
             template_lines.append(
                 f"{condition.group(1)}{condition.group(3)}"
             )
+    if block_product is not None:
+        raise ContractGenerationError("Purchase contract template has an unclosed product block")
     try:
         rendered = "\n".join(template_lines).format(**values).strip()
     except (KeyError, ValueError) as error:
