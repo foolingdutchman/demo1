@@ -2,7 +2,6 @@ const ORDER_DOCUMENT_TYPES = [
 	["purchase_contract", "order.document.purchase_contract", true],
 	["related_documents", "order.document.related_documents", false],
 	["sales_contract", "order.document.sales_contract", false],
-	["order_contract", "order.document.order_contract", false],
 ];
 const WAYBILL_FIELDS = [
 	["BL_NUMBER", "waybill.bl_number"],
@@ -146,6 +145,15 @@ async function initOrderDocumentsPage() {
 			}
 			const actions = document.createElement("div");
 			actions.className = "actions";
+			if (type === "sales_contract") {
+				const newSale = document.createElement("button");
+				newSale.type = "button";
+				newSale.textContent = App.t("sale.create_contract");
+				newSale.addEventListener("click", () => {
+					window.location.href = `new_sale.html?id=${id}`;
+				});
+				actions.append(newSale);
+			}
 			if (savedDocument) {
 				const download = document.createElement("button");
 				download.type = "button";

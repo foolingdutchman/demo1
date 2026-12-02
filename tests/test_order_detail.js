@@ -8,11 +8,17 @@ const frontend = path.join(__dirname, "..", "frontend");
 const app = fs.readFileSync(path.join(frontend, "app.js"), "utf8");
 const order = fs.readFileSync(path.join(frontend, "order.js"), "utf8");
 const detail = fs.readFileSync(path.join(frontend, "order_detail.js"), "utf8");
+const progress = {
+	shipment_percent: 125, documents_percent: 33.3333, sales_percent: 50,
+	missing_waybill_weights: 1, uncounted_documents: 1, invalid_sales: 0,
+};
 
 test("order detail renders snapshots, edits fields and confirms deletion", async () => {
 	function element() {
 		return {
 			children: [], events: {}, textContent: "", value: "", hidden: false,
+			style: {}, attributes: {},
+			setAttribute(key, value) { this.attributes[key] = value; },
 			append(...items) { this.children.push(...items); },
 			replaceChildren(...items) { this.children = items; },
 			addEventListener(name, callback) { this.events[name] = callback; },
@@ -23,18 +29,20 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	const document = {
 		documentElement: { lang: "en" },
 		addEventListener() {},
-		createElement: element,
+		createElement(tag) { return { ...element(), tagName: tag.toUpperCase() }; },
 		getElementById(id) {
 			if (!elements.has(id)) elements.set(id, element());
 			return elements.get(id);
 		},
 	};
 	let confirmed = false;
+	const loadedProgress = { ...progress };
 	const window = { location: { href: "" } };
 	const saved = {
 		id: 5, source_quotation_product: "cotton", created_at: "2026-11-23 01:02:03",
 		delivery_date: "2026-12-10", package_unit: "BALES",
 		quotation_date: "2026-11-23", source_quotation_id: 4, batch_number: "<script>",
+		quantity_tons: 120, supplier_price_usd_per_ton: 1102.31, supplier_quote_basis: "FOB",
 		supplier_id: 3, supplier_short_name: "SUD",
 		intermediary_id: 4, intermediary_short_name: "BROKER",
 		benchmark_source: "manual", pricing_inputs: {
@@ -48,6 +56,16 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 		},
 	};
 	const calls = [];
+	const waybills = [
+		{ BL_NUMBER: "<script>", BL_NET_WEIGHT: 0, WEIGHT_UNIT: "KG", ARRIVAL_DATE: "2026-12-01" },
+		{ BL_NUMBER: "BL-2", product: "cotton", origin: "Sudan", BL_NET_WEIGHT: 5, WEIGHT_UNIT: "MT" },
+	];
+	const sales = [
+		{ id: 8, seller_name: "Seller", buyer_name: "<img onerror=alert(1)>", currency: "USD",
+			unit_price: "2.50", price_unit: "LB", quantity: "100", quantity_unit: "KG",
+			total_amount: "551.16", delivery_date: "2026-12-20" },
+		{ id: 9, seller_name: "Other", currency: "CNY", price_unit: "MT", quantity: 0, quantity_unit: "MT" },
+	];
 	let notice = "";
 	const context = vm.createContext({
 		document, window, location: { search: "?id=5" }, URLSearchParams, Intl,
@@ -63,6 +81,8 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 					] };
 				}
 				calls.push({ url, options });
+				if (url === "/api/orders/5/documents") return { waybills };
+				if (url === "/api/orders/5/sales") return { sales };
 				assert.equal(url, "/api/orders/5");
 				if (options.method === "PATCH") {
 					const payload = JSON.parse(options.body);
@@ -72,7 +92,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 					return { ok: true };
 				}
 				if (options.method === "DELETE") return { ok: true };
-				return { order: saved };
+				return { order: saved, progress: loadedProgress };
 			},
 		},
 	});
@@ -81,14 +101,53 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	vm.runInContext(detail, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDetailPage()", context);
+	const waybillRows = elements.get("order-waybill-table").children[0].children[0].children[1].children;
+	assert.equal(waybillRows.length, 2);
+	assert.equal(waybillRows[0].children[0].textContent, "<script>");
+	assert.equal(waybillRows[0].children[0].children.length, 0);
+	assert.equal(waybillRows[0].children[1].textContent, "—");
+	assert.equal(waybillRows[0].children[3].textContent, "0");
+	assert.equal(waybillRows[0].children[5].textContent, "KG");
+	assert.equal(waybillRows[1].children[0].textContent, "BL-2");
+	const saleRows = elements.get("order-sales-table").children[0].children[0].children[1].children;
+	assert.equal(saleRows.length, 2);
+	assert.equal(saleRows[0].children[3].textContent, "<img onerror=alert(1)>");
+	assert.equal(saleRows[0].children[3].children.length, 0);
+	assert.equal(saleRows[0].children[6].textContent, "2.50 USD/LB");
+	assert.equal(saleRows[0].children[7].textContent, "100 KG");
+	assert.equal(saleRows[0].children[8].textContent, "551.16 USD");
+	assert.equal(saleRows[1].children[7].textContent, "0 MT");
+	const progressView = elements.get("order-progress");
+	const rings = progressView.children[1].children;
+	assert.equal(rings[0].children[0].children[0].textContent, "125%");
+	assert.match(rings[0].children[0].style.background, /100%/);
+	assert.equal(rings[0].children[0].attributes["aria-label"], "order.progress_shipment: 125%");
+	assert.equal(rings[1].children[0].children[0].textContent, "33.3%");
+	assert.equal(rings[2].children[0].children[0].textContent, "50%");
+	assert.equal(progressView.children[2].textContent, "order.progress_missing_weights");
+	assert.equal(progressView.children[3].textContent, "order.progress_uncounted_documents");
 	const content = elements.get("order-detail-content");
 	const quoteFields = content.children[2].children;
+	const extraQuote = content.children[3];
+	const extraFields = extraQuote.children[1].children;
 	const find = (fields, name) =>
 		fields.find((field) => field.children[0].textContent === name).children[1];
-	assert.equal(find(quoteFields, "market.cotton_column.batch_number").textContent, "<script>");
+	assert.equal(quoteFields.length, 8);
+	assert.equal(find(quoteFields, "order.created_at").textContent, "2026-11-23 01:02:03");
 	assert.equal(find(quoteFields, "supplier.select").textContent, "SUD");
+	assert.equal(find(quoteFields, "supplier.intermediary_select").textContent, "BROKER");
+	assert.equal(find(quoteFields, "order.supplier_price").textContent, "50");
+	assert.equal(find(quoteFields, "order.purchase_quantity").textContent, "120");
+	assert.equal(find(quoteFields, "market.sudan_quote_basis_label").textContent, "market.sudan_fob_basis");
+	assert.equal(find(quoteFields, "market.cotton_column.quotation_date").textContent, "2026-11-23");
 	assert.equal(find(quoteFields, "order.delivery_date").textContent, "2026-12-10");
-	assert.equal(find(quoteFields, "order.package_unit").textContent, "BALES");
+	assert.equal(extraQuote.tagName, "DETAILS");
+	assert.ok(!extraQuote.open);
+	assert.equal(extraQuote.children[0].textContent, "order.more_quote_details");
+	assert.equal(find(extraFields, "market.cotton_column.batch_number").textContent, "<script>");
+	assert.equal(find(extraFields, "order.package_unit").textContent, "BALES");
+	assert.equal(find(extraFields, "order.source_quotation").textContent, "4");
+	assert.ok(!extraFields.some((field) => field.children[0].textContent === "market.cotton_column.quotation_date"));
 	assert.match(content.children[7].children[1].textContent, /"fx_cny_per_usd": 6.7/);
 	elements.get("order-documents").events.click();
 	assert.equal(window.location.href, "order_docs.html?id=5");
@@ -109,7 +168,13 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	find(quoteInputs, "order.delivery_date").value = "2026-12-10";
 	find(quoteInputs, "market.cotton_column.batch_number").value = "edited";
 	find(pricingInputs, "order.price_required").value = "50";
+	loadedProgress.shipment_percent = null;
+	loadedProgress.sales_percent = null;
+	waybills.push({ BL_NUMBER: "BL-3" });
+	sales.push({ id: 10 });
 	await elements.get("order-edit-form").events.submit({ preventDefault() {} });
+	assert.equal(elements.get("order-waybill-table").children[0].children[0].children[1].children.length, 3);
+	assert.equal(elements.get("order-sales-table").children[0].children[0].children[1].children.length, 3);
 	const payload = JSON.parse(calls.find((call) => call.options.method === "PATCH").options.body);
 	assert.equal(payload.delivery_date, "2026-12-10");
 	assert.equal(payload.package_unit, "CARTONS");
@@ -120,8 +185,10 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.ok(Math.abs(Number(payload.pricing_supplier_quote_usd_per_ton) - 1102.31) < 1e-8);
 	assert.equal(elements.get("order-detail-status").textContent, "order.updated");
 	assert.equal(elements.get("order-edit-form").hidden, true);
-	assert.equal(find(content.children[2].children, "market.cotton_column.batch_number").textContent, "edited");
-	assert.equal(find(content.children[2].children, "order.package_unit").textContent, "CARTONS");
+	assert.equal(progressView.children[1].children[0].children[0].children[0].textContent, "—");
+	assert.equal(progressView.children[4].textContent, "order.progress_invalid_quantity");
+	assert.equal(find(content.children[3].children[1].children, "market.cotton_column.batch_number").textContent, "edited");
+	assert.equal(find(content.children[3].children[1].children, "order.package_unit").textContent, "CARTONS");
 	const deleteButton = elements.get("order-delete");
 	await deleteButton.events.click();
 	assert.equal(calls.filter((call) => call.options.method === "DELETE").length, 0);
@@ -132,10 +199,128 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(notice, "");
 });
 
+test("purchase estimates can be edited, confirmed and saved without losing quotation fields", async () => {
+	function element(tag) {
+		return {
+			tagName: tag?.toUpperCase(), children: [], events: {}, textContent: "", value: "", hidden: false,
+			style: {}, setAttribute() {},
+			append(...items) { this.children.push(...items); },
+			replaceChildren(...items) { this.children = items; },
+			addEventListener(name, callback) { this.events[name] = callback; },
+		};
+	}
+	const elements = new Map();
+	const document = {
+		documentElement: { lang: "en" },
+		addEventListener() {},
+		createElement: element,
+		getElementById(id) {
+			if (!elements.has(id)) elements.set(id, element());
+			return elements.get(id);
+		},
+	};
+	const saved = {
+		id: 5, source_quotation_product: "cotton", benchmark_source: "manual",
+		supplier_id: 3, intermediary_id: 4, delivery_date: "2026-12-10", package_unit: "BALES",
+		quotation_date: "2026-11-23", batch_number: "batch-1", net_weight_tons: 100,
+		source_filename: "source.xlsx", source_sheet_name: "cotton",
+		pricing_inputs: {
+			quantity_tons: "100", supplier_quote_usd_per_ton: "1102.31",
+			supplier_quote_basis: "CIF", fx_cny_per_usd: "6.7",
+		},
+		pricing_result: {
+			max_target_cif_usd_per_ton: 1200, break_even_cif_usd_per_ton: 1300,
+			supplier_evaluation: { cif_usd_per_ton: 1200, profit_cny_per_ton: 400 },
+		},
+	};
+	let confirmed = false;
+	let fail = false;
+	let notice = "";
+	let payload;
+	let patches = 0;
+	const context = vm.createContext({
+		document, window: { location: { href: "" } }, location: { search: "?id=5" },
+		URLSearchParams, Intl,
+		App: {
+			t(key) { return key; },
+			setNotice(message) { notice = message; },
+			async confirm(message) {
+				assert.equal(message, "order.confirm_recalculate");
+				return confirmed;
+			},
+			async api(url, options = {}) {
+				if (url === "/api/suppliers") return { suppliers: [] };
+				if (url === "/api/orders/5/documents") return { waybills: [] };
+				if (url === "/api/orders/5/sales") return { sales: [] };
+				if (options.method === "PATCH") {
+					patches++;
+					payload = JSON.parse(options.body);
+					if (fail) throw new Error("save failed");
+					saved.pricing_inputs = Object.fromEntries(
+						Object.entries(payload).filter(([key]) => key.startsWith("pricing_"))
+							.map(([key, value]) => [key.slice(8), value]),
+					);
+					saved.pricing_result.max_target_cif_usd_per_ton = 1500;
+					return { ok: true, purchase_contract_deleted: true };
+				}
+				return { order: saved, progress };
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext(order, context);
+	vm.runInContext(detail, context);
+	vm.runInContext("initAuthenticatedPage = async () => true", context);
+	await vm.runInContext("initOrderDetailPage()", context);
+	const content = elements.get("order-detail-content");
+	const details = content.children[6];
+	assert.equal(details.tagName, "DETAILS");
+	assert.ok(!details.open);
+	assert.equal(details.children[0].textContent, "order.pricing_details");
+	assert.equal(content.children[4].textContent, "order.snapshot_result");
+	const body = details.children[1];
+	body.children[1].events.click();
+	let form = body.children[0];
+	const find = (name) => form.children[0].children.find(
+		(field) => field.children[0].textContent === name,
+	).children[1];
+	assert.equal(form.children[0].children.length, 22);
+	assert.equal(find("market.sudan_fx_label").value, "6.7");
+	find("market.sudan_fx_label").value = "7.1";
+	find("order.price_required").value = "55";
+	await form.events.submit({ preventDefault() {} });
+	assert.equal(patches, 0);
+	assert.equal(find("market.sudan_fx_label").value, "7.1");
+	confirmed = true;
+	fail = true;
+	await form.events.submit({ preventDefault() {} });
+	assert.equal(notice, "save failed");
+	assert.equal(find("market.sudan_fx_label").value, "7.1");
+	assert.equal(form.children[1].children[0].disabled, false);
+	fail = false;
+	await form.events.submit({ preventDefault() {} });
+	assert.equal(payload.quotation_net_weight_tons, "100");
+	assert.equal(payload.quotation_source_filename, "source.xlsx");
+	assert.equal(payload.delivery_date, "2026-12-10");
+	assert.equal(payload.supplier_id, "3");
+	assert.equal(payload.intermediary_id, "4");
+	assert.equal(payload.pricing_fx_cny_per_usd, "7.1");
+	assert.ok(Math.abs(Number(payload.pricing_supplier_quote_usd_per_ton) - 1212.541) < 1e-8);
+	assert.equal(elements.get("order-detail-status").textContent, "order.updated_contract_deleted");
+	assert.equal(content.children[5].children[0].children[1].textContent, "1,500 USD/t");
+	const updatedBody = content.children[6].children[1];
+	updatedBody.children[1].events.click();
+	form = updatedBody.children[0];
+	assert.equal(find("market.sudan_fx_label").value, "7.1");
+	form.children[1].children[1].events.click();
+	assert.equal(updatedBody.children[1].textContent, "order.recalculate");
+});
+
 test("saving an unchanged sparse order uses complete pricing defaults", async () => {
 	function element() {
 		return {
 			children: [], events: {}, textContent: "", value: "", hidden: false,
+			style: {}, setAttribute() {},
 			append(...items) { this.children.push(...items); },
 			replaceChildren(...items) { this.children = items; },
 			addEventListener(name, callback) { this.events[name] = callback; },
@@ -188,11 +373,13 @@ test("saving an unchanged sparse order uses complete pricing defaults", async ()
 						{ id: 4, short_name: "BROKER", company_name: "Broker" },
 					] };
 				}
+				if (url === "/api/orders/7/documents") return { waybills: [] };
+				if (url === "/api/orders/7/sales") return { sales: [] };
 				if (options.method === "PATCH") {
 					context.payload = JSON.parse(options.body);
 					return { ok: true };
 				}
-				return { order: orderData };
+				return { order: orderData, progress };
 			},
 		},
 	});
@@ -217,6 +404,7 @@ test("order detail uses quotation fields for the saved product", async () => {
 	function element() {
 		return {
 			children: [], events: {}, textContent: "", value: "", hidden: false,
+			style: {}, setAttribute() {},
 			append(...items) { this.children.push(...items); },
 			replaceChildren(...items) { this.children = items; },
 			addEventListener(name, callback) { this.events[name] = callback; },
@@ -261,11 +449,13 @@ test("order detail uses quotation fields for the saved product", async () => {
 						{ id: 4, short_name: "BROKER", company_name: "Broker" },
 					] };
 				}
+				if (url === "/api/orders/6/documents") return { waybills: [] };
+				if (url === "/api/orders/6/sales") return { sales: [] };
 				if (options.method === "PATCH") {
 					context.lastPayload = JSON.parse(options.body);
 					return { ok: true };
 				}
-				return { order: saved };
+				return { order: saved, progress };
 			},
 		},
 	});
@@ -274,7 +464,13 @@ test("order detail uses quotation fields for the saved product", async () => {
 	vm.runInContext(detail, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDetailPage()", context);
-	const quoteFields = elements.get("order-detail-content").children[2].children;
+	const content = elements.get("order-detail-content");
+	const visibleFields = content.children[2].children;
+	const visible = (name) => visibleFields.find((field) => field.children[0].textContent === name).children[1].textContent;
+	assert.equal(visible("order.supplier_price_usd"), "1400");
+	assert.equal(visible("order.purchase_quantity"), "100");
+	assert.equal(visible("supplier.intermediary_select"), "—");
+	const quoteFields = content.children[3].children[1].children;
 	const labels = quoteFields.map((field) => field.children[0].textContent);
 	assert.ok(labels.includes("market.cotton_column.oil_percent"));
 	assert.ok(labels.includes("market.cotton_column.crop_year"));
@@ -293,4 +489,69 @@ test("order detail uses quotation fields for the saved product", async () => {
 	find(pricingInputs, "order.quantity_required").value = "100";
 	await elements.get("order-edit-form").events.submit({ preventDefault() {} });
 	assert.equal(context.lastPayload.product, "sesame");
+});
+
+test("order tables distinguish empty lists, invalid responses and independent request errors", async () => {
+	function element(tag) {
+		return {
+			tagName: tag?.toUpperCase(), children: [], events: {}, textContent: "", value: "", hidden: false,
+			style: {}, setAttribute() {},
+			append(...items) { this.children.push(...items); },
+			replaceChildren(...items) { this.children = items; },
+			addEventListener(name, callback) { this.events[name] = callback; },
+		};
+	}
+	const unauthorized = new Error("session expired");
+	unauthorized.status = 401;
+	for (const scenario of [
+		{ waybills: { waybills: [] }, sales: { sales: [] }, expectedWaybills: "waybill.list_empty", expectedSales: "sale.empty" },
+		{ waybills: new Error("network error"), sales: { sales: [{ id: 8 }] }, expectedWaybills: "order.table_failed: network error" },
+		{ waybills: { waybills: [{ BL_NUMBER: "BL-1" }] }, sales: null, expectedSales: "order.table_failed: sale.list_invalid" },
+		{ waybills: unauthorized, sales: { sales: [] }, expectedWaybills: "order.table_failed: session expired", expectedSales: "sale.empty", redirect: true },
+	]) {
+		const elements = new Map();
+		const document = {
+			documentElement: { lang: "en" }, addEventListener() {}, createElement: element,
+			getElementById(id) {
+				if (!elements.has(id)) elements.set(id, element());
+				return elements.get(id);
+			},
+		};
+		const window = { location: { href: "" } };
+		const context = vm.createContext({
+			document, window, location: { search: "?id=5" }, URLSearchParams, Intl,
+			App: {
+				t(key, values = {}) { return key === "order.table_failed" ? `${key}: ${values.error}` : key; },
+				setNotice() {},
+				async api(url) {
+					if (url === "/api/suppliers") return { suppliers: [] };
+					if (url === "/api/orders/5") return {
+						order: {
+							id: 5, source_quotation_product: "cotton", pricing_inputs: {},
+							pricing_result: {
+								max_target_cif_usd_per_ton: 1200, break_even_cif_usd_per_ton: 1200,
+								supplier_evaluation: { cif_usd_per_ton: 1200, profit_cny_per_ton: 0 },
+							},
+						}, progress,
+					};
+					const result = url === "/api/orders/5/documents" ? scenario.waybills : scenario.sales;
+					if (result instanceof Error) throw result;
+					return result;
+				},
+			},
+		});
+		vm.runInContext(app, context);
+		vm.runInContext(order, context);
+		vm.runInContext(detail, context);
+		vm.runInContext("initAuthenticatedPage = async () => true", context);
+		await vm.runInContext("initOrderDetailPage()", context);
+		const waybillTable = elements.get("order-waybill-table");
+		const salesTable = elements.get("order-sales-table");
+		if (scenario.expectedWaybills) assert.equal(waybillTable.textContent, scenario.expectedWaybills);
+		else assert.equal(waybillTable.children[0].children[0].children[1].children.length, 1);
+		if (scenario.expectedSales) assert.equal(salesTable.textContent, scenario.expectedSales);
+		else assert.equal(salesTable.children[0].children[0].children[1].children.length, 1);
+		assert.ok(elements.get("order-detail-content").children.length);
+		if (scenario.redirect) assert.equal(window.location.href, "login.html?next=order_detail.html%3Fid%3D5");
+	}
 });

@@ -34,6 +34,8 @@ def initialize_database():
                 password_hash BLOB NOT NULL,
                 company_name TEXT,
                 company_address TEXT,
+                company_name_zh TEXT,
+                company_address_zh TEXT,
                 foreign_bank_account TEXT,
                 cny_bank_account TEXT
             )"""
@@ -44,6 +46,8 @@ def initialize_database():
         for column in (
             "company_name",
             "company_address",
+            "company_name_zh",
+            "company_address_zh",
             "foreign_bank_account",
             "cny_bank_account",
         ):
@@ -87,6 +91,7 @@ def initialize_database():
         initialize_cotton_quotations(connection)
         initialize_product_price_tables(connection)
         initialize_orders(connection)
+        initialize_sales(connection)
         initialize_order_documents(connection)
         initialize_suppliers(connection)
         initialize_order_related_documents(connection)
@@ -201,6 +206,56 @@ def initialize_orders(connection):
            WHERE source_quotation_id IS NOT NULL
              AND (origin IS NULL OR product IS NULL)"""
     )
+
+
+def initialize_sales(connection):
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS company_profiles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            company_name TEXT NOT NULL,
+            company_address TEXT NOT NULL,
+            company_name_zh TEXT,
+            company_address_zh TEXT,
+            foreign_bank_account TEXT,
+            cny_bank_account TEXT
+        )"""
+    )
+    profile_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(company_profiles)")
+    }
+    for column in ("company_name_zh", "company_address_zh"):
+        if column not in profile_columns:
+            connection.execute(f"ALTER TABLE company_profiles ADD COLUMN {column} TEXT")
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS sales (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL REFERENCES orders(id),
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            buyer_id INTEGER NOT NULL REFERENCES suppliers(id),
+            seller_name TEXT NOT NULL,
+            seller_address TEXT NOT NULL,
+            seller_foreign_bank_account TEXT,
+            seller_cny_bank_account TEXT,
+            buyer_name TEXT NOT NULL,
+            buyer_address TEXT NOT NULL,
+            product TEXT,
+            currency TEXT NOT NULL,
+            price_unit TEXT NOT NULL,
+            unit_price TEXT NOT NULL,
+            quantity TEXT NOT NULL,
+            quantity_unit TEXT,
+            total_amount TEXT,
+            delivery_date TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+    sales_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(sales)")
+    }
+    for column in ("quantity_unit", "total_amount"):
+        if column not in sales_columns:
+            connection.execute(f"ALTER TABLE sales ADD COLUMN {column} TEXT")
 
 
 def initialize_suppliers(connection):
@@ -624,7 +679,7 @@ def create_user(username, salt, password_hash):
 def get_user_profile(user_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
         row = connection.execute(
-            """SELECT username, company_name, company_address,
+            """SELECT username, company_name, company_address, company_name_zh, company_address_zh,
                       foreign_bank_account, cny_bank_account
                FROM users WHERE id = ?""",
             (user_id,),
@@ -636,6 +691,8 @@ def get_user_profile(user_id):
             "username",
             "company_name",
             "company_address",
+            "company_name_zh",
+            "company_address_zh",
             "foreign_bank_account",
             "cny_bank_account",
         ),
@@ -644,14 +701,16 @@ def get_user_profile(user_id):
 
 
 def update_user_profile(user_id, fields):
-    columns = (
+    required = (
         "company_name",
         "company_address",
         "foreign_bank_account",
         "cny_bank_account",
     )
-    if fields.keys() != set(columns):
+    optional = ("company_name_zh", "company_address_zh")
+    if not set(required) <= fields.keys() or fields.keys() - set(required + optional):
         raise ValueError("Invalid profile fields")
+    columns = required + tuple(column for column in optional if column in fields)
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         cursor = connection.execute(
             f"UPDATE users SET {', '.join(f'{column} = ?' for column in columns)} "
@@ -954,7 +1013,7 @@ WAYBILL_FIELDS = (
 
 def _merge_recognized_waybill(connection, user_id, order_id, document_id, analysis):
     category = analysis.get("category")
-    if category not in ("bill_of_lading", "certificate_of_origin", "phytosanitary_certificate"):
+    if category not in ("bill_of_lading", "certificate_of_origin", "phytosanitary_certificate", "fumigation_certificate"):
         return
     fields = analysis.get("fields") or {}
     recognized = analysis.get("waybill") or fields
@@ -1164,6 +1223,33 @@ def list_waybills(user_id, order_id=None):
             parameters,
         ).fetchall()
         return [get_waybill(connection, row[0]) for row in rows]
+
+
+def order_progress_data(user_id, order_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN")
+        order = connection.execute(
+            "SELECT quantity_tons FROM orders WHERE id = ? AND user_id = ?",
+            (order_id, user_id),
+        ).fetchone()
+        if order is None:
+            return None
+        waybills = connection.execute(
+            "SELECT BL_NUMBER, BL_NET_WEIGHT, WEIGHT_UNIT FROM waybills WHERE order_id = ?",
+            (order_id,),
+        ).fetchall()
+        documents = connection.execute(
+            """SELECT d.category, d.analysis_status, d.recognized_text, wd.BL_NUMBER
+               FROM order_related_documents d
+               LEFT JOIN waybill_documents wd ON wd.related_document_id = d.id
+               WHERE d.order_id = ? AND d.user_id = ?""",
+            (order_id, user_id),
+        ).fetchall()
+        sales = connection.execute(
+            "SELECT quantity, COALESCE(quantity_unit, price_unit) FROM sales WHERE order_id = ? AND user_id = ?",
+            (order_id, user_id),
+        ).fetchall()
+    return order[0], waybills, documents, sales
 
 
 def get_latest_waybill_pack_unit(user_id, order_id):
@@ -1581,6 +1667,10 @@ def delete_order(user_id, order_id):
             "DELETE FROM orders WHERE id = ? AND user_id = ?", (order_id, user_id)
         )
         if cursor.rowcount:
+            connection.execute(
+                "DELETE FROM sales WHERE order_id = ? AND user_id = ?",
+                (order_id, user_id),
+            )
             connection.execute(
                 """DELETE FROM waybill_documents WHERE BL_NUMBER IN (
                        SELECT BL_NUMBER FROM waybills WHERE order_id = ?

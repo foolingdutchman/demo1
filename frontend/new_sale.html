@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>新建销售单</title>
+	<style>
+		* { box-sizing: border-box; }
+		body { margin: 0; color: #233047; background: linear-gradient(145deg, #edf5f3, #f8f5ed); font-family: "Microsoft YaHei", sans-serif; }
+		header { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 16px; padding: 22px 8%; background: #fff; }
+		a { color: #087f70; }
+		.brand { font-size: 20px; font-weight: 700; text-decoration: none; }
+		.account, .actions, .language-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+		button { min-height: 38px; padding: 8px 14px; color: #fff; background: #087f70; border: 0; border-radius: 7px; font: inherit; cursor: pointer; }
+		button:disabled { opacity: .6; }
+		.language-switch button { color: #087f70; background: #f1f5f4; border: 1px solid #dfe8e5; }
+		main { width: min(900px, 100%); margin: 4vh auto; padding: 0 24px; }
+		.card { padding: 28px; background: #fff; border-radius: 16px; box-shadow: 0 12px 35px #24344a12; }
+		.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+		label { display: grid; gap: 6px; color: #46546a; font-size: 13px; }
+		input, select, textarea { width: 100%; padding: 10px; border: 1px solid #cbd6d3; border-radius: 7px; font: inherit; }
+		textarea { min-height: 70px; resize: vertical; }
+		.actions { margin-top: 16px; }
+		.notice { color: #9c2f25; }
+		.status { color: #087f70; }
+		.notice:empty, .status:empty { display: none; }
+		.sale-row { padding: 10px 0; border-bottom: 1px solid #dfe8e5; overflow-wrap: anywhere; }
+		footer { margin-top: 28px; color: #8792a4; text-align: center; }
+	</style>
+</head>
+<body data-page="new-sale">
+	<header>
+		<a class="brand" href="assets.html" data-i18n="site.title"></a>
+		<div class="account">
+			<span id="username"></span>
+			<a id="sale-back" href="order.html" data-i18n="sale.back"></a>
+			<button id="logout-button" type="button" data-i18n="site.logout"></button>
+			<div class="language-switch" id="language-switch"></div>
+		</div>
+	</header>
+	<main><section class="card">
+		<h1 data-i18n="sale.title"></h1>
+		<p id="sale-order"></p>
+		<p data-i18n="sale.no_pdf"></p>
+		<p class="notice" id="notice" role="alert"></p>
+		<p class="status" id="sale-status" role="status"></p>
+		<form id="sale-form">
+			<div class="fields">
+				<label><span data-i18n="sale.seller"></span><select id="sale-seller" required></select></label>
+				<label><span data-i18n="sale.buyer"></span><select id="sale-buyer" required></select></label>
+				<label><span data-i18n="sale.price_unit"></span><select id="sale-unit" required><option value="USD/MT">USD/MT</option><option value="CNY/MT" selected>CNY/MT</option><option value="USD/LB">USD/LB</option><option value="CNY/LB">CNY/LB</option><option value="USD/KG">USD/KG</option><option value="CNY/KG">CNY/KG</option></select></label>
+				<label><span data-i18n="sale.price"></span><input id="sale-price" type="number" min="0.000001" step="0.000001" required></label>
+				<label><span data-i18n="sale.quantity"></span><input id="sale-quantity" type="number" min="0.000001" step="0.000001" required></label>
+				<label><span data-i18n="sale.quantity_unit"></span><select id="sale-quantity-unit" required><option value="MT">MT</option><option value="KG">KG</option><option value="LB">LB</option></select></label>
+				<label><span data-i18n="sale.delivery"></span><input id="sale-delivery" type="date" required></label>
+			</div>
+			<p id="sale-seller-details"></p>
+			<p id="sale-buyer-details"></p>
+			<div class="actions"><button id="sale-save" type="submit" disabled data-i18n="sale.save"></button><a href="user_info.html" target="_blank" rel="noopener" data-i18n="sale.manage_profiles"></a><button type="button" id="sale-refresh-profiles" data-i18n="sale.refresh_profiles"></button></div>
+		</form>
+		<h2 data-i18n="sale.add_buyer"></h2>
+		<form id="sale-buyer-form">
+			<div class="fields">
+				<label><span data-i18n="supplier.short_name"></span><input name="short_name" maxlength="200" required></label>
+				<label><span data-i18n="supplier.company_name"></span><input name="company_name" maxlength="500" required></label>
+				<label><span data-i18n="supplier.address"></span><textarea name="company_address" maxlength="2000" required></textarea></label>
+				<label><span data-i18n="supplier.bank_account"></span><textarea name="bank_account" maxlength="2000"></textarea></label>
+			</div>
+			<div class="actions"><button id="sale-buyer-save" type="submit" disabled data-i18n="sale.add_buyer"></button></div>
+		</form>
+		<h2 data-i18n="sale.existing"></h2>
+		<div id="sale-list" aria-live="polite"></div>
+	</section><footer data-i18n="site.footer"></footer></main>
+	<script src="api-config.js"></script>
+	<script src="client.js"></script>
+	<script src="new_sale.js?v=20261202-units"></script>
+	<script src="app.js?v=20261202-sales"></script>
+</body>
+</html>

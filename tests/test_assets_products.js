@@ -64,6 +64,12 @@ test("assets separates cotton from financial prices and lists trade products", (
 	);
 });
 
+test("authenticated home places market and trade boards side by side only on wide screens", () => {
+	assert.match(html, /<div class="market-boards">\s*<section class="market"[\s\S]*?<\/section>\s*<section class="trade-products"[\s\S]*?<\/section>\s*<\/div>/);
+	assert.match(html, /\.market-boards \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); gap: 20px; \}/);
+	assert.match(html, /@media \(max-width: 900px\) \{ \.market-boards \{ grid-template-columns: 1fr; \} \}/);
+});
+
 test("product purchase forms use the live benchmark and exclude source and quota inputs", () => {
 	for (const page of [productDetailHtml, financialDetailHtml]) {
 		const panel = page.match(

@@ -481,7 +481,7 @@ test("stale polling responses do not restore failure after a retry", async () =>
 });
 
 test("order documents lists categories, generates, and downloads purchase contract", async () => {
-	assert.equal((page.match(/class="document-row"/g) || []).length, 4);
+	assert.equal((page.match(/class="document-row"/g) || []).length, 3);
 	assert.doesNotMatch(page, /<button[^>]+disabled/);
 	const elements = new Map();
 	const document = {
@@ -505,12 +505,16 @@ test("order documents lists categories, generates, and downloads purchase contra
 			async api(path, options = {}) {
 				calls.push({ path, options });
 				if (options.method === "POST") {
-					stored = [{
-						id: 1,
-						document_type: "purchase_contract",
-						filename: "purchase-contract-5.pdf",
-						created_at: "2026-11-24 03:00:00",
-					}];
+					stored = [
+						{
+							id: 1,
+							document_type: "purchase_contract",
+							filename: "purchase-contract-5.pdf",
+							created_at: "2026-11-24 03:00:00",
+						},
+						{ document_type: "sales_contract", filename: "sales-contract-5.pdf" },
+						{ document_type: "order_contract", filename: "order-contract-5.pdf" },
+					];
 					return { documents: stored, document: stored[0] };
 				}
 				return { documents: stored };
@@ -523,23 +527,31 @@ test("order documents lists categories, generates, and downloads purchase contra
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
 	const list = elements.get("order-docs-list");
-	assert.equal(list.children.length, 4);
+	assert.equal(list.children.length, 3);
 	assert.equal(list.children[0].children[2].children[0].textContent, "order.contract");
 	assert.equal(
 		list.children[1].children[2].children[1].children[1].textContent,
 		"order.document.upload",
 	);
+	assert.equal(list.children[2].children[0].textContent, "order.document.sales_contract");
 	assert.equal(list.children[2].children[1].children[0].textContent, "order.document.empty");
+	assert.equal(list.children[2].children[2].children[0].textContent, "sale.create_contract");
+	list.children[2].children[2].children[0].events.click();
+	assert.equal(window.location.href, "new_sale.html?id=5");
 	await list.children[0].children[2].children[0].events.click();
 	assert.equal(calls[1].options.method, "POST");
 	assert.equal(
 		list.children[0].children[1].children[0].children[0].textContent,
 		"purchase-contract-5.pdf",
 	);
+	assert.equal(list.children.length, 3);
+	assert.equal(list.children[2].children[1].children[0].children[0].textContent, "sales-contract-5.pdf");
+	assert.equal(list.children[2].children[2].children[0].textContent, "sale.create_contract");
+	await list.children[2].children[2].children[1].events.click();
 	await list.children[0].children[2].children[0].events.click();
 	assert.deepEqual(
 		downloads,
-		["/api/orders/5/documents/purchase_contract/content"],
+		["/api/orders/5/documents/sales_contract/content", "/api/orders/5/documents/purchase_contract/content"],
 	);
 });
 
@@ -688,6 +700,9 @@ test("intermediary documents display two generated contracts", async () => {
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
 	const list = elements.get("order-docs-list");
+	assert.equal(list.children.length, 4);
+	assert.equal(list.children[3].children[0].textContent, "order.document.sales_contract");
+	assert.equal(list.children[3].children[2].children[0].textContent, "sale.create_contract");
 	await list.children[0].children[2].children[0].events.click();
 	assert.equal(
 		list.children[0].children[1].children[0].children[0].textContent,

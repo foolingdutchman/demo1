@@ -19,11 +19,13 @@ import image_analysis
 import import_invoice
 import import_packinglist
 import order_manager
+import order_progress
 import outcall_api
 import pdf_analysis
 import purchase_contract
 import quotation_manager
 import products_pricing
+import sale_manager
 from ai_analysis import TEXT_EXTENSIONS, decode_text_file
 from excel_analysis import EXCEL_EXTENSIONS, ExcelAnalysisError, build_excel_analysis
 from i18n import SUPPORTED_LOCALES, get_locale, get_messages, translate
@@ -448,6 +450,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _handle_list_orders(self, user_id, order_id=None):
         try:
             orders = db_manager.list_orders(user_id, order_id)
+            progress = (
+                order_progress.get_order_progress(user_id, order_id)
+                if order_id is not None and orders else None
+            )
         except (db_manager.DatabaseError, json.JSONDecodeError):
             logging.exception("Could not read orders")
             self._send_error_json(500, "database_error", self._t("request.database_read_error"))
@@ -456,7 +462,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             if not orders:
                 self._send_error_json(404, "order_not_found", self._t("order.not_found"))
                 return
-            self._send_json({"order": orders[0]})
+            if progress is None:
+                self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+                return
+            self._send_json({"order": orders[0], "progress": progress})
         else:
             self._send_json({"orders": orders})
 
@@ -520,6 +529,51 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"profile": profile})
 
+    def _handle_company_profiles(self, user_id, profile_id=None):
+        if self.command == "GET":
+            try:
+                profiles = sale_manager.list_profiles(user_id)
+            except db_manager.DatabaseError:
+                logging.exception("Could not read company profiles")
+                self._send_error_json(500, "database_error", self._t("request.database_read_error"))
+                return
+            self._send_json({"profiles": profiles})
+            return
+        fields = self._read_json()
+        if fields is None:
+            return
+        try:
+            saved_id = sale_manager.save_profile(user_id, fields, profile_id)
+        except ValueError:
+            self._send_error_json(400, "invalid_profile", self._t("sale.profile_invalid"))
+            return
+        except db_manager.DatabaseError:
+            logging.exception("Could not save company profile")
+            self._send_error_json(500, "database_error", self._t("profile.save_failed"))
+            return
+        if saved_id is None:
+            self._send_error_json(404, "profile_not_found", self._t("profile.not_found"))
+            return
+        self._send_json({"id": saved_id}, 201 if profile_id is None else 200)
+
+    def _handle_sales(self, user_id, order_id):
+        fields = None if self.command == "GET" else self._read_json()
+        if self.command != "GET" and fields is None:
+            return
+        try:
+            if self.command == "GET":
+                self._send_json({"sales": sale_manager.list_sales(user_id, order_id)})
+            else:
+                sale_id = sale_manager.create_sale(user_id, order_id, fields)
+                self._send_json({"sale": {"id": sale_id}}, 201)
+        except sale_manager.OrderNotFound:
+            self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+        except ValueError:
+            self._send_error_json(400, "invalid_sale", self._t("sale.invalid"))
+        except db_manager.DatabaseError:
+            logging.exception("Could not process sales for order %s", order_id)
+            self._send_error_json(500, "database_error", self._t("sale.save_failed"))
+
     def _handle_update_user_profile(self, user_id):
         fields = self._read_json()
         if fields is None:
@@ -530,7 +584,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             "foreign_bank_account",
             "cny_bank_account",
         }
-        if fields.keys() != expected or any(len(value) > 2000 for value in fields.values()):
+        optional = {"company_name_zh", "company_address_zh"}
+        if not expected <= fields.keys() or fields.keys() - expected - optional or any(
+            len(value) > 2000 for value in fields.values()
+        ):
             self._send_error_json(
                 400, "invalid_profile", self._t("profile.invalid")
             )
@@ -947,6 +1004,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             return None
         return int(match.group(1))
 
+    def _sales_order_id(self, path):
+        match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,18})/sales", path)
+        if match is None or int(match.group(1)) >= 2 ** 63:
+            return None
+        return int(match.group(1))
+
     def _order_documents_match(self, path):
         match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/documents"
@@ -1229,6 +1292,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             if user is not None:
                 self._handle_list_orders(user[0])
             return
+        sales_order_id = self._sales_order_id(parsed.path)
+        if sales_order_id is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_sales(user[0], sales_order_id)
+            return
+        if parsed.path == "/api/company-profiles":
+            user = self._require_user()
+            if user is not None:
+                self._handle_company_profiles(user[0])
+            return
         if parsed.path == "/api/waybills":
             user = self._require_user()
             if user is not None:
@@ -1407,6 +1481,17 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlsplit(self.path)
+        sales_order_id = self._sales_order_id(parsed.path)
+        if sales_order_id is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_sales(user[0], sales_order_id)
+            return
+        if parsed.path == "/api/company-profiles":
+            user = self._require_user()
+            if user is not None:
+                self._handle_company_profiles(user[0])
+            return
         generated_match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)/(invoices|packing-lists)", parsed.path
         )
@@ -1484,6 +1569,12 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         parsed = urlsplit(self.path)
+        profile_match = re.fullmatch(r"/api/company-profiles/([1-9][0-9]{0,18})", parsed.path)
+        if profile_match is not None and int(profile_match.group(1)) < 2 ** 63:
+            user = self._require_user()
+            if user is not None:
+                self._handle_company_profiles(user[0], int(profile_match.group(1)))
+            return
         number_match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)", parsed.path
         )

@@ -22,6 +22,13 @@ SHIPPING_DOCUMENT_KEYWORDS = {
         "原产地证",
         "产地证",
     ),
+    "fumigation_certificate": (
+        "fumigation certificate",
+        "certificate of fumigation",
+        "fumigation treatment certificate",
+        "熏蒸证",
+        "熏蒸证明",
+    ),
     "phytosanitary_certificate": (
         "phytosanitary certificate",
         "phytosanitary",
@@ -137,7 +144,7 @@ def analyze_shipping_document_text(text):
     }
     category = max(scores, key=scores.get) if scores and max(
         scores.values()) else None
-    for certificate in ("phytosanitary_certificate", "certificate_of_origin"):
+    for certificate in ("fumigation_certificate", "phytosanitary_certificate", "certificate_of_origin"):
         if scores[certificate]:
             category = certificate
             break
@@ -250,6 +257,7 @@ def analyze_shipping_document_text(text):
             None: "unrecognized",
             "bill_of_lading": "bill_of_lading",
             "certificate_of_origin": "certificate_of_origin",
+            "fumigation_certificate": "fumigation_certificate",
             "phytosanitary_certificate": "phytosanitary_certificate",
         }[category],
         "fields": fields,

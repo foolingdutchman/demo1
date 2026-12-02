@@ -23,6 +23,20 @@
 		h2 { margin-top: 28px; font-size: 20px; }
 		.hint { color: #68758a; line-height: 1.6; }
 		.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+		.quotation-extra, .pricing-details { margin-top: 16px; }
+		.quotation-extra summary, .pricing-details summary { color: #087f70; cursor: pointer; }
+		.quotation-extra .fields, .pricing-details .fields { margin-top: 12px; }
+		.pricing-details button { margin-top: 16px; }
+		.pricing-details .actions button { margin-top: 0; }
+		.progress-rings { display: flex; flex-wrap: wrap; gap: 24px; }
+		.progress-item { display: grid; justify-items: center; gap: 8px; }
+		.progress-ring { display: grid; place-items: center; width: 106px; height: 106px; border-radius: 50%; }
+		.progress-value { display: grid; place-items: center; width: 82px; height: 82px; border-radius: 50%; background: #fff; font-weight: 700; }
+		.progress-warnings { color: #9c2f25; }
+		.table-scroll { max-width: 100%; overflow-x: auto; }
+		.order-table { width: max-content; min-width: 100%; border-collapse: collapse; }
+		.order-table th, .order-table td { padding: 8px; border: 1px solid #dfe8e5; text-align: left; vertical-align: top; white-space: nowrap; }
+		.order-table th { background: #f7faf9; color: #46546a; font-size: 13px; }
 		.field { margin: 0; overflow-wrap: anywhere; }
 		dt, label { color: #46546a; font-size: 13px; }
 		dd { margin: 4px 0 0; }
@@ -52,6 +66,7 @@
 			<h1 data-i18n="order.detail_title"></h1>
 			<p class="notice" id="notice" role="alert"></p>
 			<p class="status" id="order-detail-status" role="status"></p>
+			<section id="order-progress"></section>
 			<div id="order-detail-content"></div>
 			<div class="actions" id="order-detail-actions" hidden>
 				<button type="button" id="order-documents" data-i18n="order.documents"></button>
@@ -66,13 +81,21 @@
 					<button type="button" class="secondary" id="order-cancel-edit" data-i18n="order.cancel_edit"></button>
 				</div>
 			</form>
+			<section>
+				<h2 data-i18n="waybill.title"></h2>
+				<div id="order-waybill-table" aria-live="polite"></div>
+			</section>
+			<section>
+				<h2 data-i18n="sale.existing"></h2>
+				<div id="order-sales-table" aria-live="polite"></div>
+			</section>
 		</section>
 		<footer data-i18n="site.footer"></footer>
 	</main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
 	<script src="order.js?v=20261202-1"></script>
-	<script src="order_detail.js?v=20261202-1"></script>
+	<script src="order_detail.js?v=20261202-tables"></script>
 	<script src="app.js?v=20261124-2006"></script>
 </body>
 </html>

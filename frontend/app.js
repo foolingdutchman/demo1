@@ -22,6 +22,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 			await initOrderDetailPage();
 		} else if (page === "order-docs") {
 			await initOrderDocumentsPage();
+		} else if (page === "new-sale") {
+			await initNewSalePage();
 		} else if (page === "user-info") {
 			await initUserInfoPage();
 		} else if (page === "supplier") {
@@ -1236,7 +1238,7 @@ async function initLoginPage() {
 				}),
 			});
 			const next = query.get("next") || "assets.html";
-			const safeNext = /^(?:\/?assets\.html|\/?list\.html|\/?quotations\.html|\/?book_order\.html(?:\?product=(?:cotton|sesame|peanut|peanut_meal))?|\/?order\.html|\/?(?:detail|order_detail)\.html\?id=\d+|\/?financial_assets_marketing_detail\.html\?asset=(?:gold|btc|eth|ice_cotton|zce_cotton|cc_index_3128b|cc_index_2227b|cc_index_2129b|usd_cny)&return=index|\/product\/cotton\?return=index|\/?product\.html\?product=(?:sesame|peanut|peanut_meal)&return=index)$/.test(next)
+			const safeNext = /^(?:\/?assets\.html|\/?list\.html|\/?quotations\.html|\/?book_order\.html(?:\?product=(?:cotton|sesame|peanut|peanut_meal))?|\/?order\.html|\/?(?:detail|order_detail|new_sale)\.html\?id=\d+|\/?financial_assets_marketing_detail\.html\?asset=(?:gold|btc|eth|ice_cotton|zce_cotton|cc_index_3128b|cc_index_2227b|cc_index_2129b|usd_cny)&return=index|\/product\/cotton\?return=index|\/?product\.html\?product=(?:sesame|peanut|peanut_meal)&return=index)$/.test(next)
 				? next
 				: "assets.html";
 			window.location.href = safeNext;

@@ -17,6 +17,9 @@ async function initOrderDetailPage() {
 	if (!await initAuthenticatedPage(next)) return;
 	document.title = `${App.t("order.detail_title")} - ${App.t("site.title")}`;
 	const content = document.getElementById("order-detail-content");
+	const progressContainer = document.getElementById("order-progress");
+	const waybillTable = document.getElementById("order-waybill-table");
+	const salesTable = document.getElementById("order-sales-table");
 	const actions = document.getElementById("order-detail-actions");
 	const form = document.getElementById("order-edit-form");
 	const fields = document.getElementById("order-edit-fields");
@@ -43,8 +46,6 @@ async function initOrderDetailPage() {
 	}
 
 	function addFields(parent, title, values) {
-		const heading = document.createElement("h2");
-		heading.textContent = App.t(title);
 		const list = document.createElement("dl");
 		list.className = "fields";
 		for (const [label, value] of values) {
@@ -57,11 +58,151 @@ async function initOrderDetailPage() {
 			field.append(term, description);
 			list.append(field);
 		}
-		parent.append(heading, list);
+		if (title) {
+			const heading = document.createElement("h2");
+			heading.textContent = App.t(title);
+			parent.append(heading);
+		}
+		parent.append(list);
 	}
 	function optionLabel(options, value) {
 		const option = options.find(([key]) => key === value);
 		return option ? App.t(option[1]) : value;
+	}
+	function displayParts(...parts) {
+		return parts.filter((value) => value !== null && value !== undefined && value !== "").join(" ");
+	}
+	function renderTable(container, rows, columns, emptyKey) {
+		container.replaceChildren();
+		if (!rows.length) {
+			container.textContent = App.t(emptyKey);
+			return;
+		}
+		container.textContent = "";
+		const wrapper = document.createElement("div");
+		wrapper.className = "table-scroll";
+		const table = document.createElement("table");
+		table.className = "order-table";
+		const head = document.createElement("thead");
+		const headerRow = document.createElement("tr");
+		for (const [label] of columns) {
+			const header = document.createElement("th");
+			header.scope = "col";
+			header.textContent = App.t(label);
+			headerRow.append(header);
+		}
+		head.append(headerRow);
+		const body = document.createElement("tbody");
+		for (const row of rows) {
+			const tableRow = document.createElement("tr");
+			for (const [, getValue] of columns) {
+				const cell = document.createElement("td");
+				const value = getValue(row);
+				cell.textContent = value === null || value === undefined || value === "" ? "—" : String(value);
+				tableRow.append(cell);
+			}
+			body.append(tableRow);
+		}
+		table.append(head, body);
+		wrapper.append(table);
+		container.append(wrapper);
+	}
+	async function loadTable(container, url, key, columns, emptyKey, invalidKey) {
+		container.replaceChildren();
+		container.textContent = App.t("order.table_loading");
+		try {
+			const data = await App.api(url);
+			if (!data || !Array.isArray(data[key])) throw new Error(App.t(invalidKey));
+			renderTable(container, data[key], columns, emptyKey);
+		} catch (error) {
+			container.textContent = App.t("order.table_failed", { error: error.message });
+			if (error.status === 401) handleUnauthorized(error, next);
+		}
+	}
+	function loadTables() {
+		const waybillColumns = [
+			["BL_NUMBER", "waybill.bl_number"], ["product", "market.cotton_column.product"],
+			["origin", "market.cotton_column.origin"], ["BL_NET_WEIGHT", "waybill.bl_net_weight"],
+			["GROSS_WEIGHT", "waybill.gross_weight"], ["WEIGHT_UNIT", "waybill.weight_unit"],
+			["DEPARTURE_DATE", "waybill.departure_date"], ["ARRIVAL_DATE", "waybill.arrival_date"],
+			["PACK_NUMBER", "waybill.pack_number"], ["PACK_UNIT", "waybill.pack_unit"],
+			["VOYAGE_NUMBER", "waybill.voyage_number"], ["COO_INOVICE_NUMBER", "waybill.coo_inovice_number"],
+			["COO_INVOICE_DATE", "waybill.coo_invoice_date"], ["COO_NUMBER", "waybill.coo_number"],
+			["PHYTOSANITARY_NUMBER", "waybill.phytosanitary_number"], ["VESSEL", "waybill.vessel"],
+			["PORT_OF_LOADING", "waybill.port_of_loading"], ["PORT_OF_DISCHARGE", "waybill.port_of_discharge"],
+			["COUNTRY_OF_ORIGIN", "waybill.country_of_origin"], ["ISSUE_DATE", "waybill.issue_date"],
+			["CONSIGNEE", "waybill.consignee"],
+		].map(([name, label]) => [label, (row) => row[name]]);
+		const saleColumns = [
+			["sale.number", (row) => row.id],
+			["sale.seller", (row) => row.seller_name],
+			["sale.seller_address", (row) => row.seller_address],
+			["sale.buyer", (row) => row.buyer_name],
+			["sale.buyer_address", (row) => row.buyer_address],
+			["market.cotton_column.product", (row) => row.product],
+			["sale.price", (row) => displayParts(row.unit_price, [row.currency, row.price_unit].filter(Boolean).join("/"))],
+			["sale.quantity", (row) => displayParts(row.quantity, row.quantity_unit)],
+			["sale.total_amount", (row) => displayParts(row.total_amount, row.currency)],
+			["sale.delivery", (row) => row.delivery_date],
+			["order.created_at", (row) => row.created_at],
+		];
+		return Promise.all([
+			loadTable(waybillTable, `/api/orders/${id}/documents`, "waybills", waybillColumns, "waybill.list_empty", "waybill.list_invalid"),
+			loadTable(salesTable, `/api/orders/${id}/sales`, "sales", saleColumns, "sale.empty", "sale.list_invalid"),
+		]);
+	}
+	function renderProgress(progress) {
+		const metrics = [
+			["order.progress_shipment", progress?.shipment_percent],
+			["order.progress_documents", progress?.documents_percent],
+			["order.progress_sales", progress?.sales_percent],
+		];
+		if (!progress || metrics.some(([, value]) =>
+			value !== null && (!Number.isFinite(value) || value < 0)) ||
+			["missing_waybill_weights", "uncounted_documents", "invalid_sales"].some(
+				(key) => !Number.isSafeInteger(progress[key]) || progress[key] < 0,
+			)) {
+			throw new Error(App.t("order.list_invalid"));
+		}
+		progressContainer.replaceChildren();
+		const heading = document.createElement("h2");
+		heading.textContent = App.t("order.progress");
+		const rings = document.createElement("div");
+		rings.className = "progress-rings";
+		const formatter = new Intl.NumberFormat(document.documentElement.lang, { maximumFractionDigits: 1 });
+		for (const [label, value] of metrics) {
+			const item = document.createElement("div");
+			item.className = "progress-item";
+			const ring = document.createElement("div");
+			ring.className = "progress-ring";
+			const percentage = value === null ? "—" : `${formatter.format(value)}%`;
+			ring.style.background = value === null ? "#e1e9e7"
+				: `conic-gradient(#087f70 ${Math.min(value, 100)}%, #e1e9e7 0)`;
+			ring.setAttribute("role", "img");
+			ring.setAttribute("aria-label", `${App.t(label)}: ${percentage}`);
+			const center = document.createElement("span");
+			center.className = "progress-value";
+			center.textContent = percentage;
+			const title = document.createElement("span");
+			title.textContent = App.t(label);
+			ring.append(center);
+			item.append(ring, title);
+			rings.append(item);
+		}
+		progressContainer.append(heading, rings);
+		const warnings = [
+			[progress.missing_waybill_weights, "order.progress_missing_weights"],
+			[progress.uncounted_documents, "order.progress_uncounted_documents"],
+			[progress.invalid_sales, "order.progress_invalid_sales"],
+			[progress.shipment_percent === null || progress.sales_percent === null, "order.progress_invalid_quantity"],
+		];
+		for (const [active, key] of warnings) {
+			if (!active) continue;
+			const warning = document.createElement("p");
+			warning.className = "progress-warnings";
+			warning.textContent = App.t(key);
+			progressContainer.append(warning);
+		}
 	}
 	function render() {
 		const product = order.product_type || order.source_quotation_product || "cotton";
@@ -80,26 +221,28 @@ async function initOrderDetailPage() {
 		heading.textContent = App.t("order.number", { id: order.id });
 		content.append(heading);
 		addFields(content, "order.quote_details", [
-			["order.created_at", order.created_at], ["order.delivery_date", order.delivery_date],
-			["order.package_unit", order.package_unit],
-			["order.source_quotation", order.source_quotation_id],
+			["order.created_at", order.created_at],
 			["supplier.select", order.supplier_short_name],
 			["supplier.intermediary_select", order.intermediary_short_name],
-			...quoteConfig.columns.map((name) =>
+			[product === "cotton" ? "order.supplier_price" : "order.supplier_price_usd",
+				supplierPriceToDisplay(order.supplier_price_usd_per_ton ?? pricing.supplier_quote_usd_per_ton, product)],
+			["order.purchase_quantity", order.quantity_tons ?? pricing.quantity_tons],
+			["market.sudan_quote_basis_label", optionLabel(ORDER_SELECT_OPTIONS.basis, order.supplier_quote_basis ?? pricing.supplier_quote_basis)],
+			["market.cotton_column.quotation_date", order.quotation_date],
+			["order.delivery_date", order.delivery_date],
+		]);
+		const extraQuote = document.createElement("details");
+		extraQuote.className = "quotation-extra";
+		const quoteSummary = document.createElement("summary");
+		quoteSummary.textContent = App.t("order.more_quote_details");
+		extraQuote.append(quoteSummary);
+		addFields(extraQuote, null, [
+			["order.package_unit", order.package_unit],
+			["order.source_quotation", order.source_quotation_id],
+			...quoteConfig.columns.filter((name) => name !== "quotation_date").map((name) =>
 				[`market.cotton_column.${name}`, order[name]]),
 		]);
-		addFields(content, "order.pricing", [
-			["market.sudan_benchmark_source_label", optionLabel(ORDER_BENCHMARK_SOURCES, order.benchmark_source)],
-			...ORDER_PRICING_FIELDS.map(([name, label, type]) => {
-				const value = name === "supplier_quote_usd_per_ton"
-					? supplierPriceToDisplay(pricing[name], product)
-					: pricing[name];
-				const fieldLabel = name === "supplier_quote_usd_per_ton"
-					? supplierPriceLabel(product)
-					: label;
-				return [fieldLabel, type ? optionLabel(ORDER_SELECT_OPTIONS[type], value) : value];
-			}),
-		]);
+		content.append(extraQuote);
 		const formatter = new Intl.NumberFormat(document.documentElement.lang, { maximumFractionDigits: 2 });
 		addFields(content, "order.snapshot_result", [
 			["market.sudan_max_target_price", `${formatter.format(result.max_target_cif_usd_per_ton)} USD/t`],
@@ -107,6 +250,110 @@ async function initOrderDetailPage() {
 			["market.sudan_quote_cif", `${formatter.format(result.supplier_evaluation.cif_usd_per_ton)} USD/t`],
 			["market.sudan_profit_per_ton_header", `${formatter.format(result.supplier_evaluation.profit_cny_per_ton)} CNY/t`],
 		]);
+		const pricingDetails = document.createElement("details");
+		pricingDetails.className = "pricing-details";
+		const pricingSummary = document.createElement("summary");
+		pricingSummary.textContent = App.t("order.pricing_details");
+		const pricingBody = document.createElement("div");
+		pricingDetails.append(pricingSummary, pricingBody);
+		content.append(pricingDetails);
+
+		function showPricing() {
+			pricingBody.replaceChildren();
+			addFields(pricingBody, null, [
+				["market.sudan_benchmark_source_label", optionLabel(ORDER_BENCHMARK_SOURCES, order.benchmark_source)],
+				...ORDER_PRICING_FIELDS.map(([name, label, type]) => {
+					const value = name === "supplier_quote_usd_per_ton"
+						? supplierPriceToDisplay(pricing[name], product)
+						: pricing[name];
+					const fieldLabel = name === "supplier_quote_usd_per_ton"
+						? supplierPriceLabel(product)
+						: label;
+					return [fieldLabel, type ? optionLabel(ORDER_SELECT_OPTIONS[type], value) : value];
+				}),
+			]);
+			const button = document.createElement("button");
+			button.type = "button";
+			button.textContent = App.t("order.recalculate");
+			button.addEventListener("click", editPricing);
+			pricingBody.append(button);
+		}
+
+		function editPricing() {
+			pricingBody.replaceChildren();
+			const pricingForm = document.createElement("form");
+			const inputFields = document.createElement("div");
+			inputFields.className = "fields";
+			const inputs = new Map();
+			const originalPrice = supplierPriceToDisplay(pricing.supplier_quote_usd_per_ton, product);
+			for (const [name, label, type] of ORDER_PRICING_FIELDS) {
+				const value = name === "supplier_quote_usd_per_ton"
+					? originalPrice
+					: pricing[name] ?? SUDAN_COTTON_DEFAULTS[name] ?? "";
+				const input = addInput(
+					inputFields, name === "supplier_quote_usd_per_ton" ? supplierPriceLabel(product) : label,
+					value, type ? null : "number", type ? ORDER_SELECT_OPTIONS[type] : null,
+				);
+				input.required = name === "supplier_quote_usd_per_ton" || name === "quantity_tons";
+				inputs.set(name, input);
+			}
+			const buttons = document.createElement("div");
+			buttons.className = "actions";
+			const savePricing = document.createElement("button");
+			savePricing.type = "submit";
+			savePricing.textContent = App.t("order.recalculate_save");
+			const cancelPricing = document.createElement("button");
+			cancelPricing.type = "button";
+			cancelPricing.className = "secondary";
+			cancelPricing.textContent = App.t("order.cancel_edit");
+			cancelPricing.addEventListener("click", showPricing);
+			buttons.append(savePricing, cancelPricing);
+			pricingForm.append(inputFields, buttons);
+			pricingBody.append(pricingForm);
+			pricingForm.addEventListener("submit", async (event) => {
+				event.preventDefault();
+				savePricing.disabled = true;
+				cancelPricing.disabled = true;
+				for (const input of inputs.values()) input.disabled = true;
+				try {
+					if (!await App.confirm(App.t("order.confirm_recalculate"))) return;
+					const payload = {
+						product,
+						benchmark_source: order.benchmark_source,
+						delivery_date: order.delivery_date || "",
+						package_unit: order.package_unit || "BAGS",
+						supplier_id: String(order.supplier_id ?? ""),
+						intermediary_id: String(order.intermediary_id ?? ""),
+					};
+					for (const name of quoteConfig.columns) {
+						payload[`quotation_${name}`] = String(order[name] ?? "");
+					}
+					for (const [name, input] of inputs) {
+						payload[`pricing_${name}`] = name === "supplier_quote_usd_per_ton"
+							? input.value === originalPrice && pricing[name] != null
+								? String(pricing[name])
+								: supplierPriceToUsdPerTon(input.value, product)
+							: input.value;
+					}
+					App.setNotice("");
+					status.textContent = "";
+					const response = await App.api(`/api/orders/${id}`, {
+						method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+					});
+					await load();
+					status.textContent = response.purchase_contract_deleted
+						? App.t("order.updated_contract_deleted")
+						: App.t("order.recalculated");
+				} catch (error) {
+					handleUnauthorized(error, next);
+				} finally {
+					savePricing.disabled = false;
+					cancelPricing.disabled = false;
+					for (const input of inputs.values()) input.disabled = false;
+				}
+			});
+		}
+		showPricing();
 		const details = document.createElement("details");
 		const summary = document.createElement("summary");
 		summary.textContent = App.t("order.full_result");
@@ -120,7 +367,9 @@ async function initOrderDetailPage() {
 		const data = await App.api(`/api/orders/${id}`);
 		if (!data.order) throw new Error(App.t("order.list_invalid"));
 		order = data.order;
+		renderProgress(data.progress);
 		render();
+		await loadTables();
 	}
 	async function loadSuppliers() {
 		const data = await App.api("/api/suppliers");

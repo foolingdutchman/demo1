@@ -83,6 +83,42 @@ class ApiIntegrationTests(unittest.TestCase):
             {"ai_analysis", "ai_model", "ai_analyzed_at"}.issubset(columns)
         )
 
+    def test_company_chinese_fields_migrate_legacy_profiles(self):
+        legacy_database = Path(self.temp_dir.name) / "legacy_profiles.db"
+        with closing(sqlite3.connect(legacy_database)) as connection, connection:
+            connection.execute(
+                """CREATE TABLE users (
+                    id INTEGER PRIMARY KEY, username TEXT NOT NULL,
+                    password_salt BLOB NOT NULL, password_hash BLOB NOT NULL,
+                    company_name TEXT, company_address TEXT,
+                    foreign_bank_account TEXT, cny_bank_account TEXT
+                )"""
+            )
+            connection.execute(
+                "INSERT INTO users VALUES (1, 'user', X'01', X'02', 'Seller', 'Address', '', '')"
+            )
+            connection.execute(
+                """CREATE TABLE company_profiles (
+                    id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+                    company_name TEXT NOT NULL, company_address TEXT NOT NULL,
+                    foreign_bank_account TEXT, cny_bank_account TEXT
+                )"""
+            )
+            connection.execute(
+                "INSERT INTO company_profiles VALUES (1, 1, 'Extra', 'Extra address', '', '')"
+            )
+        with patch.object(db_manager, "DATABASE_PATH", legacy_database):
+            db_manager.initialize_database()
+            db_manager.initialize_database()
+            with closing(sqlite3.connect(legacy_database)) as connection:
+                for table, name in (("users", "Seller"), ("company_profiles", "Extra")):
+                    self.assertEqual(
+                        connection.execute(
+                            f"SELECT company_name, company_name_zh, company_address_zh FROM {table}"
+                        ).fetchone(),
+                        (name, None, None),
+                    )
+
     def test_quotation_date_column_is_created_and_migrated(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
             columns = {
@@ -1112,6 +1148,164 @@ class ApiIntegrationTests(unittest.TestCase):
             {"Content-Type": "application/json"},
         )
 
+    def test_sales_and_company_profiles_are_owned_and_persisted(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.request("/api/company-profiles").code, 401)
+        self.assertEqual(self.request("/api/orders/1/sales").code, 401)
+        self.assertEqual(self.register().code, 201)
+        default = {
+            "company_name": "Default Seller", "company_address": "Default address",
+            "foreign_bank_account": "USD bank", "cny_bank_account": "CNY bank",
+        }
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body(default), headers).code, 200)
+        extra = {**default, "company_name": "Second Seller"}
+        response = self.request("/api/company-profiles", "POST", body(extra), headers)
+        self.assertEqual(response.code, 201)
+        seller_id = str(json.loads(response.read())["id"])
+        extra["company_address"] = "Second address"
+        self.assertEqual(
+            self.request(f"/api/company-profiles/{seller_id}", "PATCH", body(extra), headers).code, 200
+        )
+        profiles = json.loads(self.request("/api/company-profiles").read())["profiles"]
+        self.assertEqual([profile["id"] for profile in profiles], ["default", seller_id])
+        self.assertEqual(profiles[1]["company_address"], "Second address")
+        buyer = {
+            "short_name": "BUY", "company_name": "Buyer", "company_address": "Buyer address",
+            "bank_account": "",
+        }
+        response = self.request("/api/suppliers", "POST", body(buyer), headers)
+        buyer_id = str(json.loads(response.read())["supplier"]["id"])
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, product, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, 'Cotton', 'manual', 10, 1000, 'CIF', '{}', '{}')"""
+            )
+        fields = {
+            "buyer_id": buyer_id, "seller_id": seller_id, "currency": "USD",
+            "price_unit": "KG", "unit_price": "1.25", "quantity": "200",
+            "delivery_date": "2027-01-10",
+        }
+        for change in (
+            {"currency": "EUR"}, {"price_unit": "TON"}, {"unit_price": "NaN"},
+            {"quantity": "0"}, {"delivery_date": "2027-02-30"},
+            {"buyer_id": "999"}, {"seller_id": "999"},
+        ):
+            self.assertEqual(self.request("/api/orders/1/sales", "POST", body({**fields, **change}), headers).code, 400)
+        self.assertEqual(self.request("/api/orders/1/sales", "POST", body(fields), headers).code, 201)
+        self.assertEqual(
+            self.request("/api/orders/1/sales", "POST", body({**fields, "seller_id": "default", "price_unit": "LB", "currency": "CNY"}), headers).code, 201
+        )
+        self.assertEqual(self.request("/api/company-profiles/" + seller_id, "PATCH",
+                                      body({**extra, "company_name": "Changed"}), headers).code, 200)
+        sales = json.loads(self.request("/api/orders/1/sales").read())["sales"]
+        self.assertEqual(len(sales), 2)
+        self.assertEqual((sales[0]["seller_name"], sales[0]["price_unit"]), ("Default Seller", "LB"))
+        self.assertEqual((sales[1]["seller_name"], sales[1]["buyer_name"], sales[1]["quantity"]), ("Second Seller", "Buyer", "200"))
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        self.assertEqual(self.request("/api/auth", "POST", body({
+            "mode": "register", "username": "other_user", "password": "SecretPass123",
+            "confirm_password": "SecretPass123",
+        }), headers).code, 201)
+        self.assertEqual(self.request("/api/orders/1/sales").code, 404)
+        self.assertEqual(self.request("/api/orders/1/sales", "POST", body(fields), headers).code, 404)
+        self.assertEqual(self.request(f"/api/company-profiles/{seller_id}", "PATCH", body(extra), headers).code, 404)
+        self.assertEqual(len(json.loads(self.request("/api/company-profiles").read())["profiles"]), 1)
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body(default), headers).code, 200)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (2, 'manual', 10, 1000, 'CIF', '{}', '{}')"""
+            )
+        self.assertEqual(
+            self.request("/api/orders/2/sales", "POST", body({**fields, "seller_id": "default"}), headers).code, 400
+        )
+        response = self.request("/api/suppliers", "POST", body(buyer), headers)
+        other_buyer_id = str(json.loads(response.read())["supplier"]["id"])
+        self.assertEqual(
+            self.request("/api/orders/2/sales", "POST", body({**fields, "buyer_id": other_buyer_id}), headers).code, 400
+        )
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        self.assertEqual(self.request("/api/auth", "POST", body({
+            "mode": "login", "username": "api_test_user", "password": "SecretPass123",
+        }), headers).code, 200)
+        self.assertEqual(self.request("/api/orders/1", "DELETE").code, 200)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM sales").fetchone()[0], 0)
+
+    def test_sales_weight_conversion_and_legacy_sales(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        profile = {
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "", "cny_bank_account": "",
+        }
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body(profile), headers).code, 200)
+        buyer = {
+            "short_name": "BUY", "company_name": "Buyer", "company_address": "Address",
+            "bank_account": "",
+        }
+        result = self.request("/api/suppliers", "POST", body(buyer), headers)
+        buyer_id = str(json.loads(result.read())["supplier"]["id"])
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, 'manual', 10, 1000, 'CIF', '{}', '{}')"""
+            )
+        base = {
+            "buyer_id": buyer_id, "seller_id": "default", "currency": "USD",
+            "price_unit": "MT", "unit_price": "100", "quantity": "1",
+            "delivery_date": "2027-01-10",
+        }
+        expected = {
+            ("MT", "MT"): "100.00", ("MT", "KG"): "0.10", ("MT", "LB"): "0.05",
+            ("KG", "MT"): "100000.00", ("KG", "KG"): "100.00", ("KG", "LB"): "45.36",
+            ("LB", "MT"): "220462.26", ("LB", "KG"): "220.46", ("LB", "LB"): "100.00",
+        }
+        for currency in ("USD", "CNY"):
+            for (price_unit, quantity_unit), total in expected.items():
+                fields = {**base, "currency": currency, "price_unit": price_unit, "quantity_unit": quantity_unit}
+                response = self.request("/api/orders/1/sales", "POST", body(fields), headers)
+                self.assertEqual(response.code, 201)
+                sale_id = json.loads(response.read())["sale"]["id"]
+                sales = json.loads(self.request("/api/orders/1/sales").read())["sales"]
+                sale = next(item for item in sales if item["id"] == sale_id)
+                self.assertEqual((sale["currency"], sale["quantity_unit"], sale["total_amount"]),
+                                 (currency, quantity_unit, total))
+        rounded = {**base, "unit_price": "1.005", "quantity_unit": "MT"}
+        self.assertEqual(self.request("/api/orders/1/sales", "POST", body(rounded), headers).code, 201)
+        self.assertEqual(json.loads(self.request("/api/orders/1/sales").read())["sales"][0]["total_amount"], "1.01")
+        for invalid in ("", "TON"):
+            self.assertEqual(
+                self.request("/api/orders/1/sales", "POST", body({**base, "quantity_unit": invalid}), headers).code,
+                400,
+            )
+        self.assertEqual(self.request("/api/orders/1/sales", "POST", body(base), headers).code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE sales SET quantity_unit = NULL, total_amount = NULL WHERE id = (SELECT MAX(id) FROM sales)")
+        legacy = json.loads(self.request("/api/orders/1/sales").read())["sales"][0]
+        self.assertEqual((legacy["quantity_unit"], legacy["total_amount"]), ("MT", "100.00"))
+
+    def test_sales_columns_migrate_legacy_database(self):
+        with closing(sqlite3.connect(":memory:")) as connection, connection:
+            connection.execute("CREATE TABLE sales (id INTEGER PRIMARY KEY, price_unit TEXT, quantity TEXT)")
+            connection.execute("INSERT INTO sales VALUES (1, 'LB', '10')")
+            db_manager.initialize_sales(connection)
+            db_manager.initialize_sales(connection)
+            self.assertEqual(
+                connection.execute(
+                    "SELECT price_unit, quantity, quantity_unit, total_amount FROM sales"
+                ).fetchone(),
+                ("LB", "10", None, None),
+            )
+
     def test_auth_manager_preserves_login_and_logout_api_behavior(self):
         self.assertEqual(self.register().code, 201)
         self.assertEqual(self.request("/api/logout", "POST").code, 200)
@@ -1142,6 +1336,40 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(login.code, 200)
         self.assertEqual(json.loads(login.read())["user"]["username"], "api_test_user")
         self.assertTrue(json.loads(self.request("/api/session").read())["authenticated"])
+
+    def test_chinese_company_profile_fields_round_trip_and_legacy_updates(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        base = {
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "", "cny_bank_account": "",
+        }
+        chinese = {"company_name_zh": "中文公司", "company_address_zh": "中文地址"}
+        self.assertEqual(
+            self.request("/api/user-profile", "PATCH", body({**base, **chinese}), headers).code, 200
+        )
+        response = self.request("/api/company-profiles", "POST", body({**base, **chinese}), headers)
+        self.assertEqual(response.code, 201)
+        profile_path = f"/api/company-profiles/{json.loads(response.read())['id']}"
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body(base), headers).code, 200)
+        self.assertEqual(self.request(profile_path, "PATCH", body(base), headers).code, 200)
+        default = json.loads(self.request("/api/user-profile").read())["profile"]
+        profiles = json.loads(self.request("/api/company-profiles").read())["profiles"]
+        for profile in (default, *profiles):
+            for key, value in chinese.items():
+                self.assertEqual(profile[key], value)
+        self.assertEqual(
+            self.request(profile_path, "PATCH", body({**base, "company_name_zh": ""}), headers).code, 200
+        )
+        saved = json.loads(self.request("/api/company-profiles").read())["profiles"][1]
+        self.assertEqual(saved["company_name_zh"], "")
+        self.assertEqual(saved["company_address_zh"], "中文地址")
+        for path, method in (("/api/user-profile", "PATCH"), (profile_path, "PATCH")):
+            self.assertEqual(
+                self.request(path, method, body({**base, "company_address_zh": "x" * 2001}), headers).code,
+                400,
+            )
 
     def test_user_profile_and_password_can_be_updated(self):
         headers = {"Content-Type": "application/json"}
@@ -1266,6 +1494,89 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(combined_weight["GROSS_WEIGHT"], "120000")
         self.assertEqual(combined_weight["BL_NET_WEIGHT"], "98500")
         self.assertEqual(combined_weight["WEIGHT_UNIT"], "KGS")
+        for heading in ("FUMIGATION CERTIFICATE", "CERTIFICATE OF FUMIGATION", "熏蒸证"):
+            result = pdf_analysis.analyze_shipping_document_text(
+                f"{heading}\nB/L No: BL-2026-777"
+            )
+            self.assertEqual(result["category"], "fumigation_certificate")
+            self.assertEqual(result["fields"]["BL_NUMBER"], "BL-2026-777")
+
+    def test_order_progress_counts_distinct_documents_and_converts_weights(self):
+        self.assertEqual(self.request("/api/orders/1").code, 401)
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, 'manual', 2, 1000, 'CIF', '{}', '{}')"""
+            )
+        def progress():
+            return json.loads(self.request("/api/orders/1").read())["progress"]
+
+        self.assertEqual(progress()["documents_percent"], 0)
+        self.assertEqual(progress()["shipment_percent"], 0)
+        self.assertEqual(progress()["sales_percent"], 0)
+
+        def analyze(text):
+            doc = db_manager.create_order_related_document(1, 1, "doc.pdf", "application/pdf", b"pdf")
+            analysis = pdf_analysis.analyze_shipping_document_text(text)
+            db_manager.update_order_related_analysis(doc["id"], 1, 1, analysis)
+            return doc["id"]
+
+        analyze("BILL OF LADING\nB/L No: BL-100\nNet Weight: 1,000 KGS")
+        analyze("BILL OF LADING\nB/L No: BL-200\nNet Weight: 2 MT")
+        analyze("CERTIFICATE OF ORIGIN\nB/L No: BL-100")
+        analyze("CERTIFICATE OF ORIGIN\nB/L No: BL-100")
+        fumigation = analyze("FUMIGATION CERTIFICATE\nB/L No: BL-100")
+        first_waybill = next(
+            item for item in db_manager.list_waybills(1, 1) if item["BL_NUMBER"] == "BL-100"
+        )
+        self.assertIn(fumigation, first_waybill["related_document_ids"])
+        db_manager.create_order_related_document(
+            1, 1, "old.pdf", "application/pdf", b"pdf",
+            {"category": None, "text": "CERTIFICATE OF FUMIGATION\nB/L No: BL-200"},
+        )
+        analyze("FUMIGATION CERTIFICATE\nNo bill number")
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            sales = [
+                ("1", "MT", "MT"), ("1000", "KG", "KG"),
+                ("100", None, "LB"), ("1", "UNKNOWN", "KG"),
+            ]
+            for quantity, quantity_unit, price_unit in sales:
+                connection.execute(
+                    """INSERT INTO sales
+                       (order_id, user_id, buyer_id, seller_name, seller_address,
+                        buyer_name, buyer_address, currency, price_unit, unit_price,
+                        quantity, quantity_unit, delivery_date)
+                       VALUES (1, 1, 1, 'seller', 'address', 'buyer', 'address',
+                               'USD', ?, '1', ?, ?, '2026-12-10')""",
+                    (price_unit, quantity, quantity_unit),
+                )
+        result = progress()
+        self.assertAlmostEqual(result["shipment_percent"], 150)
+        self.assertAlmostEqual(result["documents_percent"], 500 / 6)
+        self.assertAlmostEqual(result["sales_percent"], 102.26796185)
+        self.assertEqual(result["uncounted_documents"], 1)
+        self.assertEqual(result["invalid_sales"], 1)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE waybills SET WEIGHT_UNIT = 'unknown' WHERE BL_NUMBER = 'BL-200'")
+        result = progress()
+        self.assertEqual(result["missing_waybill_weights"], 1)
+        self.assertAlmostEqual(result["shipment_percent"], 50)
+        self.assertEqual(db_manager.delete_order_related_document(1, 1, fumigation), 1)
+        self.assertAlmostEqual(progress()["documents_percent"], 400 / 6)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE orders SET quantity_tons = 0 WHERE id = 1")
+        self.assertIsNone(progress()["shipment_percent"])
+        self.assertIsNone(progress()["sales_percent"])
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        headers = {"Content-Type": "application/json"}
+        self.assertEqual(self.request("/api/auth", "POST", json.dumps({
+            "mode": "register", "username": "progress_other", "password": "SecretPass123",
+            "confirm_password": "SecretPass123",
+        }).encode(), headers).code, 201)
+        self.assertEqual(self.request("/api/orders/1").code, 404)
 
     def test_waybill_documents_merge_and_preserve_order_ownership(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
