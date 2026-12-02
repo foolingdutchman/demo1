@@ -33,10 +33,56 @@ NAVY = colors.black
 TEAL = colors.black
 PALE_TEAL = colors.white
 BORDER = colors.transparent
+DOCUMENT_FONT = "STSong-Light"
+BOLD_DOCUMENT_FONT = "STSong-Light-Bold"
 
 
 class ContractGenerationError(ValueError):
     pass
+
+
+def _register_document_font():
+    pdfmetrics.registerFont(UnicodeCIDFont(DOCUMENT_FONT))
+    bold_font = UnicodeCIDFont(DOCUMENT_FONT)
+    bold_font.name = bold_font.fontName = BOLD_DOCUMENT_FONT
+    pdfmetrics.registerFont(bold_font)
+    pdfmetrics.registerFontFamily(
+        DOCUMENT_FONT, normal=DOCUMENT_FONT, bold=BOLD_DOCUMENT_FONT,
+        italic=DOCUMENT_FONT, boldItalic=BOLD_DOCUMENT_FONT,
+    )
+
+
+_register_document_font()
+
+
+class _DocumentParagraph(Paragraph):
+    def beginText(self, x, y):
+        text = super().beginText(x, y)
+        # The built-in CJK font has no bold face; stroke bold fragments as well as filling them.
+        self.canv.setLineWidth(0.35)
+        self.canv.setStrokeColor(self.style.textColor)
+        set_font = text.setFont
+        set_font_internal = text._setFont
+
+        def set_render_mode(font_name):
+            text.setTextRenderMode(2 if font_name == BOLD_DOCUMENT_FONT else 0)
+
+        def set_font_with_bold(font_name, size, leading=None):
+            set_render_mode(font_name)
+            set_font(font_name, size, leading)
+
+        def set_font_internal_with_bold(font_name, size):
+            set_render_mode(font_name)
+            set_font_internal(font_name, size)
+
+        text.setFont = set_font_with_bold
+        text._setFont = set_font_internal_with_bold
+        return text
+
+
+def _document_paragraph(text, style):
+    markup = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escape(text))
+    return _DocumentParagraph(markup, style)
 
 
 def _text(value, default="—"):
@@ -186,7 +232,7 @@ def render_contract_text(order, username, template_text=None, profile=None, part
 
 
 def _paragraph(text, style):
-    return Paragraph(escape(" ".join(text.replace("\t", " ").split())), style)
+    return _document_paragraph(" ".join(text.replace("\t", " ").split()), style)
 
 
 def _contract_styles(font_name):
@@ -297,9 +343,9 @@ def _contract_flowables(text, styles, context):
     flowables = [_paragraph(lines[0], styles["title"])]
     metadata = [
         [
-            _paragraph("CONTRACT NO.", styles["party_label"]),
+            _paragraph("**CONTRACT NO.**", styles["party_label"]),
             _paragraph(context["contract_no"], styles["party_value"]),
-            _paragraph("DATE", styles["party_label"]),
+            _paragraph("**DATE**", styles["party_label"]),
             _paragraph(context["date"], styles["party_value"]),
         ],
     ]
@@ -317,13 +363,13 @@ def _contract_flowables(text, styles, context):
     flowables.extend([metadata_table, Spacer(1, 12)])
 
     parties = Table([
-        [_paragraph("SELLER", styles["party_label"]),
+        [_paragraph("**SELLER**", styles["party_label"]),
          _paragraph(context["seller"], styles["party_value"])],
-        [_paragraph("ADD.", styles["party_label"]),
+        [_paragraph("**ADD.**", styles["party_label"]),
          _paragraph(context["seller_address"], styles["party_value"])],
-        [_paragraph("BUYER", styles["party_label"]),
+        [_paragraph("**BUYER**", styles["party_label"]),
          _paragraph(context["buyer"], styles["party_value"])],
-        [_paragraph("ADD.", styles["party_label"]),
+        [_paragraph("**ADD.**", styles["party_label"]),
          _paragraph(context["buyer_address"], styles["party_value"])],
     ], colWidths=[62, 318])
     parties.setStyle(TableStyle([
@@ -343,19 +389,20 @@ def _contract_flowables(text, styles, context):
     while index < len(lines):
         raw = lines[index]
         stripped = raw.strip()
+        plain = re.sub(r"\*\*(.+?)\*\*", r"\1", stripped)
         index += 1
         if not stripped:
             flowables.append(Spacer(1, 3))
             continue
-        if stripped.startswith(("Contract No.:", "Seller:", "Add:", "Buyer:")):
+        if plain.startswith(("Contract No.:", "Seller:", "Add:", "Buyer:")):
             continue
-        if stripped.startswith("The Seller "):
-            seller_label = Paragraph(
-                f"Seller:<br/>{escape(context['seller'])}",
+        if plain.startswith("The Seller "):
+            seller_label = _DocumentParagraph(
+                f"<b>Seller:</b><br/>{escape(context['seller'])}",
                 styles["signature_label"],
             )
-            buyer_label = Paragraph(
-                f"Buyer:<br/>{escape(context['buyer'])}",
+            buyer_label = _DocumentParagraph(
+                f"<b>Buyer:</b><br/>{escape(context['buyer'])}",
                 styles["signature_label"],
             )
             signature = Table([
@@ -397,8 +444,7 @@ def build_contract_pdf(order, username, profile=None, party_role="direct"):
         order, username, profile=profile, party_role=party_role
     )
     pdf = BytesIO()
-    font_name = "STSong-Light"
-    pdfmetrics.registerFont(UnicodeCIDFont(font_name))
+    font_name = DOCUMENT_FONT
     context = build_contract_context(order, username, profile, party_role)
     document = SimpleDocTemplate(
         pdf,

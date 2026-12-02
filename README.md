@@ -51,6 +51,8 @@ For origin certificates, package quantities and units are extracted from the goo
 
 New purchase contracts use the `PACK_UNIT` of the order's most recently updated waybill; if it is missing, the contract shows `—`. Existing generated contracts are retained and are not automatically regenerated when a waybill changes.
 
+The document PDF templates support inline `**bold**` text, including in table cells. HTML/CSS styling is not supported. Existing PDF snapshots must be regenerated to pick up template or rendering changes.
+
 The waybill's Create invoice button generates PDFs from `templates/import_invoice_template.md` and saves them as related documents linked to that waybill. Each click creates a new snapshot; existing PDFs are not overwritten or automatically updated. Net weight and its supported unit (KG/KGS/KILO/KILOS or MT/MTS/TON/TONS) are required. The quantity is converted to metric tonnes and multiplied by the order's supplier price in USD/tonne; the displayed unit price follows the order (USC/lb for cotton, USD/MT for other products), while the total is in USD. Invoice date, invoice number, vessel/voyage and package unit come from the selected waybill; missing optional values show `—`. For orders with an intermediary, two invoices use the same parties, contract numbers and order price as the corresponding purchase contracts.
 
 The Create packing list button uses `templates/import_packinglist_template.md` and saves a new PDF snapshot linked to the selected waybill. It uses that waybill's package count, package unit, ports, vessel/voyage, invoice details, and net and gross weights. Weights are converted to kilograms using the waybill's weight unit; missing fields show `—`, while an invalid or unknown unit for a supplied weight prevents generation. Intermediary orders produce two packing lists with the corresponding contract parties.
@@ -67,6 +69,7 @@ All application data endpoints return JSON. Errors use the shape `{"error":{"cod
 - `GET /api/cotton-quotations`, `PATCH /api/cotton-quotations/{row_number}` to list quotations and update editable fields with string values
 - `GET /api/orders` to list the signed-in user's orders, newest first; `POST /api/orders` to create an order from quotation fields and Sudan cotton pricing inputs
 - `GET`, `PATCH`, `DELETE /api/orders/{id}` to view, edit, or delete an order owned by the signed-in user. `PATCH` requires the complete quotation snapshot, pricing inputs, benchmark source, and delivery date; it recalculates the saved result.
+- Orders have a `package_unit` of `BALES`, `BAGS`, `PACKAGES`, `PALLETS`, `CASES`, or `CARTONS`. New and migrated orders default to `BAGS`; omitting the field on `PATCH` preserves its current value. This order field is separate from the waybill package unit used in generated documents.
 - `GET /api/waybills` lists the signed-in user's waybills. `PATCH /api/orders/{id}/waybills/{bill_number}` updates a waybill, including its bill number and certificate numbers; URL-encode the bill number.
 - `POST /api/orders/{id}/waybills/{bill_number}/invoices` creates and saves invoice PDF snapshots linked to the selected waybill.
 - `POST /api/orders/{id}/waybills/{bill_number}/packing-lists` creates and saves packing list PDF snapshots linked to the selected waybill.

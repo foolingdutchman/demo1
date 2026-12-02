@@ -62,6 +62,14 @@
 				<h2 data-i18n="order.pricing"></h2>
 				<p class="hint" data-i18n="order.business_fields_note"></p>
 				<label><span data-i18n="order.delivery_date"></span><input id="order-delivery-date" type="date" required></label>
+				<label><span data-i18n="order.package_unit"></span><select id="order-package-unit" required>
+					<option value="BALES">BALES</option>
+					<option value="BAGS" selected>BAGS</option>
+					<option value="PACKAGES">PACKAGES</option>
+					<option value="PALLETS">PALLETS</option>
+					<option value="CASES">CASES</option>
+					<option value="CARTONS">CARTONS</option>
+				</select></label>
 				<div class="fields" id="order-pricing-fields"></div>
 				<p class="status" id="order-pricing-result" role="status"></p>
 				<h2 data-i18n="order.quote_details"></h2>
@@ -91,7 +99,7 @@
 	</main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="order.js?v=20261125-1143"></script>
+	<script src="order.js?v=20261202-1"></script>
 	<script src="app.js?v=20261125-1143"></script>
 </body>
 </html>

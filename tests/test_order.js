@@ -101,7 +101,7 @@ test("order page locks an existing quote and converts the supplier price", async
 		};
 		let data = { orders: [{
 			id: 5, created_at: "2026-11-23 01:02:03", batch_number: "<script>",
-			quotation_date: "2026-11-23", source_quotation_id: 4, quantity_tons: 100,
+			quotation_date: "2026-11-23", source_quotation_id: 4, quantity_tons: 100, package_unit: "BALES",
 			supplier_price_usd_per_ton: 1150, supplier_quote_basis: "FOB",
 			benchmark_source: "manual", pricing_inputs: { quantity_tons: "100", buyer_bid_vat_inclusive: "false" },
 			pricing_result: { max_target_cif_usd_per_ton: 1200, break_even_cif_usd_per_ton: 1300,
@@ -131,6 +131,7 @@ test("order page locks an existing quote and converts the supplier price", async
 		const list = elements.get("orders-list");
 		const card = list.children[0];
 		assert.match(card.children[0].textContent, /order.number5.*<script>/);
+		assert.match(card.children[0].textContent, /order\.package_unit: BALES/);
 		assert.equal(card.children[0].href, "order_detail.html?id=5");
 		await card.children[1].events.click();
 		assert.equal(requests.length, 1);
@@ -203,6 +204,10 @@ test("order page locks an existing quote and converts the supplier price", async
 	assert.equal(quoteDate.readOnly, false);
 	quoteDate.value = "2026-11-23";
 	elements.get("order-delivery-date").value = "2026-12-10";
+	assert.equal(elements.get("order-package-unit").value, "BAGS");
+	elements.get("order-package-unit").value = "PALLETS";
+	elements.get("order-package-unit").events.change();
+	assert.equal(JSON.parse(values.get("orderDraft")).packageUnit, "PALLETS");
 	find(pricing, "order.price_required").value = "50";
 	assert.equal(find(pricing, "order.quantity_required").value, "100");
 	assert.equal(find(pricing, "order.quantity_required").readOnly, true);
@@ -230,6 +235,7 @@ test("order page locks an existing quote and converts the supplier price", async
 	assert.equal(payload.quotation_origin, "Sudan");
 	assert.equal(payload.quotation_quotation_date, "2026-11-23");
 	assert.equal(payload.delivery_date, "2026-12-10");
+	assert.equal(payload.package_unit, "PALLETS");
 	assert.equal(payload.supplier_id, "3");
 	assert.equal(payload.intermediary_id, "");
 	assert.equal(payload.pricing_domestic_benchmark_cny_per_ton, "15360");
@@ -295,6 +301,7 @@ test("order list redirects to login and returns after authentication", async () 
 					product: "cotton", quotationId: "5",
 					quotation: { quotation_date: "2026-11-23" },
 					deliveryDate: "2026-12-10",
+					packageUnit: "CASES",
 					pricing: { quantity_tons: "100", supplier_quote_usd_per_ton: "1102.31" },
 				}); },
 			},
@@ -322,6 +329,7 @@ test("order list redirects to login and returns after authentication", async () 
 		assert.equal(quoteDate.value, "2026-11-23");
 		assert.equal(quoteDate.readOnly, false);
 		assert.equal(elements.get("order-delivery-date").value, "2026-12-10");
+		assert.equal(elements.get("order-package-unit").value, "CASES");
 		const supplierPrice = elements.get("order-pricing-fields").children
 			.find((field) => field.children[0].textContent === "order.price_required").children[1];
 		assert.equal(supplierPrice.value, "50");

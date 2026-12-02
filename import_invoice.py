@@ -1,5 +1,4 @@
 from decimal import Decimal, InvalidOperation
-from html import escape
 from io import BytesIO
 from pathlib import Path
 import re
@@ -8,9 +7,7 @@ from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
-from reportlab.pdfbase import pdfmetrics
-from reportlab.pdfbase.cidfonts import UnicodeCIDFont
-from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.platypus import SimpleDocTemplate, Spacer, Table, TableStyle
 from reportlab.platypus.doctemplate import LayoutError
 
 import purchase_contract
@@ -103,14 +100,13 @@ def build_invoice_pdf(order, waybill, username, profile, party_role="direct"):
 
 
 def build_document_pdf(text, document_title):
-    font = "STSong-Light"
-    pdfmetrics.registerFont(UnicodeCIDFont(font))
+    font = purchase_contract.DOCUMENT_FONT
     body = ParagraphStyle("InvoiceBody", fontName=font, fontSize=9, leading=13)
     title = ParagraphStyle("InvoiceTitle", parent=body, fontSize=18, leading=24, alignment=TA_CENTER)
     cell_style = ParagraphStyle("InvoiceCell", parent=body, fontSize=8, leading=11)
 
     def paragraph(value, style):
-        return Paragraph(escape(value.strip()), style)
+        return purchase_contract._document_paragraph(value.strip(), style)
 
     def make_table(rows, repeat_rows=0):
         table = Table(rows, colWidths=[155, 110, 100, 146], repeatRows=repeat_rows)

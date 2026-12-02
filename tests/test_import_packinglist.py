@@ -45,6 +45,11 @@ class ImportPackingListTests(unittest.TestCase):
         ):
             self.assertIn(expected, text)
         self.assertNotIn("{", text)
+        self.assertNotIn("**", text)
+        self.assertNotIn("<style>", text)
+        self.assertIn(b"2 Tr", b"".join(
+            page.get_contents().get_data() for page in PdfReader(io.BytesIO(pdf)).pages
+        ))
 
     def test_parties_missing_values_and_unit_validation(self):
         for role, seller, buyer in (

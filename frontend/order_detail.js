@@ -31,6 +31,7 @@ async function initOrderDetailPage() {
 	let quotationInputs;
 	let benchmark;
 	let delivery;
+	let packageUnit;
 	let supplierSelect;
 	let intermediarySelect;
 	let suppliers = [];
@@ -80,6 +81,7 @@ async function initOrderDetailPage() {
 		content.append(heading);
 		addFields(content, "order.quote_details", [
 			["order.created_at", order.created_at], ["order.delivery_date", order.delivery_date],
+			["order.package_unit", order.package_unit],
 			["order.source_quotation", order.source_quotation_id],
 			["supplier.select", order.supplier_short_name],
 			["supplier.intermediary_select", order.intermediary_short_name],
@@ -207,6 +209,9 @@ async function initOrderDetailPage() {
 		fields.append(quoteHeading, quoteFields);
 		delivery = addInput(quoteFields, "order.delivery_date", order.delivery_date, "date");
 		delivery.required = true;
+		packageUnit = addInput(quoteFields, "order.package_unit", order.package_unit, null,
+			ORDER_PACKAGE_UNITS.map((unit) => [unit, unit]));
+		packageUnit.required = true;
 		supplierSelect = addInput(
 			quoteFields,
 			"supplier.select",
@@ -289,6 +294,7 @@ async function initOrderDetailPage() {
 			product,
 			benchmark_source: benchmark.value,
 			delivery_date: delivery.value,
+			package_unit: packageUnit.value,
 			supplier_id: supplierSelect.value,
 			intermediary_id: intermediarySelect.value,
 		};
@@ -317,7 +323,7 @@ async function initOrderDetailPage() {
 		}
 		update.disabled = true;
 		cancel.disabled = true;
-		for (const input of [...quotationInputs.values(), ...pricingInputs.values(), benchmark, delivery]) input.disabled = true;
+		for (const input of [...quotationInputs.values(), ...pricingInputs.values(), benchmark, delivery, packageUnit]) input.disabled = true;
 		try {
 			const response = await App.api(`/api/orders/${id}`, {
 				method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
@@ -333,7 +339,7 @@ async function initOrderDetailPage() {
 		} finally {
 			update.disabled = false;
 			cancel.disabled = false;
-			for (const input of [...quotationInputs.values(), ...pricingInputs.values(), benchmark, delivery]) input.disabled = false;
+			for (const input of [...quotationInputs.values(), ...pricingInputs.values(), benchmark, delivery, packageUnit]) input.disabled = false;
 		}
 	});
 	try {

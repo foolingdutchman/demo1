@@ -165,6 +165,7 @@ def initialize_orders(connection):
             source_sheet_name TEXT,
             benchmark_source TEXT NOT NULL,
             quantity_tons REAL NOT NULL,
+            package_unit TEXT NOT NULL DEFAULT 'BAGS',
             supplier_price_usd_per_ton REAL NOT NULL,
             supplier_quote_basis TEXT NOT NULL,
             pricing_inputs TEXT NOT NULL,
@@ -176,6 +177,7 @@ def initialize_orders(connection):
         "source_quotation_id": "INTEGER",
         "source_quotation_product": "TEXT",
         "delivery_date": "TEXT",
+        "package_unit": "TEXT NOT NULL DEFAULT 'BAGS'",
         "supplier_id": "INTEGER",
         "intermediary_id": "INTEGER",
     }.items():
@@ -828,7 +830,7 @@ def list_orders(user_id, order_id=None):
         "id", "created_at", "source_quotation_id", "source_quotation_product",
         *quotation_columns,
         "quotation_date", "delivery_date", "source_filename", "source_sheet_name", "benchmark_source",
-        "quantity_tons", "supplier_price_usd_per_ton", "supplier_quote_basis",
+        "quantity_tons", "package_unit", "supplier_price_usd_per_ton", "supplier_quote_basis",
         "supplier_id", "intermediary_id", "pricing_inputs", "pricing_result",
     )
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
@@ -1463,7 +1465,7 @@ def create_order_documents(user_id, order_id, documents):
 
 def create_order(user_id, product, supplier_id, intermediary_id, quotation_id, quotation,
                  benchmark_source, delivery_date, pricing_inputs, pricing_result,
-                 quantity_tons, supplier_price, quote_basis):
+                 quantity_tons, supplier_price, quote_basis, package_unit):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         quote_config = quotation_manager.quotation_config(product)
@@ -1520,7 +1522,7 @@ def create_order(user_id, product, supplier_id, intermediary_id, quotation_id, q
             "user_id", "source_quotation_id", "source_quotation_product",
             *quotation.keys(), "benchmark_source", "delivery_date",
             "supplier_id", "intermediary_id", "pricing_inputs", "pricing_result", "quantity_tons",
-            "supplier_price_usd_per_ton", "supplier_quote_basis",
+            "supplier_price_usd_per_ton", "supplier_quote_basis", "package_unit",
         )
         cursor = connection.execute(
             f"INSERT INTO orders ({', '.join(columns)}) "
@@ -1528,7 +1530,7 @@ def create_order(user_id, product, supplier_id, intermediary_id, quotation_id, q
             (
                 user_id, quotation_id, product, *quotation.values(), benchmark_source, delivery_date,
                 supplier_id, intermediary_id, pricing_inputs, pricing_result, quantity_tons,
-                supplier_price, quote_basis,
+                supplier_price, quote_basis, package_unit,
             ),
         )
         return cursor.lastrowid
@@ -1536,17 +1538,17 @@ def create_order(user_id, product, supplier_id, intermediary_id, quotation_id, q
 
 def update_order(user_id, order_id, product, supplier_id, intermediary_id, quotation,
                  benchmark_source, delivery_date, pricing_inputs, pricing_result,
-                 quantity_tons, supplier_price, quote_basis):
+                 quantity_tons, supplier_price, quote_basis, package_unit):
     columns = (
         "source_quotation_product", *quotation.keys(), "benchmark_source", "delivery_date", "supplier_id", "intermediary_id", "pricing_inputs",
-        "pricing_result", "quantity_tons", "supplier_price_usd_per_ton", "supplier_quote_basis",
+        "pricing_result", "quantity_tons", "supplier_price_usd_per_ton", "supplier_quote_basis", "package_unit",
     )
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         cursor = connection.execute(
             f"UPDATE orders SET {', '.join(f'{column} = ?' for column in columns)} "
             "WHERE id = ? AND user_id = ?",
             (product, *quotation.values(), benchmark_source, delivery_date, supplier_id, intermediary_id, pricing_inputs,
-             pricing_result, quantity_tons, supplier_price, quote_basis, order_id, user_id),
+             pricing_result, quantity_tons, supplier_price, quote_basis, package_unit, order_id, user_id),
         )
         purchase_contract_deleted = 0
         if cursor.rowcount:

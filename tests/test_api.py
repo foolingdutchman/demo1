@@ -135,8 +135,8 @@ class ApiIntegrationTests(unittest.TestCase):
             db_manager.initialize_database()
         with closing(sqlite3.connect(legacy_database)) as connection:
             self.assertEqual(
-                connection.execute("SELECT id, created_at, delivery_date FROM orders").fetchone(),
-                (1, "2026-01-01", None),
+                connection.execute("SELECT id, created_at, delivery_date, package_unit FROM orders").fetchone(),
+                (1, "2026-01-01", None, "BAGS"),
             )
 
     def test_cotton_quotation_workbook_is_imported_once_for_authenticated_users(self):
@@ -497,6 +497,8 @@ class ApiIntegrationTests(unittest.TestCase):
             {**fields, "quotation_quotation_date": ""},
             {**fields, "delivery_date": ""},
             {**fields, "delivery_date": "2026-02-30"},
+            {**fields, "package_unit": ""},
+            {**fields, "package_unit": "BOXES"},
             {**fields, "quotation_id": "999999"},
             {**fields, "unexpected": "value"},
         ):
@@ -527,7 +529,7 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.request("/api/orders", "POST", body(fields), headers).code, 409)
         quotations = json.loads(self.request("/api/cotton-quotations").read())["sheets"]["quotation_summary"]
         self.assertTrue(next(q for q in quotations if q["row_number"] == int(fields["quotation_id"]))["ordered"])
-        manual = {**fields, "quotation_id": ""}
+        manual = {**fields, "quotation_id": "", "package_unit": "CARTONS"}
         manual_response = self.request("/api/orders", "POST", body(manual), headers)
         self.assertEqual(manual_response.code, 201)
         manual_id = json.loads(manual_response.read())["order"]["id"]
@@ -554,6 +556,8 @@ class ApiIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(orders[1]["pricing_inputs"], pricing)
         self.assertEqual(orders[1]["delivery_date"], "2026-12-10")
+        self.assertEqual(orders[1]["package_unit"], "BAGS")
+        self.assertEqual(orders[0]["package_unit"], "CARTONS")
         self.assertEqual(orders[1]["pricing_result"]["supplier_evaluation"]["cif_usd_per_ton"], 1200)
         self.assertNotIn("user_id", orders[1])
         documents_path = f"/api/orders/{order_id}/documents"
@@ -847,6 +851,21 @@ class ApiIntegrationTests(unittest.TestCase):
             [manual_id, order_id],
         )
         self.assertEqual(json.loads(self.request(f"/api/orders/{order_id}").read())["order"]["id"], order_id)
+        for unit in ("BALES", "BAGS", "PACKAGES", "PALLETS", "CASES", "CARTONS"):
+            self.assertEqual(
+                self.request(f"/api/orders/{order_id}", "PATCH",
+                             body({**update_fields, "package_unit": unit}), headers).code,
+                200,
+            )
+            self.assertEqual(
+                json.loads(self.request(f"/api/orders/{order_id}").read())["order"]["package_unit"],
+                unit,
+            )
+        self.assertEqual(
+            self.request(f"/api/orders/{order_id}", "PATCH",
+                         body({**update_fields, "package_unit": "BOXES"}), headers).code,
+            400,
+        )
         unchanged_fields = dict(update_fields)
         unchanged_fields.pop("supplier_id", None)
         unchanged_fields.pop("intermediary_id", None)
@@ -858,6 +877,10 @@ class ApiIntegrationTests(unittest.TestCase):
                 headers,
             ).code,
             200,
+        )
+        self.assertEqual(
+            json.loads(self.request(f"/api/orders/{order_id}").read())["order"]["package_unit"],
+            "CARTONS",
         )
         intermediary = self.request(
             "/api/suppliers",

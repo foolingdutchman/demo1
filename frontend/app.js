@@ -1308,6 +1308,7 @@ async function loadAssetOrders() {
 				App.t("market.cotton_column.product"),
 				App.t("market.cotton_column.origin"),
 				App.t("order.quantity"),
+				App.t("order.package_unit"),
 				App.t("order.price"),
 				App.t("site.actions"),
 			],
@@ -1323,6 +1324,7 @@ async function loadAssetOrders() {
 					order.product,
 					order.origin,
 					`${order.quantity_tons ?? ""} t`,
+					order.package_unit ?? "—",
 					`${formatter.format(Number(
 						supplierPriceToDisplay(
 							order.supplier_price_usd_per_ton,

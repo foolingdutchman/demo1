@@ -33,7 +33,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	const window = { location: { href: "" } };
 	const saved = {
 		id: 5, source_quotation_product: "cotton", created_at: "2026-11-23 01:02:03",
-		delivery_date: "2026-12-10",
+		delivery_date: "2026-12-10", package_unit: "BALES",
 		quotation_date: "2026-11-23", source_quotation_id: 4, batch_number: "<script>",
 		supplier_id: 3, supplier_short_name: "SUD",
 		intermediary_id: 4, intermediary_short_name: "BROKER",
@@ -68,6 +68,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 					const payload = JSON.parse(options.body);
 					saved.batch_number = payload.quotation_batch_number;
 					saved.delivery_date = payload.delivery_date;
+					saved.package_unit = payload.package_unit;
 					return { ok: true };
 				}
 				if (options.method === "DELETE") return { ok: true };
@@ -87,6 +88,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(find(quoteFields, "market.cotton_column.batch_number").textContent, "<script>");
 	assert.equal(find(quoteFields, "supplier.select").textContent, "SUD");
 	assert.equal(find(quoteFields, "order.delivery_date").textContent, "2026-12-10");
+	assert.equal(find(quoteFields, "order.package_unit").textContent, "BALES");
 	assert.match(content.children[7].children[1].textContent, /"fx_cny_per_usd": 6.7/);
 	elements.get("order-documents").events.click();
 	assert.equal(window.location.href, "order_docs.html?id=5");
@@ -96,6 +98,11 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	const pricingInputs = groups[3].children;
 	assert.equal(pricingInputs.length, 3);
 	assert.equal(find(quoteInputs, "order.delivery_date").required, true);
+	const packageUnit = find(quoteInputs, "order.package_unit");
+	assert.equal(packageUnit.value, "BALES");
+	assert.deepEqual(packageUnit.children.map((option) => option.value),
+		["BALES", "BAGS", "PACKAGES", "PALLETS", "CASES", "CARTONS"]);
+	packageUnit.value = "CARTONS";
 	assert.equal(find(quoteInputs, "market.cotton_column.quotation_date").required, true);
 	assert.equal(find(quoteInputs, "supplier.select").value, "3");
 	assert.equal(find(quoteInputs, "supplier.intermediary_select").value, "4");
@@ -105,6 +112,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	await elements.get("order-edit-form").events.submit({ preventDefault() {} });
 	const payload = JSON.parse(calls.find((call) => call.options.method === "PATCH").options.body);
 	assert.equal(payload.delivery_date, "2026-12-10");
+	assert.equal(payload.package_unit, "CARTONS");
 	assert.equal(payload.product, "cotton");
 	assert.equal(payload.supplier_id, "3");
 	assert.equal(payload.intermediary_id, "4");
@@ -113,6 +121,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(elements.get("order-detail-status").textContent, "order.updated");
 	assert.equal(elements.get("order-edit-form").hidden, true);
 	assert.equal(find(content.children[2].children, "market.cotton_column.batch_number").textContent, "edited");
+	assert.equal(find(content.children[2].children, "order.package_unit").textContent, "CARTONS");
 	const deleteButton = elements.get("order-delete");
 	await deleteButton.events.click();
 	assert.equal(calls.filter((call) => call.options.method === "DELETE").length, 0);

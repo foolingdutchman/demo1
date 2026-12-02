@@ -1,9 +1,3 @@
-
-<style>
-td, th {
-   border: none!important;
-}
-</style>
 **Packing List**
 **Date:** {coo_invoice_date}
 	

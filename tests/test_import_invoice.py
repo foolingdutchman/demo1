@@ -4,6 +4,8 @@ import unittest
 from pypdf import PdfReader
 
 import import_invoice
+import purchase_contract
+from reportlab.lib.styles import ParagraphStyle
 
 
 class ImportInvoiceTests(unittest.TestCase):
@@ -39,6 +41,11 @@ class ImportInvoiceTests(unittest.TestCase):
                          "52.1631845851", "USC/LB", "TOTAL AMOUNT (USD)", "100% T/T IN ADVANCE."):
             self.assertIn(expected, text)
         self.assertNotIn("{quantity}", text)
+        self.assertNotIn("**", text)
+        self.assertNotIn("<style>", text)
+        self.assertIn(b"2 Tr", b"".join(
+            page.get_contents().get_data() for page in PdfReader(io.BytesIO(pdf)).pages
+        ))
         rounded = import_invoice.build_invoice_context(
             {**self.order, "supplier_price_usd_per_ton": 2204.62},
             self.waybill, "buyer", self.profile,
@@ -94,3 +101,25 @@ class ImportInvoiceTests(unittest.TestCase):
             import_invoice.render_invoice_text(
                 self.order, self.waybill, "buyer", self.profile, template_text="{unknown_field}"
             )
+
+    def test_inline_bold_escapes_text_and_preserves_unmatched_markers(self):
+        paragraph = purchase_contract._document_paragraph(
+            "plain **\u4e2d\u6587** end",
+            ParagraphStyle("TestBold", fontName=purchase_contract.DOCUMENT_FONT),
+        )
+        self.assertEqual(
+            [(fragment.text, fragment.fontName) for fragment in paragraph.frags],
+            [("plain ", purchase_contract.DOCUMENT_FONT),
+             ("\u4e2d\u6587", purchase_contract.BOLD_DOCUMENT_FONT),
+             (" end", purchase_contract.DOCUMENT_FONT)],
+        )
+        pdf = import_invoice.build_document_pdf(
+            "**Heading**\nplain <tag> **bold 中文 & text** end **unmatched",
+            "Test",
+        )
+        page = PdfReader(io.BytesIO(pdf)).pages[0]
+        text = page.extract_text()
+        self.assertIn("plain <tag> bold", text)
+        self.assertIn("& text end **unmatched", text)
+        self.assertIn(b"2 Tr", page.get_contents().get_data())
+        self.assertIn(b"0 Tr", page.get_contents().get_data())

@@ -27,6 +27,7 @@ const ORDER_SELECT_OPTIONS = {
 	quality: [["gross", "market.sudan_gross"], ["net", "market.sudan_net"]],
 	basis: [["CIF", "market.sudan_cif_basis"], ["FOB", "market.sudan_fob_basis"]],
 };
+const ORDER_PACKAGE_UNITS = ["BALES", "BAGS", "PACKAGES", "PALLETS", "CASES", "CARTONS"];
 
 async function initOrdersPage() {
 	if (!await initAuthenticatedPage("order.html")) return;
@@ -51,6 +52,7 @@ async function initOrdersPage() {
 			link.textContent = [
 				App.t("order.number", { id: order.id }), order.created_at,
 				order.product, order.origin, order.batch_number, `${order.quantity_tons} t`,
+				`${App.t("order.package_unit")}: ${order.package_unit ?? "—"}`,
 				`${formatter.format(Number(
 					supplierPriceToDisplay(
 						order.supplier_price_usd_per_ton,
@@ -113,6 +115,7 @@ async function initBookOrderPage() {
 	const intermediarySelect = document.getElementById("order-intermediary");
 	const quoteHint = document.getElementById("order-quotation-hint");
 	const deliveryDate = document.getElementById("order-delivery-date");
+	const packageUnit = document.getElementById("order-package-unit");
 	const productSelect = document.getElementById("order-product");
 	const backLink = document.getElementById("order-back");
 	const pricingInputs = new Map();
@@ -134,6 +137,7 @@ async function initBookOrderPage() {
 		return;
 	}
 	deliveryDate.value = draft.deliveryDate || "";
+	packageUnit.value = draft.packageUnit || "BAGS";
 	const cameFromCotton = /\/product\/cotton(?:[/?#]|$)/.test(document.referrer || "");
 	productSelect.value = draft.product || (cameFromCotton ? "cotton" : "");
 	backLink.addEventListener("click", (event) => {
@@ -262,6 +266,7 @@ async function initBookOrderPage() {
 			intermediaryId: intermediarySelect.value,
 			quotationId: quoteSelect.value,
 			deliveryDate: deliveryDate.value,
+			packageUnit: packageUnit.value,
 		};
 	}
 	async function ensureCottonFx() {
@@ -388,6 +393,7 @@ async function initBookOrderPage() {
 		}
 	});
 	deliveryDate.addEventListener("input", rememberDraft);
+	packageUnit.addEventListener("change", rememberDraft);
 	async function renderQuotationOptions(preserveDraft = false) {
 		const config = productConfig();
 		quoteSelect.replaceChildren();
@@ -516,6 +522,7 @@ async function initBookOrderPage() {
 				: data.intermediaryId,
 			quotation_id: data.quotationId,
 			delivery_date: data.deliveryDate,
+			package_unit: data.packageUnit,
 		};
 		for (const [key, value] of Object.entries(data.pricing)) fields[`pricing_${key}`] = value;
 		for (const [key, value] of Object.entries(data.quotation)) fields[`quotation_${key}`] = value;
@@ -523,6 +530,7 @@ async function initBookOrderPage() {
 		save.disabled = true;
 		source.disabled = true;
 		deliveryDate.disabled = true;
+		packageUnit.disabled = true;
 		supplierSelect.disabled = true;
 		intermediarySelect.disabled = true;
 		quoteSelect.disabled = true;
@@ -550,6 +558,7 @@ async function initBookOrderPage() {
 			save.disabled = false;
 			source.disabled = false;
 			deliveryDate.disabled = false;
+			packageUnit.disabled = false;
 			supplierSelect.disabled = false;
 			intermediarySelect.disabled = false;
 			quoteSelect.disabled = false;

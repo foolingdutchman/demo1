@@ -1,9 +1,3 @@
-<style>
-td, th {
-   border: none!important;
-}
-</style>
-
 **Commercial Invoice**
 	**Date:** {coo_invoice_date}
 	**Invoice No:** {coo_invoice_no}

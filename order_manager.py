@@ -21,6 +21,7 @@ BENCHMARK_SOURCES = {
     "manual", "zce_cotton", "cc_index_2227b", "cc_index_3128b", "cc_index_2129b",
 }
 SOURCE_FIELDS = {"source_filename", "source_sheet_name"}
+PACKAGE_UNITS = {"BALES", "BAGS", "PACKAGES", "PALLETS", "CASES", "CARTONS"}
 
 
 def validate_order(fields, allow_quotation_id):
@@ -45,7 +46,7 @@ def validate_order(fields, allow_quotation_id):
         {f"pricing_{field}" for field in PRICING_FIELDS}
         | {f"quotation_{field}" for field in quotation_types}
         | {f"quotation_{field}" for field in SOURCE_FIELDS}
-        | {"product", "benchmark_source", "delivery_date", "supplier_id", "intermediary_id"}
+        | {"product", "benchmark_source", "delivery_date", "supplier_id", "intermediary_id", "package_unit"}
     )
     if allow_quotation_id:
         allowed.add("quotation_id")
@@ -56,6 +57,9 @@ def validate_order(fields, allow_quotation_id):
     source = fields.get("benchmark_source")
     if source not in BENCHMARK_SOURCES:
         raise ValueError("Invalid benchmark source")
+    package_unit = fields.get("package_unit")
+    if package_unit is not None and package_unit not in PACKAGE_UNITS:
+        raise ValueError("Invalid package unit")
     if not pricing["quantity_tons"].strip() or not pricing["supplier_quote_usd_per_ton"].strip():
         raise ValueError("Quantity and supplier price are required")
     hidden_pricing_available = (
@@ -129,12 +133,14 @@ def validate_order(fields, allow_quotation_id):
         json.dumps(pricing, ensure_ascii=False, allow_nan=False),
         json.dumps(result, ensure_ascii=False, allow_nan=False),
         result["inputs"]["quantity_tons"], result["inputs"]["supplier_quote_usd_per_ton"],
-        result["inputs"]["supplier_quote_basis"],
+        result["inputs"]["supplier_quote_basis"], package_unit,
     )
 
 
 def create_order(user_id, fields):
     values = validate_order(fields, allow_quotation_id=True)
+    if values[-1] is None:
+        values = (*values[:-1], "BAGS")
     if values[1] is None or not db_manager.supplier_belongs_to_user(user_id, values[1]):
         raise ValueError("Supplier is required")
     raw_id = fields.get("quotation_id", "")
@@ -166,4 +172,6 @@ def update_order(user_id, order_id, fields):
         values = (values[0], owned_orders[0].get("supplier_id"), *values[2:])
     if values[2] is None:
         values = (values[0], values[1], owned_orders[0].get("intermediary_id"), *values[3:])
+    if values[-1] is None:
+        values = (*values[:-1], owned_orders[0]["package_unit"])
     return db_manager.update_order(user_id, order_id, *values)

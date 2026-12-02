@@ -1,4 +1,7 @@
+import io
 import unittest
+
+from pypdf import PdfReader
 
 import purchase_contract
 
@@ -57,6 +60,19 @@ class PurchaseContractTests(unittest.TestCase):
         }
         contract = purchase_contract.render_contract_text(order, "buyer")
         self.assertIn("Packing:\tIn BALES", contract)
+
+    def test_contract_pdf_renders_bold_and_signature(self):
+        order = {
+            "id": 1, "quantity_tons": 10, "supplier_price_usd_per_ton": 1000,
+            "supplier_company_name": "Seller Ltd",
+        }
+        pdf = purchase_contract.build_contract_pdf(order, "Buyer Ltd")
+        pages = PdfReader(io.BytesIO(pdf)).pages
+        text = " ".join(page.extract_text() or "" for page in pages)
+        self.assertIn("SALES CONTRACT", text)
+        self.assertIn("Signature / Company Stamp", text)
+        self.assertNotIn("**", text)
+        self.assertIn(b"2 Tr", b"".join(page.get_contents().get_data() for page in pages))
 
 
 if __name__ == "__main__":
