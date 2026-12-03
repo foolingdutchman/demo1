@@ -10,10 +10,10 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Spacer, Table, TableStyle
 from reportlab.platypus.doctemplate import LayoutError
 
-import purchase_contract
+import contract_maker.purchase_contract as purchase_contract
 
 
-TEMPLATE_PATH = Path(__file__).with_name("templates") / "import_invoice_template.md"
+TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "templates" / "import_invoice_template.md"
 
 
 class InvoiceGenerationError(ValueError):

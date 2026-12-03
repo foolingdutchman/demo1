@@ -3,7 +3,7 @@ import unittest
 
 from pypdf import PdfReader
 
-import purchase_contract
+import contract_maker.purchase_contract as purchase_contract
 
 
 class PurchaseContractTests(unittest.TestCase):

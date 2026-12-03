@@ -63,7 +63,8 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	const sales = [
 		{ id: 8, seller_name: "Seller", buyer_name: "<img onerror=alert(1)>", currency: "USD",
 			unit_price: "2.50", price_unit: "LB", quantity: "100", quantity_unit: "KG",
-			total_amount: "551.16", delivery_date: "2026-12-20" },
+			total_amount: "551.16", delivery_date: "2026-12-20",
+			waybills: [{ bl_number: "BL-2", quantity: "100", quantity_unit: "KG" }] },
 		{ id: 9, seller_name: "Other", currency: "CNY", price_unit: "MT", quantity: 0, quantity_unit: "MT" },
 	];
 	let notice = "";
@@ -116,6 +117,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(saleRows[0].children[6].textContent, "2.50 USD/LB");
 	assert.equal(saleRows[0].children[7].textContent, "100 KG");
 	assert.equal(saleRows[0].children[8].textContent, "551.16 USD");
+	assert.equal(saleRows[0].children[11].textContent, "BL-2: 100 KG");
 	assert.equal(saleRows[1].children[7].textContent, "0 MT");
 	const progressView = elements.get("order-progress");
 	const rings = progressView.children[1].children;

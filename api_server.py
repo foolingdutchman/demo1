@@ -12,29 +12,29 @@ import re
 import threading
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-import ai_analysis
+import docs_analysis.ai_analysis as ai_analysis
 import auth_manager
 import db_manager
-import image_analysis
-import import_invoice
-import import_packinglist
+import docs_analysis.image_analysis as image_analysis
+import contract_maker.import_invoice as import_invoice
+import contract_maker.import_packinglist as import_packinglist
 import order_manager
 import order_progress
 import outcall_api
-import pdf_analysis
-import purchase_contract
+import docs_analysis.pdf_analysis as pdf_analysis
+import contract_maker.purchase_contract as purchase_contract
 import quotation_manager
 import products_pricing
 import sale_manager
-from ai_analysis import TEXT_EXTENSIONS, decode_text_file
-from excel_analysis import EXCEL_EXTENSIONS, ExcelAnalysisError, build_excel_analysis
+from docs_analysis.ai_analysis import TEXT_EXTENSIONS, decode_text_file
+from docs_analysis.excel_analysis import EXCEL_EXTENSIONS, ExcelAnalysisError, build_excel_analysis
 from i18n import SUPPORTED_LOCALES, get_locale, get_messages, translate
-from image_analysis import (
+from docs_analysis.image_analysis import (
     IMAGE_MIME_TYPES,
     analyze_image_shipping_document,
     is_image_file,
 )
-from pdf_analysis import (
+from docs_analysis.pdf_analysis import (
     PDF_EXTENSIONS,
     PdfAnalysisError,
     analyze_pdf_shipping_document,
@@ -257,7 +257,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             message or self.responses.get(code, ("Request failed",))[0],
         )
 
-    def _read_json(self):
+    def _read_json(self, array_fields=()):
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -275,7 +275,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_error_json(400, "invalid_json", self._t("request.invalid_form_content"))
             return None
         if not isinstance(fields, dict) or any(
-            not isinstance(value, str) for value in fields.values()
+            not isinstance(value, str) and not (
+                key in array_fields and isinstance(value, list) and all(
+                    isinstance(item, dict)
+                    and all(isinstance(item_value, str) for item_value in item.values())
+                    for item in value
+                )
+            )
+            for key, value in fields.items()
         ):
             self._send_error_json(400, "invalid_fields", self._t("request.invalid_form_content"))
             return None
@@ -556,18 +563,33 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"id": saved_id}, 201 if profile_id is None else 200)
 
-    def _handle_sales(self, user_id, order_id):
-        fields = None if self.command == "GET" else self._read_json()
-        if self.command != "GET" and fields is None:
+    def _handle_sales(self, user_id, order_id=None, sale_id=None):
+        fields = None if self.command in ("GET", "DELETE") else self._read_json(
+            array_fields=("waybills",)
+        )
+        if self.command not in ("GET", "DELETE") and fields is None:
             return
         try:
             if self.command == "GET":
                 self._send_json({"sales": sale_manager.list_sales(user_id, order_id)})
-            else:
+            elif self.command == "POST":
                 sale_id = sale_manager.create_sale(user_id, order_id, fields)
                 self._send_json({"sale": {"id": sale_id}}, 201)
+            elif self.command == "PATCH":
+                saved = sale_manager.save_sale(user_id, order_id, fields, sale_id)
+                if saved is None:
+                    self._send_error_json(404, "sale_not_found", self._t("sale.not_found"))
+                else:
+                    self._send_json({"sale": {"id": saved}})
+            else:
+                if not sale_manager.delete_sale(user_id, order_id, sale_id):
+                    self._send_error_json(404, "sale_not_found", self._t("sale.not_found"))
+                else:
+                    self._send_json({"ok": True})
         except sale_manager.OrderNotFound:
             self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+        except sale_manager.SaleAllocationError:
+            self._send_error_json(400, "invalid_sale_waybills", self._t("sale.waybill_invalid"))
         except ValueError:
             self._send_error_json(400, "invalid_sale", self._t("sale.invalid"))
         except db_manager.DatabaseError:
@@ -1010,6 +1032,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             return None
         return int(match.group(1))
 
+    def _sale_match(self, path):
+        match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/sales/([1-9][0-9]{0,18})", path
+        )
+        if match is None or any(int(value) >= 2 ** 63 for value in match.groups()):
+            return None
+        return tuple(int(value) for value in match.groups())
+
     def _order_documents_match(self, path):
         match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/documents"
@@ -1292,6 +1322,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             if user is not None:
                 self._handle_list_orders(user[0])
             return
+        if parsed.path == "/api/sales":
+            user = self._require_user()
+            if user is not None:
+                self._handle_sales(user[0])
+            return
         sales_order_id = self._sales_order_id(parsed.path)
         if sales_order_id is not None:
             user = self._require_user()
@@ -1569,6 +1604,12 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         parsed = urlsplit(self.path)
+        sale_match = self._sale_match(parsed.path)
+        if sale_match is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_sales(user[0], *sale_match)
+            return
         profile_match = re.fullmatch(r"/api/company-profiles/([1-9][0-9]{0,18})", parsed.path)
         if profile_match is not None and int(profile_match.group(1)) < 2 ** 63:
             user = self._require_user()
@@ -1643,6 +1684,12 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         parsed = urlsplit(self.path)
+        sale_match = self._sale_match(parsed.path)
+        if sale_match is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_sales(user[0], *sale_match)
+            return
         related_document_match = self._related_document_match(parsed.path)
         if related_document_match is not None:
             order_id, document_id, download = related_document_match

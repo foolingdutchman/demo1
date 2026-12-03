@@ -104,6 +104,21 @@ async function initOrderDocumentsPage() {
 					uploadedAt.className = "meta";
 					uploadedAt.textContent = `${App.t("site.uploaded_at")}: ${file.created_at || "—"}`;
 					item.append(summary, uploadedAt);
+					if (file.analysis_status === "complete"
+						&& file.category === "phytosanitary_certificate") {
+						const uploaded = document.createElement("div");
+						uploaded.className = "status";
+						uploaded.textContent = App.t("order.document.phytosanitary_uploaded");
+						item.append(uploaded);
+					}
+					if (["missing", "ambiguous"].includes(file.analysis?.red_certificate_status)) {
+						const warning = document.createElement("div");
+						warning.className = "notice";
+						warning.textContent = App.t(
+							`order.document.red_certificate_${file.analysis.red_certificate_status}`,
+						);
+						item.append(warning);
+					}
 					if (file.analysis?.coo_parser) {
 						const warning = document.createElement("div");
 						warning.className = "notice";
@@ -676,6 +691,7 @@ async function initOrderDocumentsPage() {
 	if (!await initAuthenticatedPage(next)) return;
 	try {
 		await load();
+		await loadSalesList(document.getElementById("order-sales-list"), `/api/orders/${id}/sales`, next);
 	} catch (error) {
 		handleUnauthorized(error, next);
 	}

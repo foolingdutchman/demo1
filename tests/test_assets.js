@@ -15,6 +15,7 @@ function element() {
 		children: [], dataset: {}, textContent: "", href: "",
 		append(...items) { this.children.push(...items); },
 		replaceChildren(...items) { this.children = items; },
+		addEventListener(name, callback) { this[name] = callback; },
 	};
 }
 
@@ -50,6 +51,7 @@ test("assets page renders every user order and waybill", async () => {
 			t(key, values = {}) { return values.id ? `${key}${values.id}` : key; },
 			async api(url) {
 				requests.push(url);
+				if (url === "/api/sales") return { sales: [] };
 				if (url === "/api/orders") return {
 					orders: [
 						{ id: 2, created_at: "2026-11-02", batch_number: "B2",
@@ -80,6 +82,44 @@ test("assets page renders every user order and waybill", async () => {
 			},
 		},
 	});
+
+	await test("sales list edits and only deletes after confirmation", async () => {
+		const container = element();
+		const document = { addEventListener() {}, createElement: element };
+		let sales = [{
+			id: 7, order_id: 5, seller_name: "Seller", buyer_name: "Buyer", product: "Cotton",
+			currency: "USD", price_currency: "USC", price_unit: "LB", unit_price: "100",
+			quantity: "10", quantity_unit: "LB", total_amount: "10.00", delivery_date: "2027-01-10",
+			waybills: [],
+		}];
+		let confirmed = false;
+		const calls = [];
+		const context = vm.createContext({
+			document,
+			App: {
+				t(key) { return key; },
+				async confirm() { return confirmed; },
+				async api(url, options = {}) {
+					calls.push([url, options.method]);
+					if (options.method === "DELETE") { sales = []; return { ok: true }; }
+					return { sales };
+				},
+			},
+			container,
+		});
+		vm.runInContext(app, context);
+		await vm.runInContext('loadSalesList(container, "/api/orders/5/sales", "order_docs.html?id=5")', context);
+		const row = container.children[0].children[0].children[1].children[0];
+		assert.equal(row.children[5].textContent, "100 USC/LB");
+		const actions = row.children[10].children[0].children;
+		assert.equal(actions[0].href, "new_sale.html?id=5&sale=7");
+		await actions[1].click();
+		assert.equal(calls.length, 1);
+		confirmed = true;
+		await actions[1].click();
+		assert.deepEqual(calls[1], ["/api/orders/5/sales/7", "DELETE"]);
+		assert.equal(container.children[0].textContent, "sale.empty");
+	});
 	vm.runInContext(app, context);
 	vm.runInContext(
 		`initAuthenticatedPage = async () => true;
@@ -90,7 +130,7 @@ test("assets page renders every user order and waybill", async () => {
 
 	await vm.runInContext("initAssetsPage()", context);
 
-	assert.deepEqual(requests.sort(), ["/api/orders", "/api/waybills"]);
+	assert.deepEqual(requests.sort(), ["/api/orders", "/api/sales", "/api/waybills"]);
 	const ordersTable = elements.get("assets-orders-list").children[0].children[0];
 	const waybillsTable = elements.get("assets-waybills-list").children[0].children[0];
 	assert.equal(ordersTable.children[1].children.length, 2);

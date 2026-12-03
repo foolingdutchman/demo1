@@ -19,7 +19,7 @@ function element() {
 }
 
 test("sales page creates buyers and saves multiple sales for the order", async () => {
-	for (const unit of ["USD/MT", "CNY/MT", "USD/LB", "CNY/LB", "USD/KG", "CNY/KG"]) {
+	for (const unit of ["USD/MT", "CNY/MT", "USC/LB", "CNY/LB", "USD/KG", "CNY/KG"]) {
 		assert.ok(page.includes(`value="${unit}"`));
 	}
 	const elements = new Map();
@@ -33,6 +33,7 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	};
 	const calls = [];
 	const sales = [];
+	let notice = "";
 	const context = vm.createContext({
 		document, window: {}, location: { search: "?id=5" }, URLSearchParams,
 		FormData: class {
@@ -42,10 +43,13 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 		},
 		App: {
 			t(key) { return key; },
-			setNotice(message) { if (message) throw new Error(message); },
+			setNotice(message) { notice = message; },
 			async api(url, options = {}) {
 				calls.push({ url, options });
 				if (url === "/api/orders/5") return { order: { id: 5 } };
+				if (url === "/api/orders/5/documents") return {
+					waybills: [{ BL_NUMBER: "BL-1" }, { BL_NUMBER: "BL-2" }],
+				};
 				if (url === "/api/company-profiles") return { profiles: [
 					{ id: "default", company_name: null, company_address: null },
 					{ id: "9", company_name: "Seller", company_address: "Seller Address" },
@@ -64,6 +68,57 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 			},
 		},
 	});
+
+	await test("editing a legacy dollar-per-pound sale preloads cents and allocations without changing its value", async () => {
+		const elements = new Map();
+		const document = {
+			addEventListener() {}, createElement: element,
+			querySelector() { return element(); },
+			getElementById(id) {
+				if (!elements.has(id)) elements.set(id, element());
+				return elements.get(id);
+			},
+		};
+		const record = {
+			id: 7, order_id: 5, seller_id: "default", seller_name: "Seller",
+			buyer_id: 4, buyer_name: "Buyer", currency: "USD", price_currency: "USD",
+			price_unit: "LB", unit_price: "0.123456", quantity: "1000", quantity_unit: "LB",
+			delivery_date: "2027-01-10", total_amount: "123.46",
+			waybills: [{ bl_number: "BL-1", quantity: "1000", quantity_unit: "LB" }],
+		};
+		let payload;
+		const context = vm.createContext({
+			document, window: {}, location: { search: "?id=5&sale=7" }, URLSearchParams,
+			App: {
+				t(key) { return key; }, setNotice() {},
+				async api(url, options = {}) {
+					if (url === "/api/orders/5") return { order: { id: 5 } };
+					if (url === "/api/orders/5/documents") return { waybills: [{ BL_NUMBER: "BL-1" }] };
+					if (url === "/api/company-profiles") return { profiles: [{ id: "default", company_name: "Seller", company_address: "Address" }] };
+					if (url === "/api/suppliers") return { suppliers: [{ id: 4, company_name: "Buyer", company_address: "Address" }] };
+					if (url === "/api/orders/5/sales/7" && options.method === "PATCH") {
+						payload = JSON.parse(options.body);
+						return { sale: { id: 7 } };
+					}
+					if (url === "/api/orders/5/sales") return { sales: [record] };
+					throw new Error(url);
+				},
+			},
+		});
+		vm.runInContext(app, context);
+		vm.runInContext(sale, context);
+		vm.runInContext("initAuthenticatedPage = async () => true", context);
+		await vm.runInContext("initNewSalePage()", context);
+		assert.equal(elements.get("sale-unit").value, "USC/LB");
+		assert.equal(elements.get("sale-price").value, "12.3456");
+		assert.equal(elements.get("sale-seller").value, "default");
+		assert.equal(elements.get("sale-waybills").children[0].children[0].children[0].checked, true);
+		await elements.get("sale-form").events.submit({ preventDefault() {} });
+		assert.equal(payload.currency, "USD");
+		assert.equal(payload.price_currency, "USC");
+		assert.equal(payload.unit_price, "12.3456");
+		assert.deepEqual(payload.waybills, record.waybills);
+	});
 	vm.runInContext(app, context);
 	vm.runInContext(sale, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
@@ -81,6 +136,25 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	document.getElementById("sale-quantity").value = "200";
 	document.getElementById("sale-quantity-unit").value = "MT";
 	document.getElementById("sale-delivery").value = "2027-01-10";
+	const rows = elements.get("sale-waybills").children;
+	const firstCheck = rows[0].children[0].children[0];
+	const firstQuantity = rows[0].children[1].children[1];
+	const firstUnit = rows[0].children[2].children[1];
+	const secondCheck = rows[1].children[0].children[0];
+	const secondQuantity = rows[1].children[1].children[1];
+	const secondUnit = rows[1].children[2].children[1];
+	firstCheck.checked = true;
+	firstCheck.events.change();
+	firstQuantity.value = "150";
+	firstUnit.value = "MT";
+	secondCheck.checked = true;
+	secondCheck.events.change();
+	secondQuantity.value = "49000";
+	secondUnit.value = "KG";
+	await elements.get("sale-form").events.submit({ preventDefault() {} });
+	assert.equal(notice, "sale.waybill_invalid");
+	assert.equal(calls.filter((item) => item.url === "/api/orders/5/sales" && item.options.method === "POST").length, 0);
+	secondQuantity.value = "50000";
 	await elements.get("sale-form").events.submit({ preventDefault() {} });
 	const payload = JSON.parse(calls.find((item) => item.url === "/api/orders/5/sales" && item.options.method === "POST").options.body);
 	assert.equal(payload.buyer_id, "4");
@@ -89,11 +163,34 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	assert.equal(payload.currency, "USD");
 	assert.equal(payload.quantity, "200");
 	assert.equal(payload.quantity_unit, "MT");
+	assert.deepEqual(payload.waybills, [
+		{ bl_number: "BL-1", quantity: "150", quantity_unit: "MT" },
+		{ bl_number: "BL-2", quantity: "50000", quantity_unit: "KG" },
+	]);
 	assert.equal(elements.get("sale-status").textContent, "sale.saved");
 	assert.match(elements.get("sale-list").children[0].textContent, /Buyer.*1.25 USD\/KG.*200 MT.*sale.total_amount: 250000.00 USD/);
 	assert.equal(elements.get("sale-price").value, "");
 	document.getElementById("sale-price").value = "1.50";
+	document.getElementById("sale-unit").value = "USC/LB";
 	document.getElementById("sale-quantity").value = "100";
+	firstCheck.checked = true;
+	firstCheck.events.change();
+	firstQuantity.value = "100";
+	firstUnit.value = "MT";
 	await elements.get("sale-form").events.submit({ preventDefault() {} });
+	const centsPayload = JSON.parse(calls.filter((item) => item.options.method === "POST" && item.url === "/api/orders/5/sales")[1].options.body);
+	assert.equal(centsPayload.currency, "USD");
+	assert.equal(centsPayload.price_currency, "USC");
 	assert.equal(elements.get("sale-list").children.length, 2);
+	document.getElementById("sale-price").value = "1";
+	document.getElementById("sale-quantity").value = "453.59237";
+	document.getElementById("sale-quantity-unit").value = "KG";
+	await elements.get("sale-form").events.submit({ preventDefault() {} });
+	assert.equal(notice, "sale.waybill_invalid");
+	firstCheck.checked = true;
+	firstCheck.events.change();
+	firstQuantity.value = "1000";
+	firstUnit.value = "LB";
+	await elements.get("sale-form").events.submit({ preventDefault() {} });
+	assert.equal(elements.get("sale-list").children.length, 3);
 });

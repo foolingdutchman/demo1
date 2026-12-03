@@ -4,7 +4,8 @@ from collections import Counter
 from io import BytesIO
 
 from i18n import translate
-from package_extraction import extract_package_pairs
+from docs_analysis.package_extraction import extract_package_pairs
+from docs_analysis.phytosanitary_ocr import has_phytosanitary_heading
 
 
 PDF_EXTENSIONS = {".pdf"}
@@ -53,8 +54,7 @@ def extract_pdf_text(pdf_bytes, locale="zh-CN"):
 
     try:
         reader = PdfReader(BytesIO(pdf_bytes))
-        text = "\n".join(page.extract_text()
-                         or "" for page in reader.pages).strip()
+        text = (reader.pages[0].extract_text() or "").strip() if reader.pages else ""
     except (PdfReadError, OSError, ValueError) as error:
         raise PdfAnalysisError(
             translate(locale, "pdf.read_error", error=error)) from error
@@ -148,6 +148,8 @@ def analyze_shipping_document_text(text):
         if scores[certificate]:
             category = certificate
             break
+    if scores["phytosanitary_certificate"] and has_phytosanitary_heading(text or ""):
+        category = "phytosanitary_certificate"
     fields = {}
     field_patterns = {
         "document_number": (
@@ -169,7 +171,7 @@ def analyze_shipping_document_text(text):
         ),
         "consignee": r"CONSIGNEE\s*[:：]?\s*([^\n\r]{2,120})",
         "BL_NUMBER": (
-            r"(?:(?:B/?L|BL)[ \t]*(?:NO\.?|NUMBER)[ \t]*|"
+            r"(?:(?:B/?L|BL)[ \t]*\.?[ \t]*(?:NO\.?|NUMBER)[ \t]*|"
             r"BILL[ \t]+OF[ \t]+LADING[ \t]+(?:NO\.?|NUMBER)[ \t]*|"
             r"提单号(?:码)?[ \t]*)"
             r"[:：]?[ \t]*([A-Z0-9][A-Z0-9/_.-]{2,})"
@@ -374,14 +376,14 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
         from pypdf import PdfReader
 
         reader = PdfReader(BytesIO(pdf_bytes))
-        needs_ocr = needs_ocr or any(
-            bool(getattr(page, "images", [])) for page in reader.pages
+        needs_ocr = needs_ocr or bool(
+            reader.pages and getattr(reader.pages[0], "images", [])
         )
     except Exception:
         pass
     ocr_text = ""
     if needs_ocr:
-        from image_analysis import extract_document_ocr_text
+        from docs_analysis.image_analysis import extract_document_ocr_text
 
         ocr_text = extract_document_ocr_text(pdf_bytes, ".pdf")
         if not ocr_text.strip() and not text.strip():
@@ -391,9 +393,16 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
     ).strip()
     analysis = analyze_shipping_document_text(combined_text)
     if analysis["category"] == "certificate_of_origin":
-        from image_analysis import extract_coo_document
+        from docs_analysis.image_analysis import extract_coo_document
         analysis = enrich_origin_certificate(
             analysis, extract_coo_document(pdf_bytes, ".pdf")
+        )
+    elif analysis["category"] == "phytosanitary_certificate":
+        from docs_analysis.image_analysis import extract_red_document_text
+        from docs_analysis.phytosanitary_ocr import apply_red_certificate_number
+
+        analysis = apply_red_certificate_number(
+            analysis, extract_red_document_text(pdf_bytes, ".pdf")
         )
     analysis["source"] = "pdf"
     analysis["page_count"] = page_count

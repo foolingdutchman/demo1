@@ -8,10 +8,10 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from excel_analysis import EXCEL_EXTENSIONS, ExcelAnalysisError, extract_excel_text
+from docs_analysis.excel_analysis import EXCEL_EXTENSIONS, ExcelAnalysisError, extract_excel_text
 from i18n import translate
-from image_analysis import IMAGE_MIME_TYPES, is_image_file
-from pdf_analysis import PDF_EXTENSIONS, PdfAnalysisError, extract_pdf_text
+from docs_analysis.image_analysis import IMAGE_MIME_TYPES, is_image_file
+from docs_analysis.pdf_analysis import PDF_EXTENSIONS, PdfAnalysisError, extract_pdf_text
 
 
 TEXT_EXTENSIONS = {".txt", ".md", ".csv", ".log", ".json"}

@@ -31,10 +31,9 @@ def build_image_analysis(locale: str) -> dict[str, str]:
 	}
 
 
-def _run_document_ocr(document_bytes, extension, coo=False):
-	workspace = Path(__file__).resolve().parent
+def _run_document_ocr(document_bytes, extension, coo=False, red=False):
+	workspace = Path(__file__).resolve().parent.parent
 	python = workspace / ".venv-ocr" / "Scripts" / "python.exe"
-	worker = workspace / "paddleocr_worker.py"
 	if not python.is_file():
 		raise FileNotFoundError(
 			"PaddleOCR environment is missing; recreate .venv-ocr"
@@ -43,14 +42,17 @@ def _run_document_ocr(document_bytes, extension, coo=False):
 		input_path = Path(temp_dir) / f"document{extension}"
 		output_path = Path(temp_dir) / "result.json"
 		input_path.write_bytes(document_bytes)
-		command = [str(python), str(worker), str(input_path), str(output_path)]
+		command = [str(python), "-m", "docs_analysis.paddleocr_worker", str(input_path), str(output_path)]
 		if coo:
 			command.append("--coo")
+		elif red:
+			command.append("--red")
 		result = subprocess.run(
 			command,
 			capture_output=True,
 			timeout=900 if coo else 300,
 			check=False,
+			cwd=workspace,
 			env={**os.environ, "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True"},
 		)
 		if result.returncode != 0 or not output_path.is_file():
@@ -71,12 +73,20 @@ def extract_coo_document(document_bytes, extension):
 	return _run_document_ocr(document_bytes, extension, coo=True)
 
 
+def extract_red_document_text(document_bytes, extension):
+	parsed = _run_document_ocr(document_bytes, extension, red=True)
+	lines = parsed.get("lines")
+	if not isinstance(lines, list) or not all(isinstance(line, str) for line in lines):
+		raise ValueError("Invalid red text OCR result")
+	return lines
+
+
 def extract_image_text(image_bytes, extension):
 	return extract_document_ocr_text(image_bytes, extension)
 
 
 def analyze_image_shipping_document(filename, image_bytes, locale):
-	from pdf_analysis import analyze_shipping_document_text
+	from docs_analysis.pdf_analysis import analyze_shipping_document_text
 
 	extension = Path(filename).suffix.lower()
 	if extension not in IMAGE_MIME_TYPES:
@@ -91,9 +101,14 @@ def analyze_image_shipping_document(filename, image_bytes, locale):
 		raise RuntimeError("OCR returned no text")
 	analysis = analyze_shipping_document_text(text)
 	if analysis["category"] == "certificate_of_origin":
-		from pdf_analysis import enrich_origin_certificate
+		from docs_analysis.pdf_analysis import enrich_origin_certificate
 		analysis = enrich_origin_certificate(
 			analysis, extract_coo_document(image_bytes, extension)
+		)
+	elif analysis["category"] == "phytosanitary_certificate":
+		from docs_analysis.phytosanitary_ocr import apply_red_certificate_number
+		analysis = apply_red_certificate_number(
+			analysis, extract_red_document_text(image_bytes, extension)
 		)
 	analysis.update({
 		"source": "image",

@@ -1,10 +1,13 @@
 import unittest
 from unittest.mock import patch
 from io import BytesIO
+import json
+from pathlib import Path
+from types import SimpleNamespace
 
 from pypdf import PdfWriter
-import image_analysis
-import pdf_analysis
+import docs_analysis.image_analysis as image_analysis
+import docs_analysis.pdf_analysis as pdf_analysis
 
 
 def certificate_result():
@@ -28,6 +31,24 @@ def certificate_result():
 
 
 class CooIntegrationTests(unittest.TestCase):
+    def test_ocr_worker_uses_project_environment_and_package_root(self):
+        project = Path(image_analysis.__file__).resolve().parent.parent
+        calls = []
+
+        def run(command, **kwargs):
+            calls.append((command, kwargs))
+            Path(command[4]).write_text(json.dumps({"lines": ["PHY-123"]}), encoding="utf-8")
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        with patch.object(Path, "is_file", return_value=True), \
+             patch.object(image_analysis.subprocess, "run", side_effect=run):
+            self.assertEqual(image_analysis.extract_red_document_text(b"image", ".png"), ["PHY-123"])
+        command, options = calls[0]
+        self.assertEqual(Path(command[0]), project / ".venv-ocr" / "Scripts" / "python.exe")
+        self.assertEqual(command[1:3], ["-m", "docs_analysis.paddleocr_worker"])
+        self.assertEqual(command[-1], "--red")
+        self.assertEqual(options["cwd"], project)
+
     def test_image_origin_uses_parser_and_preserves_structured_results(self):
         with patch.object(image_analysis, "extract_document_ocr_text", return_value="CERTIFICATE OF ORIGIN"), \
              patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()) as parser:

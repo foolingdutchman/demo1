@@ -2,7 +2,7 @@ from datetime import date
 import math
 import re
 
-from excel_analysis import COTTON_QUOTATION_SHEETS, QUOTATION_SHEETS
+from docs_analysis.excel_analysis import COTTON_QUOTATION_SHEETS, QUOTATION_SHEETS
 
 
 QUOTATION_TYPES = {

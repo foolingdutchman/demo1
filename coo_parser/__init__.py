@@ -1,6 +1,6 @@
 import re
 from datetime import datetime
-from package_extraction import extract_package_pairs
+from docs_analysis.package_extraction import extract_package_pairs
 from .document import TEMPLATES, GOODS_COLUMNS
 from .boundary_detector import rectify_document
 from .parser import crop_region, preprocess

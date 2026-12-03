@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 
 def load_pages(path: str, dpi: int = 250):
-    """Load PDF pages or raster image as BGR OpenCV arrays."""
+    """Load the first PDF page or raster image as a BGR OpenCV array."""
     p = Path(path)
     suffix = p.suffix.lower()
     pages = []
@@ -11,7 +11,8 @@ def load_pages(path: str, dpi: int = 250):
         import pypdfium2 as pdfium
         doc = pdfium.PdfDocument(str(p))
         try:
-            for page in doc:
+            if len(doc):
+                page = doc[0]
                 try:
                     image = page.render(scale=dpi / 72.0).to_pil().convert("RGB")
                     pages.append(cv2.cvtColor(np.asarray(image), cv2.COLOR_RGB2BGR))

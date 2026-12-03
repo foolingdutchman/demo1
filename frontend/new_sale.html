@@ -25,6 +25,11 @@
 		.status { color: #087f70; }
 		.notice:empty, .status:empty { display: none; }
 		.sale-row { padding: 10px 0; border-bottom: 1px solid #dfe8e5; overflow-wrap: anywhere; }
+		.sale-waybills { margin-top: 18px; border: 1px solid #dfe8e5; border-radius: 7px; }
+		.sale-waybill-row { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(120px, 1fr) minmax(90px, .6fr); gap: 12px; align-items: end; padding: 8px 0; }
+		.sale-waybill-choice { display: flex; align-items: center; overflow-wrap: anywhere; }
+		.sale-waybill-choice input { width: auto; }
+		@media (max-width: 600px) { .sale-waybill-row { grid-template-columns: 1fr; } }
 		footer { margin-top: 28px; color: #8792a4; text-align: center; }
 	</style>
 </head>
@@ -48,12 +53,17 @@
 			<div class="fields">
 				<label><span data-i18n="sale.seller"></span><select id="sale-seller" required></select></label>
 				<label><span data-i18n="sale.buyer"></span><select id="sale-buyer" required></select></label>
-				<label><span data-i18n="sale.price_unit"></span><select id="sale-unit" required><option value="USD/MT">USD/MT</option><option value="CNY/MT" selected>CNY/MT</option><option value="USD/LB">USD/LB</option><option value="CNY/LB">CNY/LB</option><option value="USD/KG">USD/KG</option><option value="CNY/KG">CNY/KG</option></select></label>
+				<label><span data-i18n="sale.price_unit"></span><select id="sale-unit" required><option value="USD/MT">USD/MT</option><option value="CNY/MT" selected>CNY/MT</option><option value="USC/LB">USC/LB</option><option value="CNY/LB">CNY/LB</option><option value="USD/KG">USD/KG</option><option value="CNY/KG">CNY/KG</option></select></label>
 				<label><span data-i18n="sale.price"></span><input id="sale-price" type="number" min="0.000001" step="0.000001" required></label>
 				<label><span data-i18n="sale.quantity"></span><input id="sale-quantity" type="number" min="0.000001" step="0.000001" required></label>
 				<label><span data-i18n="sale.quantity_unit"></span><select id="sale-quantity-unit" required><option value="MT">MT</option><option value="KG">KG</option><option value="LB">LB</option></select></label>
 				<label><span data-i18n="sale.delivery"></span><input id="sale-delivery" type="date" required></label>
 			</div>
+			<fieldset class="sale-waybills">
+				<legend data-i18n="sale.waybills"></legend>
+				<p data-i18n="sale.waybill_hint"></p>
+				<div id="sale-waybills"></div>
+			</fieldset>
 			<p id="sale-seller-details"></p>
 			<p id="sale-buyer-details"></p>
 			<div class="actions"><button id="sale-save" type="submit" disabled data-i18n="sale.save"></button><a href="user_info.html" target="_blank" rel="noopener" data-i18n="sale.manage_profiles"></a><button type="button" id="sale-refresh-profiles" data-i18n="sale.refresh_profiles"></button></div>
@@ -73,7 +83,7 @@
 	</section><footer data-i18n="site.footer"></footer></main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="new_sale.js?v=20261202-units"></script>
-	<script src="app.js?v=20261202-sales"></script>
+	<script src="new_sale.js?v=20261203-edit"></script>
+	<script src="app.js?v=20261203-sales"></script>
 </body>
 </html>

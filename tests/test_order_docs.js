@@ -31,6 +31,45 @@ test("waybill detail table scrolls horizontally instead of wrapping fields", () 
 	);
 });
 
+test("recognized phytosanitary documents show uploaded status and red-number warning", async () => {
+	const elements = new Map();
+	const document = {
+		body: element(), documentElement: { lang: "zh-CN" }, addEventListener() {},
+		createElement: element,
+		getElementById(id) {
+			if (!elements.has(id)) elements.set(id, element());
+			return elements.get(id);
+		},
+	};
+	const context = vm.createContext({
+		document, window: { document, location: { href: "" } },
+		location: { search: "?id=5" }, URLSearchParams,
+		App: {
+			t(key) { return key; }, setNotice() {},
+			async api() {
+				return {
+					documents: [], waybills: [],
+					related_documents: [
+						{ id: 1, filename: "plant.pdf", analysis_status: "complete",
+							category: "phytosanitary_certificate",
+							analysis: { red_certificate_status: "ambiguous" } },
+						{ id: 2, filename: "bill.pdf", analysis_status: "complete",
+							category: "bill_of_lading" },
+					],
+				};
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext(docs, context);
+	vm.runInContext("initAuthenticatedPage = async () => true", context);
+	await vm.runInContext("initOrderDocumentsPage()", context);
+	const items = elements.get("order-docs-list").children[1].children[1].children;
+	assert.equal(items[0].children[2].textContent, "order.document.phytosanitary_uploaded");
+	assert.equal(items[0].children[3].textContent, "order.document.red_certificate_ambiguous");
+	assert.equal(items[1].children.length, 2);
+});
+
 test("waybill scrolling survives polling, reordering and bill number edits", async () => {
 	const elements = new Map();
 	const document = {
@@ -112,6 +151,7 @@ test("waybill invoice button saves the selected bill and reloads documents", asy
 			setNotice(value) { notice = value; },
 			async api(path, options = {}) {
 				calls.push([path, options.method]);
+				if (path === "/api/orders/5/sales") return { sales: [] };
 				if (options.method === "POST") {
 					if (saved) throw new Error("invoice error");
 					saved = true;
@@ -136,7 +176,7 @@ test("waybill invoice button saves the selected bill and reloads documents", asy
 		.children[1].children[1].children[0];
 	assert.equal(row.children[21].children[1].textContent, "waybill.create_invoice");
 	await row.children[21].children[1].events.click();
-	assert.deepEqual(calls[1], ["/api/orders/5/waybills/BL%2F42/invoices", "POST"]);
+	assert.deepEqual(calls[2], ["/api/orders/5/waybills/BL%2F42/invoices", "POST"]);
 	assert.equal(elements.get("order-docs-status").textContent, "waybill.invoice_generated");
 	assert.equal(elements.get("order-docs-list").children[1].children[2]
 		.children[0].children[0].children[0].textContent, "invoice.pdf");
@@ -166,6 +206,7 @@ test("waybill packing list button saves and reloads the selected bill", async ()
 			t(key) { return key; }, setNotice() {},
 			async api(path, options = {}) {
 				calls.push([path, options.method]);
+				if (path === "/api/orders/5/sales") return { sales: [] };
 				if (options.method === "POST") { saved = true; return { ok: true }; }
 				return {
 					documents: [],
@@ -186,7 +227,7 @@ test("waybill packing list button saves and reloads the selected bill", async ()
 		.children[1].children[1].children[0];
 	assert.equal(row.children[21].children[2].textContent, "waybill.create_packing");
 	await row.children[21].children[2].events.click();
-	assert.deepEqual(calls[1], ["/api/orders/5/waybills/BL%2F42/packing-lists", "POST"]);
+	assert.deepEqual(calls[2], ["/api/orders/5/waybills/BL%2F42/packing-lists", "POST"]);
 	assert.equal(elements.get("order-docs-status").textContent, "waybill.packing_generated");
 	assert.equal(elements.get("order-docs-list").children[1].children[2]
 		.children[0].children[0].children[0].textContent, "packing.pdf");
@@ -453,6 +494,7 @@ test("stale polling responses do not restore failure after a retry", async () =>
 			setNotice() {},
 			async api(path, options = {}) {
 				if (options.method === "POST") return { ok: true };
+				if (path === "/api/orders/5/sales") return { sales: [] };
 				getCount += 1;
 				if (getCount === 2) {
 					return new Promise((resolve) => { resolveOldPoll = resolve; });
@@ -504,6 +546,7 @@ test("order documents lists categories, generates, and downloads purchase contra
 			setNotice() {},
 			async api(path, options = {}) {
 				calls.push({ path, options });
+				if (path === "/api/orders/5/sales") return { sales: [] };
 				if (options.method === "POST") {
 					stored = [
 						{
@@ -539,7 +582,7 @@ test("order documents lists categories, generates, and downloads purchase contra
 	list.children[2].children[2].children[0].events.click();
 	assert.equal(window.location.href, "new_sale.html?id=5");
 	await list.children[0].children[2].children[0].events.click();
-	assert.equal(calls[1].options.method, "POST");
+	assert.equal(calls[2].options.method, "POST");
 	assert.equal(
 		list.children[0].children[1].children[0].children[0].textContent,
 		"purchase-contract-5.pdf",

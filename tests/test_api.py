@@ -16,13 +16,13 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 from unittest.mock import patch
 
-import ai_analysis
+import docs_analysis.ai_analysis as ai_analysis
 import api_server
 import db_manager
-import excel_analysis
-import image_analysis
+import docs_analysis.excel_analysis as excel_analysis
+import docs_analysis.image_analysis as image_analysis
 import order_manager
-import pdf_analysis
+import docs_analysis.pdf_analysis as pdf_analysis
 import pandas as pd
 from openpyxl import Workbook
 from pypdf import PdfReader
@@ -1183,10 +1183,12 @@ class ApiIntegrationTests(unittest.TestCase):
                     supplier_quote_basis, pricing_inputs, pricing_result)
                    VALUES (1, 'Cotton', 'manual', 10, 1000, 'CIF', '{}', '{}')"""
             )
+            connection.execute("INSERT INTO waybills (BL_NUMBER, order_id) VALUES ('BL-SALE', 1)")
         fields = {
             "buyer_id": buyer_id, "seller_id": seller_id, "currency": "USD",
             "price_unit": "KG", "unit_price": "1.25", "quantity": "200",
             "delivery_date": "2027-01-10",
+            "waybills": [{"bl_number": "BL-SALE", "quantity": "200", "quantity_unit": "KG"}],
         }
         for change in (
             {"currency": "EUR"}, {"price_unit": "TON"}, {"unit_price": "NaN"},
@@ -1196,7 +1198,10 @@ class ApiIntegrationTests(unittest.TestCase):
             self.assertEqual(self.request("/api/orders/1/sales", "POST", body({**fields, **change}), headers).code, 400)
         self.assertEqual(self.request("/api/orders/1/sales", "POST", body(fields), headers).code, 201)
         self.assertEqual(
-            self.request("/api/orders/1/sales", "POST", body({**fields, "seller_id": "default", "price_unit": "LB", "currency": "CNY"}), headers).code, 201
+            self.request("/api/orders/1/sales", "POST", body({
+                **fields, "seller_id": "default", "price_unit": "LB", "currency": "CNY",
+                "quantity_unit": "KG",
+            }), headers).code, 201
         )
         self.assertEqual(self.request("/api/company-profiles/" + seller_id, "PATCH",
                                       body({**extra, "company_name": "Changed"}), headers).code, 200)
@@ -1259,10 +1264,12 @@ class ApiIntegrationTests(unittest.TestCase):
                     supplier_quote_basis, pricing_inputs, pricing_result)
                    VALUES (1, 'manual', 10, 1000, 'CIF', '{}', '{}')"""
             )
+            connection.execute("INSERT INTO waybills (BL_NUMBER, order_id) VALUES ('BL-SALE', 1)")
         base = {
             "buyer_id": buyer_id, "seller_id": "default", "currency": "USD",
             "price_unit": "MT", "unit_price": "100", "quantity": "1",
             "delivery_date": "2027-01-10",
+            "waybills": [{"bl_number": "BL-SALE", "quantity": "1", "quantity_unit": "MT"}],
         }
         expected = {
             ("MT", "MT"): "100.00", ("MT", "KG"): "0.10", ("MT", "LB"): "0.05",
@@ -1271,7 +1278,10 @@ class ApiIntegrationTests(unittest.TestCase):
         }
         for currency in ("USD", "CNY"):
             for (price_unit, quantity_unit), total in expected.items():
-                fields = {**base, "currency": currency, "price_unit": price_unit, "quantity_unit": quantity_unit}
+                fields = {
+                    **base, "currency": currency, "price_unit": price_unit, "quantity_unit": quantity_unit,
+                    "waybills": [{"bl_number": "BL-SALE", "quantity": "1", "quantity_unit": quantity_unit}],
+                }
                 response = self.request("/api/orders/1/sales", "POST", body(fields), headers)
                 self.assertEqual(response.code, 201)
                 sale_id = json.loads(response.read())["sale"]["id"]
@@ -1290,8 +1300,170 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(self.request("/api/orders/1/sales", "POST", body(base), headers).code, 201)
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             connection.execute("UPDATE sales SET quantity_unit = NULL, total_amount = NULL WHERE id = (SELECT MAX(id) FROM sales)")
+            connection.execute("DELETE FROM sale_waybills WHERE sale_id = (SELECT MAX(id) FROM sales)")
         legacy = json.loads(self.request("/api/orders/1/sales").read())["sales"][0]
         self.assertEqual((legacy["quantity_unit"], legacy["total_amount"]), ("MT", "100.00"))
+        self.assertEqual(legacy["waybills"], [])
+
+    def test_sale_waybill_allocations_are_validated_and_persisted(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        profile = {
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "", "cny_bank_account": "",
+        }
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body(profile), headers).code, 200)
+        buyer = self.request("/api/suppliers", "POST", body({
+            "short_name": "BUY", "company_name": "Buyer",
+            "company_address": "Address", "bank_account": "",
+        }), headers)
+        buyer_id = str(json.loads(buyer.read())["supplier"]["id"])
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            for user_id in (1, 2):
+                connection.execute(
+                    """INSERT INTO orders
+                       (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                        supplier_quote_basis, pricing_inputs, pricing_result)
+                       VALUES (?, 'manual', 10, 1000, 'CIF', '{}', '{}')""",
+                    (user_id,),
+                )
+            connection.executemany(
+                "INSERT INTO waybills (BL_NUMBER, order_id) VALUES (?, ?)",
+                [("BL-1", 1), ("BL-2", 1), ("BL-OTHER", 2)],
+            )
+        allocations = [
+            {"bl_number": "BL-1", "quantity": "0.5", "quantity_unit": "MT"},
+            {"bl_number": "BL-2", "quantity": "500", "quantity_unit": "KG"},
+        ]
+        fields = {
+            "buyer_id": buyer_id, "seller_id": "default", "currency": "USD",
+            "price_unit": "MT", "unit_price": "100", "quantity": "1000",
+            "quantity_unit": "KG", "delivery_date": "2027-01-10",
+            "waybills": allocations,
+        }
+        invalid = [
+            [],
+            [allocations[0], allocations[0]],
+            [{**allocations[0], "quantity": "0"}, allocations[1]],
+            [{**allocations[0], "quantity": "0.500001"}, allocations[1]],
+            [{**allocations[0], "quantity_unit": "TON"}, allocations[1]],
+            [{**allocations[0], "bl_number": "BL-OTHER"}, allocations[1]],
+            [{**allocations[0], "bl_number": "MISSING"}, allocations[1]],
+        ]
+        for selected in invalid:
+            with self.subTest(selected=selected):
+                response = self.request(
+                    "/api/orders/1/sales", "POST", body({**fields, "waybills": selected}), headers
+                )
+                self.assertEqual(response.code, 400)
+                self.assertEqual(json.loads(response.read())["error"]["code"], "invalid_sale_waybills")
+        self.assertEqual(json.loads(self.request("/api/orders/1/sales").read())["sales"], [])
+        self.assertEqual(self.request("/api/orders/1/sales", "POST", body(fields), headers).code, 201)
+        pounds = {
+            **fields, "quantity": "453.59237",
+            "waybills": [{"bl_number": "BL-1", "quantity": "1000", "quantity_unit": "LB"}],
+        }
+        self.assertEqual(self.request("/api/orders/1/sales", "POST", body(pounds), headers).code, 201)
+        sales = json.loads(self.request("/api/orders/1/sales").read())["sales"]
+        self.assertEqual(sales[1]["waybills"], allocations)
+        self.assertEqual(sales[0]["waybills"], pounds["waybills"])
+        db_manager.update_order(
+            1, 1, "cotton", None, None, {}, "manual", "2027-01-10",
+            "{}", "{}", 10, 1000, "CIF", "",
+        )
+        self.assertEqual(json.loads(self.request("/api/orders/1/sales").read())["sales"][1]["waybills"], allocations)
+        db_manager.update_waybill(1, 1, "BL-1", {"BL_NUMBER": "BL-NEW"})
+        sales = json.loads(self.request("/api/orders/1/sales").read())["sales"]
+        self.assertEqual(sales[0]["waybills"][0]["bl_number"], "BL-NEW")
+        self.assertEqual(sales[1]["waybills"][0]["bl_number"], "BL-NEW")
+        self.assertEqual(self.request("/api/orders/1", "DELETE").code, 200)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM sale_waybills").fetchone()[0], 0)
+
+    def test_sales_edit_delete_and_cent_price_are_owned_and_atomic(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.request("/api/sales").code, 401)
+        self.assertEqual(self.register().code, 201)
+        profile = {
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "Bank", "cny_bank_account": "",
+        }
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body(profile), headers).code, 200)
+        result = self.request("/api/suppliers", "POST", body({
+            "short_name": "BUY", "company_name": "Buyer", "company_address": "Address",
+            "bank_account": "",
+        }), headers)
+        buyer_id = str(json.loads(result.read())["supplier"]["id"])
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders (user_id, benchmark_source, quantity_tons,
+                   supplier_price_usd_per_ton, supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, 'manual', 1, 1000, 'CIF', '{}', '{}')"""
+            )
+            connection.executemany("INSERT INTO waybills (BL_NUMBER, order_id) VALUES (?, 1)",
+                                   [("BL-1",), ("BL-2",)])
+        fields = {
+            "buyer_id": buyer_id, "seller_id": "default", "currency": "USD",
+            "price_currency": "USC", "price_unit": "LB", "unit_price": "100",
+            "quantity": "1000", "quantity_unit": "LB", "delivery_date": "2027-01-10",
+            "waybills": [{"bl_number": "BL-1", "quantity": "1000", "quantity_unit": "LB"}],
+        }
+        response = self.request("/api/orders/1/sales", "POST", body(fields), headers)
+        self.assertEqual(response.code, 201)
+        sale_id = json.loads(response.read())["sale"]["id"]
+        path = f"/api/orders/1/sales/{sale_id}"
+        sale = json.loads(self.request("/api/sales").read())["sales"][0]
+        self.assertEqual((sale["price_currency"], sale["total_amount"]), ("USC", "1000.00"))
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE users SET company_name = 'Changed' WHERE id = 1")
+            connection.execute("UPDATE suppliers SET company_name = 'Changed' WHERE id = ?", (buyer_id,))
+        invalid = {**fields, "waybills": [{"bl_number": "BL-2", "quantity": "1", "quantity_unit": "LB"}]}
+        self.assertEqual(self.request(path, "PATCH", body(invalid), headers).code, 400)
+        self.assertEqual(json.loads(self.request("/api/sales").read())["sales"][0]["waybills"], fields["waybills"])
+        updated = {**fields, "unit_price": "125", "waybills": [
+            {"bl_number": "BL-2", "quantity": "1000", "quantity_unit": "LB"}
+        ]}
+        self.assertEqual(self.request(path, "PATCH", body(updated), headers).code, 200)
+        sale = json.loads(self.request("/api/sales").read())["sales"][0]
+        self.assertEqual((sale["seller_name"], sale["buyer_name"], sale["total_amount"]),
+                         ("Seller", "Buyer", "1250.00"))
+        self.assertEqual(sale["waybills"], updated["waybills"])
+        self.assertEqual(self.request("/api/orders/1/sales/999", "PATCH", body(fields), headers).code, 404)
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        self.assertEqual(self.request("/api/auth", "POST", body({
+            "mode": "register", "username": "sales_other", "password": "SecretPass123",
+            "confirm_password": "SecretPass123",
+        }), headers).code, 201)
+        self.assertEqual(json.loads(self.request("/api/sales").read())["sales"], [])
+        self.assertEqual(self.request(path, "PATCH", body(fields), headers).code, 404)
+        self.assertEqual(self.request(path, "DELETE").code, 404)
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        self.assertEqual(self.request("/api/auth", "POST", body({
+            "mode": "login", "username": "api_test_user", "password": "SecretPass123",
+        }), headers).code, 200)
+        self.assertEqual(self.request(path, "DELETE").code, 200)
+        self.assertEqual(self.request(path, "DELETE").code, 404)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM sale_waybills").fetchone()[0], 0)
+        legacy_fields = {key: value for key, value in fields.items() if key != "price_currency"}
+        legacy_fields["unit_price"] = "0.123456"
+        response = self.request("/api/orders/1/sales", "POST", body(legacy_fields), headers)
+        legacy_id = json.loads(response.read())["sale"]["id"]
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                "UPDATE sales SET price_currency = NULL, seller_id = NULL, total_amount = NULL WHERE id = ?",
+                (legacy_id,),
+            )
+        legacy = json.loads(self.request("/api/sales").read())["sales"][0]
+        self.assertEqual((legacy["price_currency"], legacy["total_amount"]), ("USD", "123.46"))
+        legacy_path = f"/api/orders/1/sales/{legacy_id}"
+        self.assertEqual(self.request(legacy_path, "PATCH", body({
+            **fields, "unit_price": "12.3456",
+        }), headers).code, 200)
+        saved = json.loads(self.request("/api/sales").read())["sales"][0]
+        self.assertEqual((saved["price_currency"], saved["total_amount"]), ("USC", "123.46"))
 
     def test_sales_columns_migrate_legacy_database(self):
         with closing(sqlite3.connect(":memory:")) as connection, connection:
@@ -1301,9 +1473,9 @@ class ApiIntegrationTests(unittest.TestCase):
             db_manager.initialize_sales(connection)
             self.assertEqual(
                 connection.execute(
-                    "SELECT price_unit, quantity, quantity_unit, total_amount FROM sales"
+                    "SELECT price_unit, quantity, quantity_unit, total_amount, price_currency, seller_id FROM sales"
                 ).fetchone(),
-                ("LB", "10", None, None),
+                ("LB", "10", None, None, None, None),
             )
 
     def test_auth_manager_preserves_login_and_logout_api_behavior(self):
@@ -1501,6 +1673,19 @@ Gross/Net Weight: 120000/98500 KGS
             self.assertEqual(result["category"], "fumigation_certificate")
             self.assertEqual(result["fields"]["BL_NUMBER"], "BL-2026-777")
 
+    def test_phytosanitary_mixed_pdf_and_dotted_bl_number(self):
+        analysis = pdf_analysis.analyze_shipping_document_text(
+            "Plant Quarantine Form No. 1\nPhytosanitary Certificate\n"
+            "B/L.NO.BL987654\nNO:0123456/PQ\n"
+            "FUMIGATION CERTIFICATE\nNO:0987654/PQ"
+        )
+        self.assertEqual(analysis["category"], "phytosanitary_certificate")
+        self.assertEqual(analysis["fields"]["BL_NUMBER"], "BL987654")
+        fumigation = pdf_analysis.analyze_shipping_document_text(
+            "FUMIGATION CERTIFICATE\nPhytosanitary requirements apply"
+        )
+        self.assertEqual(fumigation["category"], "fumigation_certificate")
+
     def test_order_progress_counts_distinct_documents_and_converts_weights(self):
         self.assertEqual(self.request("/api/orders/1").code, 401)
         self.assertEqual(self.register().code, 201)
@@ -1538,6 +1723,11 @@ Gross/Net Weight: 120000/98500 KGS
             {"category": None, "text": "CERTIFICATE OF FUMIGATION\nB/L No: BL-200"},
         )
         analyze("FUMIGATION CERTIFICATE\nNo bill number")
+        self.assertAlmostEqual(progress()["documents_percent"], 300 / 6)
+        plant = analyze("PHYTOSANITARY CERTIFICATE\nB/L No: BL-100")
+        analyze("CERTIFICATE OF ORIGIN\nB/L No: BL-200")
+        analyze("PHYTOSANITARY CERTIFICATE\nB/L No: BL-200")
+        self.assertEqual(progress()["documents_percent"], 100)
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             sales = [
                 ("1", "MT", "MT"), ("1000", "KG", "KG"),
@@ -1555,9 +1745,9 @@ Gross/Net Weight: 120000/98500 KGS
                 )
         result = progress()
         self.assertAlmostEqual(result["shipment_percent"], 150)
-        self.assertAlmostEqual(result["documents_percent"], 500 / 6)
+        self.assertEqual(result["documents_percent"], 100)
         self.assertAlmostEqual(result["sales_percent"], 102.26796185)
-        self.assertEqual(result["uncounted_documents"], 1)
+        self.assertEqual(result["uncounted_documents"], 0)
         self.assertEqual(result["invalid_sales"], 1)
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             connection.execute("UPDATE waybills SET WEIGHT_UNIT = 'unknown' WHERE BL_NUMBER = 'BL-200'")
@@ -1565,7 +1755,9 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(result["missing_waybill_weights"], 1)
         self.assertAlmostEqual(result["shipment_percent"], 50)
         self.assertEqual(db_manager.delete_order_related_document(1, 1, fumigation), 1)
-        self.assertAlmostEqual(progress()["documents_percent"], 400 / 6)
+        self.assertEqual(progress()["documents_percent"], 100)
+        self.assertEqual(db_manager.delete_order_related_document(1, 1, plant), 1)
+        self.assertAlmostEqual(progress()["documents_percent"], 500 / 6)
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             connection.execute("UPDATE orders SET quantity_tons = 0 WHERE id = 1")
         self.assertIsNone(progress()["shipment_percent"])
@@ -1577,6 +1769,95 @@ Gross/Net Weight: 120000/98500 KGS
             "confirm_password": "SecretPass123",
         }).encode(), headers).code, 201)
         self.assertEqual(self.request("/api/orders/1").code, 404)
+
+    def test_phytosanitary_upload_links_only_its_number_to_matching_waybill(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        for number in ("BL-123", "BL-OTHER"):
+            document = db_manager.create_order_related_document(
+                1, 1, f"{number}.pdf", "application/pdf", b"pdf"
+            )
+            db_manager.update_order_related_analysis(document["id"], 1, 1, {
+                "category": "bill_of_lading",
+                "fields": {
+                    "BL_NUMBER": number, "BL_NET_WEIGHT": "100",
+                    "GROSS_WEIGHT": "110", "WEIGHT_UNIT": "KGS",
+                    "COO_INOVICE_NUMBER": "INV-ORIGINAL",
+                },
+            })
+
+        class ImmediateThread:
+            def __init__(self, target, args, daemon):
+                self.target, self.args = target, args
+
+            def start(self):
+                self.target(*self.args)
+
+        text = (
+            "PHYTOSANITARY CERTIFICATE\nCertificate No: BLACK-999\n"
+            "B/L No: BL-123\nNet Weight: 999 KGS\nInvoice No: INV-WRONG"
+        )
+        boundary = "plant-boundary"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="plant.pdf"\r\n'
+            "Content-Type: application/pdf\r\n\r\n"
+            f"pdf\r\n--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="plant.png"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+            f"image\r\n--{boundary}--\r\n"
+        ).encode()
+        with patch.object(api_server.threading, "Thread", ImmediateThread), patch.object(
+            pdf_analysis, "extract_pdf_text", return_value=(1, text)
+        ), patch.object(image_analysis, "extract_document_ocr_text", return_value=text), patch.object(
+            image_analysis, "extract_red_document_text", return_value=["PHY-456"]
+        ):
+            response = self.request(
+                "/api/orders/1/documents/related_documents", "POST", body,
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+        self.assertEqual(response.code, 201)
+        uploaded_ids = {document["id"] for document in json.loads(response.read())["documents"]}
+        result = json.loads(self.request("/api/orders/1/documents").read())
+        waybills = {waybill["BL_NUMBER"]: waybill for waybill in result["waybills"]}
+        self.assertEqual(waybills["BL-123"]["PHYTOSANITARY_NUMBER"], "PHY-456")
+        self.assertEqual(waybills["BL-123"]["BL_NET_WEIGHT"], "100")
+        self.assertEqual(waybills["BL-123"]["COO_INOVICE_NUMBER"], "INV-ORIGINAL")
+        self.assertTrue(uploaded_ids.issubset(waybills["BL-123"]["related_document_ids"]))
+        self.assertFalse(waybills["BL-OTHER"]["PHYTOSANITARY_NUMBER"])
+
+    def test_phytosanitary_document_before_bill_and_missing_fields(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+
+        def save(text):
+            document = db_manager.create_order_related_document(
+                1, 1, "document.png", "image/png", b"image"
+            )
+            result = pdf_analysis.analyze_shipping_document_text(text)
+            db_manager.update_order_related_analysis(document["id"], 1, 1, result)
+            return result
+
+        missing = save("PHYTOSANITARY CERTIFICATE\nCertificate No: PHY-999")
+        self.assertEqual(missing["waybill_error"], "missing_bl_number")
+        self.assertEqual(db_manager.list_waybills(1, 1), [])
+        save("PHYTOSANITARY CERTIFICATE\nCertificate No: PHY-456\nB/L No: BL-123")
+        save("BILL OF LADING\nB/L No: BL-123\nNet Weight: 100 KGS")
+        save("PHYTOSANITARY CERTIFICATE\nB/L No: BL-123")
+        waybill = db_manager.list_waybills(1, 1)[0]
+        self.assertEqual(waybill["PHYTOSANITARY_NUMBER"], "PHY-456")
+        self.assertEqual(waybill["BL_NET_WEIGHT"], "100")
 
     def test_waybill_documents_merge_and_preserve_order_ownership(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
@@ -2043,6 +2324,8 @@ DATE: 11/5/2026
                 "PHYTOSANITARY CERTIFICATE\n"
                 "Certificate No: PSC-2026-11"
             ),
+        ), patch.object(
+            image_analysis, "extract_red_document_text", return_value=["PSC-2026-11"]
         ):
             analysis = pdf_analysis.analyze_pdf_shipping_document(pdf_bytes)
         self.assertEqual(analysis["category"], "phytosanitary_certificate")

@@ -30,12 +30,12 @@ This skill is designed first for a Sudan Certificate of Origin layout. It is a t
 
 ## Installation
 
-Use the project's Python 3.12 OCR environment and install dependencies from the root `requirements-ocr.txt`.
+Use the project's Python 3.12 OCR environment and install dependencies from `docs_analysis/requirements-ocr.txt`.
 PaddlePaddle and PaddleOCR installation can vary by operating system, CPU/GPU and Python version. Follow the official PaddleOCR installation matrix if `pip install` fails.
 
 ```bash
 py -3.12 -m venv .venv-ocr
-.\.venv-ocr\Scripts\python.exe -m pip install -r requirements-ocr.txt
+.\.venv-ocr\Scripts\python.exe -m pip install -r .\docs_analysis\requirements-ocr.txt
 ```
 
 Then install the compatible PaddlePaddle runtime and PaddleOCR version as described at:

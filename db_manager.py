@@ -6,8 +6,8 @@ import sqlite3
 
 from openpyxl import load_workbook
 
-import excel_analysis
-import pdf_analysis
+import docs_analysis.excel_analysis as excel_analysis
+import docs_analysis.pdf_analysis as pdf_analysis
 import quotation_manager
 
 
@@ -253,9 +253,18 @@ def initialize_sales(connection):
     sales_columns = {
         row[1] for row in connection.execute("PRAGMA table_info(sales)")
     }
-    for column in ("quantity_unit", "total_amount"):
+    for column in ("quantity_unit", "total_amount", "price_currency", "seller_id"):
         if column not in sales_columns:
             connection.execute(f"ALTER TABLE sales ADD COLUMN {column} TEXT")
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS sale_waybills (
+            sale_id INTEGER NOT NULL REFERENCES sales(id),
+            BL_NUMBER TEXT NOT NULL,
+            quantity TEXT NOT NULL,
+            quantity_unit TEXT NOT NULL,
+            PRIMARY KEY (sale_id, BL_NUMBER)
+        )"""
+    )
 
 
 def initialize_suppliers(connection):
@@ -1040,16 +1049,19 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
     ).fetchone()
     if order is None:
         return
-    values = {
-        field: str(
-            recognized.get(field) or fields.get(field) or fields.get(field.lower()) or ""
-        ).strip()
-        for field in WAYBILL_FIELDS if field != "BL_NUMBER"
-    }
-    if category == "certificate_of_origin":
-        values["COO_NUMBER"] = str(fields.get("certificate_number") or "").strip()
-    elif category == "phytosanitary_certificate":
-        values["PHYTOSANITARY_NUMBER"] = str(fields.get("certificate_number") or "").strip()
+    if category == "phytosanitary_certificate":
+        values = {
+            "PHYTOSANITARY_NUMBER": str(fields.get("certificate_number") or "").strip()
+        }
+    else:
+        values = {
+            field: str(
+                recognized.get(field) or fields.get(field) or fields.get(field.lower()) or ""
+            ).strip()
+            for field in WAYBILL_FIELDS if field != "BL_NUMBER"
+        }
+        if category == "certificate_of_origin":
+            values["COO_NUMBER"] = str(fields.get("certificate_number") or "").strip()
     names = tuple(values)
     connection.execute(
         f"""INSERT INTO waybills
@@ -1172,6 +1184,10 @@ def update_waybill(user_id, order_id, number, fields):
         if new_number != number:
             connection.execute(
                 "UPDATE waybill_documents SET BL_NUMBER = ? WHERE BL_NUMBER = ?",
+                (new_number, number),
+            )
+            connection.execute(
+                "UPDATE sale_waybills SET BL_NUMBER = ? WHERE BL_NUMBER = ?",
                 (new_number, number),
             )
         return get_waybill(connection, new_number)
@@ -1667,6 +1683,12 @@ def delete_order(user_id, order_id):
             "DELETE FROM orders WHERE id = ? AND user_id = ?", (order_id, user_id)
         )
         if cursor.rowcount:
+            connection.execute(
+                """DELETE FROM sale_waybills WHERE sale_id IN (
+                       SELECT id FROM sales WHERE order_id = ? AND user_id = ?
+                   )""",
+                (order_id, user_id),
+            )
             connection.execute(
                 "DELETE FROM sales WHERE order_id = ? AND user_id = ?",
                 (order_id, user_id),

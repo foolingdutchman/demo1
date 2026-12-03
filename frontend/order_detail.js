@@ -140,11 +140,13 @@ async function initOrderDetailPage() {
 			["sale.buyer", (row) => row.buyer_name],
 			["sale.buyer_address", (row) => row.buyer_address],
 			["market.cotton_column.product", (row) => row.product],
-			["sale.price", (row) => displayParts(row.unit_price, [row.currency, row.price_unit].filter(Boolean).join("/"))],
+			["sale.price", (row) => displayParts(row.unit_price, [row.price_currency || row.currency, row.price_unit].filter(Boolean).join("/"))],
 			["sale.quantity", (row) => displayParts(row.quantity, row.quantity_unit)],
 			["sale.total_amount", (row) => displayParts(row.total_amount, row.currency)],
 			["sale.delivery", (row) => row.delivery_date],
 			["order.created_at", (row) => row.created_at],
+			["sale.waybills", (row) => (row.waybills || []).map((item) =>
+				`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", ")],
 		];
 		return Promise.all([
 			loadTable(waybillTable, `/api/orders/${id}/documents`, "waybills", waybillColumns, "waybill.list_empty", "waybill.list_invalid"),

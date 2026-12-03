@@ -20,7 +20,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 
 
-TEMPLATE_PATH = Path(__file__).with_name("templates") / "purchase_contract_template.md"
+TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "templates" / "purchase_contract_template.md"
 PRODUCT_CONDITION_RE = re.compile(
     r"^(\s*)\{\?product==([A-Z_]+):\s*(.*?)\}\s*$"
 )

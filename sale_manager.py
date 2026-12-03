@@ -22,6 +22,10 @@ class OrderNotFound(ValueError):
     pass
 
 
+class SaleAllocationError(ValueError):
+    pass
+
+
 def _validate_profile(fields):
     if not set(PROFILE_FIELDS) <= fields.keys() or fields.keys() - set(
         PROFILE_FIELDS + PROFILE_OPTIONAL_FIELDS
@@ -81,72 +85,124 @@ def _positive_id(value):
     return int(value)
 
 
-def _positive_number(value):
-    if len(value) > 20 or not re.fullmatch(r"\d+(?:\.\d{1,6})?", value):
+def _positive_number(value, max_length=20):
+    if len(value) > max_length or not re.fullmatch(r"\d+(?:\.\d{1,6})?", value):
         raise ValueError("Invalid amount")
     if Decimal(value) <= 0:
         raise ValueError("Amount must be positive")
     return value
 
 
-def _sale_total(unit_price, price_unit, quantity, quantity_unit):
+def _sale_total(unit_price, price_unit, quantity, quantity_unit, price_currency=None):
     with localcontext() as context:
         context.prec = 100
         amount = (
             Decimal(unit_price) * Decimal(quantity)
             * WEIGHT_IN_KG[quantity_unit] / WEIGHT_IN_KG[price_unit]
         )
+        if price_currency == "USC":
+            amount /= Decimal(100)
         return format(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
 
 
-def list_sales(user_id, order_id):
+def list_sales(user_id, order_id=None):
     with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
-        if not connection.execute(
+        if order_id is not None and not connection.execute(
             "SELECT 1 FROM orders WHERE id = ? AND user_id = ?", (order_id, user_id)
         ).fetchone():
             raise OrderNotFound("Order not found")
         connection.row_factory = sqlite3.Row
+        where = "user_id = ?" + (" AND order_id = ?" if order_id is not None else "")
+        parameters = (user_id, order_id) if order_id is not None else (user_id,)
         rows = connection.execute(
-            """SELECT id, order_id, buyer_name, buyer_address, seller_name, seller_address,
+            f"""SELECT id, order_id, buyer_id, seller_id, buyer_name, buyer_address, seller_name, seller_address,
                       product, currency, price_unit, unit_price, quantity, quantity_unit,
-                      total_amount, delivery_date, created_at
-               FROM sales WHERE order_id = ? AND user_id = ? ORDER BY id DESC""",
-            (order_id, user_id),
+                      price_currency, total_amount, delivery_date, created_at
+               FROM sales WHERE {where} ORDER BY id DESC""",
+            parameters,
         ).fetchall()
+        allocations = connection.execute(
+            f"""SELECT sw.sale_id, sw.BL_NUMBER, sw.quantity, sw.quantity_unit
+               FROM sale_waybills AS sw JOIN sales AS s ON s.id = sw.sale_id
+               WHERE s.user_id = ? {"AND s.order_id = ?" if order_id is not None else ""}
+               ORDER BY sw.rowid""",
+            parameters,
+        ).fetchall()
+    by_sale = {}
+    for allocation in allocations:
+        by_sale.setdefault(allocation[0], []).append({
+            "bl_number": allocation[1],
+            "quantity": allocation[2],
+            "quantity_unit": allocation[3],
+        })
     sales = []
     for row in rows:
         sale = dict(row)
         if sale["quantity_unit"] is None:
             sale["quantity_unit"] = sale["price_unit"]
+        sale["price_currency"] = sale["price_currency"] or sale["currency"]
         if sale["total_amount"] is None:
             sale["total_amount"] = _sale_total(
-                sale["unit_price"], sale["price_unit"], sale["quantity"], sale["quantity_unit"]
+                sale["unit_price"], sale["price_unit"], sale["quantity"], sale["quantity_unit"],
+                sale["price_currency"],
             )
+        sale["waybills"] = by_sale.get(sale["id"], [])
         sales.append(sale)
     return sales
 
 
-def create_sale(user_id, order_id, fields):
+def save_sale(user_id, order_id, fields, sale_id=None):
     required = {
         "buyer_id", "seller_id", "currency", "price_unit", "unit_price",
-        "quantity", "delivery_date",
+        "quantity", "delivery_date", "waybills",
     }
-    if not required <= fields.keys() or fields.keys() - required - {"quantity_unit"}:
+    if not required <= fields.keys() or fields.keys() - required - {"quantity_unit", "price_currency"}:
         raise ValueError("Invalid sale fields")
     buyer_id = _positive_id(fields["buyer_id"])
     seller_id = fields["seller_id"]
     if seller_id != "default":
         seller_id = _positive_id(seller_id)
     quantity_unit = fields.get("quantity_unit", fields["price_unit"])
+    price_currency = fields.get("price_currency", fields["currency"])
     if (
         fields["currency"] not in {"CNY", "USD"}
         or fields["price_unit"] not in WEIGHT_IN_KG
         or quantity_unit not in WEIGHT_IN_KG
+        or (price_currency != fields["currency"] and not (
+            price_currency == "USC" and fields["currency"] == "USD"
+            and fields["price_unit"] == "LB"
+        ))
     ):
         raise ValueError("Invalid sale currency or unit")
-    unit_price = _positive_number(fields["unit_price"])
+    unit_price = _positive_number(fields["unit_price"], 22 if price_currency == "USC" else 20)
     quantity = _positive_number(fields["quantity"])
-    total_amount = _sale_total(unit_price, fields["price_unit"], quantity, quantity_unit)
+    allocations = fields["waybills"]
+    if not isinstance(allocations, list) or not allocations:
+        raise SaleAllocationError("At least one waybill is required")
+    numbers = set()
+    with localcontext() as context:
+        context.prec = 100
+        allocated_weight = Decimal(0)
+        for item in allocations:
+            if (
+                not isinstance(item, dict)
+                or item.keys() != {"bl_number", "quantity", "quantity_unit"}
+                or any(not isinstance(value, str) for value in item.values())
+                or not item["bl_number"].strip()
+                or item["bl_number"] != item["bl_number"].strip()
+                or item["bl_number"] in numbers
+                or item["quantity_unit"] not in WEIGHT_IN_KG
+            ):
+                raise SaleAllocationError("Invalid waybill allocation")
+            try:
+                amount = _positive_number(item["quantity"])
+            except ValueError as error:
+                raise SaleAllocationError("Invalid waybill quantity") from error
+            numbers.add(item["bl_number"])
+            allocated_weight += Decimal(amount) * WEIGHT_IN_KG[item["quantity_unit"]]
+        if allocated_weight != Decimal(quantity) * WEIGHT_IN_KG[quantity_unit]:
+            raise SaleAllocationError("Waybill quantities do not match sale quantity")
+    total_amount = _sale_total(unit_price, fields["price_unit"], quantity, quantity_unit, price_currency)
     try:
         if date.fromisoformat(fields["delivery_date"]).isoformat() != fields["delivery_date"]:
             raise ValueError("Invalid delivery date")
@@ -160,6 +216,21 @@ def create_sale(user_id, order_id, fields):
         ).fetchone()
         if order is None:
             raise OrderNotFound("Order not found")
+        connection.row_factory = sqlite3.Row
+        previous = None
+        if sale_id is not None:
+            previous = connection.execute(
+                "SELECT * FROM sales WHERE id = ? AND order_id = ? AND user_id = ?",
+                (sale_id, order_id, user_id),
+            ).fetchone()
+            if previous is None:
+                return None
+        for number in numbers:
+            if not connection.execute(
+                "SELECT 1 FROM waybills WHERE BL_NUMBER = ? AND order_id = ?",
+                (number, order_id),
+            ).fetchone():
+                raise SaleAllocationError("Waybill does not belong to order")
         buyer = connection.execute(
             "SELECT company_name, company_address FROM suppliers WHERE id = ? AND user_id = ?",
             (buyer_id, user_id),
@@ -175,17 +246,66 @@ def create_sale(user_id, order_id, fields):
                    FROM company_profiles WHERE id = ? AND user_id = ?""",
                 (seller_id, user_id),
             ).fetchone()
+        if previous is not None and previous["buyer_id"] == buyer_id:
+            buyer = (previous["buyer_name"], previous["buyer_address"])
+        if previous is not None and previous["seller_id"] == str(seller_id):
+            seller = (
+                previous["seller_name"], previous["seller_address"],
+                previous["seller_foreign_bank_account"], previous["seller_cny_bank_account"],
+            )
         if buyer is None or seller is None or not seller[0] or not seller[1]:
             raise ValueError("Invalid buyer or seller")
-        cursor = connection.execute(
-            """INSERT INTO sales
+        values = (
+            buyer_id, *seller, *buyer, order[0], fields["currency"],
+            fields["price_unit"], unit_price, quantity, quantity_unit,
+            total_amount, fields["delivery_date"], price_currency, str(seller_id),
+        )
+        if previous is None:
+            cursor = connection.execute(
+                """INSERT INTO sales
                (order_id, user_id, buyer_id, seller_name, seller_address,
                 seller_foreign_bank_account, seller_cny_bank_account, buyer_name,
                 buyer_address, product, currency, price_unit, unit_price, quantity,
-                quantity_unit, total_amount, delivery_date)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (order_id, user_id, buyer_id, *seller, *buyer, order[0],
-             fields["currency"], fields["price_unit"], unit_price, quantity, quantity_unit,
-             total_amount, fields["delivery_date"]),
+                quantity_unit, total_amount, delivery_date, price_currency, seller_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (order_id, user_id, *values),
+            )
+            sale_id = cursor.lastrowid
+        else:
+            connection.execute(
+                """UPDATE sales SET buyer_id = ?, seller_name = ?, seller_address = ?,
+                   seller_foreign_bank_account = ?, seller_cny_bank_account = ?, buyer_name = ?,
+                   buyer_address = ?, product = ?, currency = ?, price_unit = ?, unit_price = ?,
+                   quantity = ?, quantity_unit = ?, total_amount = ?, delivery_date = ?,
+                   price_currency = ?, seller_id = ? WHERE id = ? AND order_id = ? AND user_id = ?""",
+                (*values, sale_id, order_id, user_id),
+            )
+            connection.execute("DELETE FROM sale_waybills WHERE sale_id = ?", (sale_id,))
+        connection.executemany(
+            """INSERT INTO sale_waybills (sale_id, BL_NUMBER, quantity, quantity_unit)
+               VALUES (?, ?, ?, ?)""",
+            ((sale_id, item["bl_number"], item["quantity"], item["quantity_unit"])
+             for item in allocations),
         )
-        return cursor.lastrowid
+        return sale_id
+
+
+def create_sale(user_id, order_id, fields):
+    return save_sale(user_id, order_id, fields)
+
+
+def delete_sale(user_id, order_id, sale_id):
+    with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        exists = connection.execute(
+            "SELECT 1 FROM sales WHERE id = ? AND order_id = ? AND user_id = ?",
+            (sale_id, order_id, user_id),
+        ).fetchone()
+        if not exists:
+            return 0
+        connection.execute("DELETE FROM sale_waybills WHERE sale_id = ?", (sale_id,))
+        connection.execute(
+            "DELETE FROM sales WHERE id = ? AND order_id = ? AND user_id = ?",
+            (sale_id, order_id, user_id),
+        )
+        return 1

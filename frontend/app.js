@@ -1252,7 +1252,52 @@ async function initLoginPage() {
 async function initAssetsPage() {
 	if (!await initAuthenticatedPage("assets.html")) return;
 	initMarketBoard();
-	await Promise.all([loadAssetOrders(), loadAssetWaybills()]);
+	await Promise.all([loadAssetOrders(), loadAssetWaybills(),
+		loadSalesList(document.getElementById("assets-sales-list"), "/api/sales", "assets.html")]);
+}
+
+async function loadSalesList(container, url, next) {
+	try {
+		const data = await App.api(url);
+		if (!Array.isArray(data.sales)) throw new Error(App.t("sale.list_invalid"));
+		container.dataset.emptyKey = "sale.empty";
+		appendAssetTable(container, [
+			App.t("order.number_heading"), App.t("sale.number"), App.t("sale.seller"),
+			App.t("sale.buyer"), App.t("market.cotton_column.product"), App.t("sale.price"),
+			App.t("sale.quantity"), App.t("sale.waybills"), App.t("sale.total_amount"),
+			App.t("sale.delivery"), App.t("site.actions"),
+		], data.sales, (sale) => {
+			const actions = document.createElement("div");
+			const edit = document.createElement("a");
+			edit.href = `new_sale.html?id=${encodeURIComponent(sale.order_id)}&sale=${encodeURIComponent(sale.id)}`;
+			edit.textContent = App.t("sale.edit");
+			const remove = document.createElement("button");
+			remove.type = "button";
+			remove.className = "delete-button";
+			remove.textContent = App.t("sale.delete");
+			remove.addEventListener("click", async () => {
+				if (!await App.confirm(App.t("sale.confirm_delete", { id: sale.id }))) return;
+				remove.disabled = true;
+				try {
+					await App.api(`/api/orders/${sale.order_id}/sales/${sale.id}`, { method: "DELETE" });
+					await loadSalesList(container, url, next);
+				} catch (error) {
+					handleUnauthorized(error, next);
+					remove.disabled = false;
+				}
+			});
+			actions.append(edit, remove);
+			return [
+				sale.order_id, sale.id, sale.seller_name, sale.buyer_name, sale.product,
+				`${sale.unit_price} ${sale.price_currency || sale.currency}/${sale.price_unit}`,
+				`${sale.quantity} ${sale.quantity_unit}`,
+				(sale.waybills || []).map((item) => `${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", "),
+				`${sale.total_amount} ${sale.currency}`, sale.delivery_date, actions,
+			];
+		}, "waybill-list-table");
+	} catch (error) {
+		handleUnauthorized(error, next);
+	}
 }
 
 function appendAssetTable(container, labels, records, cells, tableClass = "") {

@@ -4,7 +4,8 @@ The project is split into a static frontend and a Python JSON API:
 
 - `frontend/` contains the browser pages and JavaScript.
 - `api_server.py` handles API routes; `auth_manager.py` contains registration, login, and session handling.
-- `image_analysis.py`, `excel_analysis.py`, and `ai_analysis.py` contain format-specific analysis.
+- `docs_analysis/` contains format-specific analysis and the local OCR worker.
+- `contract_maker/` generates purchase contracts, invoices and packing lists using `templates/`.
 - `outcall_api.py` retrieves and parses public financial market data; source URLs are configurable module constants.
 - `db_manager.py` owns SQLite schema setup and database operations. Uploaded files, accounts, and quotations are stored in the root `uploads.db`.
 - Imported cotton quotations display the file's stored upload date (UTC, `YYYY-MM-DD`) as `quotation_date`. Existing undated rows with a surviving upload are backfilled at startup; template rows and rows whose upload is unavailable remain undated.
@@ -14,10 +15,17 @@ The project is split into a static frontend and a Python JSON API:
 
 Open two PowerShell terminals from the project directory. Keep both running while using the app.
 
+For a new checkout, create the main environment and install its dependencies:
+
+```powershell
+py -3.15 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
 Start the API:
 
 ```powershell
-python web-python.py
+.\.venv\Scripts\python.exe web-python.py
 ```
 
 Start the frontend:
@@ -34,18 +42,24 @@ Order-related document images are recognized locally with PaddleOCR, not through
 
 ```powershell
 py -3.12 -m venv .venv-ocr
-.\.venv-ocr\Scripts\python.exe -m pip install -r requirements-ocr.txt
+.\.venv-ocr\Scripts\python.exe -m pip install -r .\docs_analysis\requirements-ocr.txt
 ```
 
 The main API keeps using `.venv` and invokes `.venv-ocr\Scripts\python.exe` for image OCR. OCR models are downloaded and cached on first use. No API key is required for related-document image recognition.
 
 Order-document recognition runs in background tasks, with at most two analyses running at once. Failed recognition is recorded on the documents page, where it can be retried using the stored file. Pending tasks are resumed when the order documents are opened after a server restart.
 
+PDF recognition and analysis, including local OCR, origin-certificate parsing, and AI text extraction, use only the first page. PDF previews, downloads, and the reported total page count still cover the complete file; information on later pages is not analyzed.
+
 Related bills of lading, certificates of origin, and phytosanitary certificates are linked to an order's waybill by their recognized bill of lading number. Multiple documents may contribute fields to one waybill; missing fields do not erase earlier recognized values. Documents without a recognized bill number, or with a number already belonging to another order, remain unlinked and show a warning. Deleting a document does not delete the waybill. Bill numbers are globally unique, and may be corrected in the waybill editor. On startup, legacy waybills are migrated with their document links; migration stops without discarding data if a legacy number is blank, belongs to multiple orders, or has conflicting field values.
+
+Phytosanitary certificates contribute their certificate number only; their other recognized fields do not overwrite existing waybill data. If a valid bill number has no waybill yet, recognition creates one for the order so a later bill of lading can be merged into it.
+
+For newly recognized phytosanitary certificates, a local color-filtered OCR pass looks for a unique red certificate number in images and the first PDF page. An adjacent non-red suffix may be included when the same number is present in the page text. If none or multiple candidates are found, no certificate number is automatically applied and the documents page asks for manual review. Color, scan quality, stamps, and OCR errors can affect results; verify the number against the original. Existing documents are not automatically reprocessed.
 
 Certificates of origin can supply the combined vessel/voyage text and invoice number and date, including interleaved OCR table text. Existing recognized certificates are backfilled once, replacing those three fields where a value is reliably extracted; later manual edits are preserved on subsequent restarts.
 
-All documents classified as certificates of origin are also parsed with `coo_parser` in the local OCR worker. Each page's outer border is detected and perspective-corrected before applying the Sudan V2 regions; if the border cannot be detected, recognition fails and can be retried. The template targets a single-page Sudan certificate and may be incorrect for other layouts; verify results and waybill fields against the source. Structured per-page results and OCR regions are stored with the document, and conflicting extracted fields are not applied. The OCR requirements include OpenCV and `pypdfium2`; install updated requirements before restarting the API. On API startup, existing completed or failed origin certificates are queued once for background reanalysis; pending work resumes on later restarts. A failure retains the original file and previous analysis and can be retried from the documents page. Successfully reprocessed fields may replace existing waybill values.
+All documents classified as certificates of origin are also parsed with `coo_parser` in the local OCR worker. The first page's outer border is detected and perspective-corrected before applying the Sudan V2 regions; if the border cannot be detected, recognition fails and can be retried. The template targets a single-page Sudan certificate and may be incorrect for other layouts; verify results and waybill fields against the source. Structured results and OCR regions are stored with the document, and conflicting extracted fields are not applied. The OCR requirements include OpenCV and `pypdfium2`; install updated requirements before restarting the API. On API startup, existing completed or failed origin certificates are queued once for background reanalysis; pending work resumes on later restarts. A failure retains the original file and previous analysis and can be retried from the documents page. Successfully reprocessed fields may replace existing waybill values.
 
 For origin certificates, package quantities and units are extracted from the goods description (not container counts) and applied to the linked waybill only when unambiguous. Existing stored results are not automatically reprocessed by this change.
 
@@ -71,12 +85,12 @@ All application data endpoints return JSON. Errors use the shape `{"error":{"cod
 - `GET`, `PATCH`, `DELETE /api/orders/{id}` to view, edit, or delete an order owned by the signed-in user. `PATCH` requires the complete quotation snapshot, pricing inputs, benchmark source, and delivery date; it recalculates the saved result.
 - Order details show the main quotation and saved estimate by default; additional quotation fields and purchase-estimate parameters can be expanded. Recalculating saves the parameters and result to the order after confirmation and removes existing purchase contracts, which must be regenerated.
 - Order details also list the order's waybills and sales in horizontally scrollable tables.
-- Order details show live shipment, document and sales progress. Shipment uses waybill net weights; sales use each sale's quantity unit (legacy sales use the price unit). Both are compared in kilograms against the order quantity in tonnes and may exceed 100%. Missing or invalid weights are excluded with a warning. Document progress counts distinct bills of lading, certificates of origin and fumigation certificates per waybill, divided by three times the number of waybills; unrecognized or unlinked documents are excluded with a warning. The detail API returns these values in `progress`. Fumigation certificates require an identifiable bill-of-lading number to associate them with a waybill; previously unrecognized certificates with recognizable stored text are also counted.
+- Order details show live shipment, document and sales progress. Shipment uses waybill net weights; sales use each sale's quantity unit (legacy sales use the price unit). Both are compared in kilograms against the order quantity in tonnes and may exceed 100%. Missing or invalid weights are excluded with a warning. Document progress counts distinct bills of lading, certificates of origin and phytosanitary certificates per waybill, divided by three times the number of waybills; unrecognized or unlinked required documents are excluded with a warning. Fumigation certificates do not count toward progress. The detail API returns these values in `progress`.
 - Orders have a `package_unit` of `BALES`, `BAGS`, `PACKAGES`, `PALLETS`, `CASES`, or `CARTONS`. New and migrated orders default to `BAGS`; omitting the field on `PATCH` preserves its current value. This order field is separate from the waybill package unit used in generated documents.
-- `GET` and `POST /api/orders/{id}/sales` list and create sales belonging to an order. A sale selects an owned buyer and seller profile and records a CNY or USD price per MT/KG/LB, quantity and independent `quantity_unit` (MT/KG/LB), and delivery date. The server stores `total_amount` in the price currency, converting weights using 1 LB = 0.45359237 KG and rounding to two decimal places half up; no currency conversion is performed. Older requests and sales without `quantity_unit` use `price_unit`. Multiple sales are supported; deleting the order deletes its sales. Sales contract PDF generation is not yet implemented.
+- `GET /api/sales` lists all sales owned by the signed-in user. `GET` and `POST /api/orders/{id}/sales` list and create an order's sales; `PATCH` and `DELETE /api/orders/{id}/sales/{sale_id}` edit or delete one. A sale selects an owned buyer and seller profile and records a price, quantity and independent `quantity_unit` (MT/KG/LB), and delivery date. `currency` is CNY or USD; optional `price_currency` defaults to `currency`, or may be USC for a USD/LB price quoted in US cents. USC prices are divided by 100 when computing USD `total_amount`; legacy USD/LB prices retain their original meaning. Sales require a nonempty `waybills` array of `{ "bl_number": "...", "quantity": "...", "quantity_unit": "MT|KG|LB" }` allocations for distinct waybills belonging to the order. Their positive quantities, converted to kilograms, must exactly equal the sale quantity. The server uses 1 LB = 0.45359237 KG and rounds totals to two decimal places half up. Earlier sales remain visible with an empty allocation list and require allocations when edited; legacy sales without a stored seller profile require the seller to be selected again. Unchanged buyer and seller snapshots are preserved. When `quantity_unit` is omitted, `price_unit` is used. Deleting a sale or order removes its allocations. Sales contract PDF generation is not yet implemented.
 - `GET` and `POST /api/company-profiles`, and `PATCH /api/company-profiles/{id}`, list, create and update additional seller company profiles. The existing user profile remains the default company profile and is edited via `/api/user-profile`.
 - Default and additional company profiles support optional `company_name_zh` and `company_address_zh` fields. Omitting these fields when updating a profile preserves their existing values.
-- From order documents, **Create sales contract** opens the sale entry page. Buyers can be selected or added to the shared suppliers table; additional seller profiles can be managed in user information and refreshed on the sale page.
+- The home page lists all the user's sales; order documents lists that order's sales, with edit and confirmed delete actions. **Create sales contract** opens the sale entry page. Buyers can be selected or added to the shared suppliers table; additional seller profiles can be managed in user information and refreshed on the sale page.
 - `GET /api/waybills` lists the signed-in user's waybills. `PATCH /api/orders/{id}/waybills/{bill_number}` updates a waybill, including its bill number and certificate numbers; URL-encode the bill number.
 - `POST /api/orders/{id}/waybills/{bill_number}/invoices` creates and saves invoice PDF snapshots linked to the selected waybill.
 - `POST /api/orders/{id}/waybills/{bill_number}/packing-lists` creates and saves packing list PDF snapshots linked to the selected waybill.
@@ -109,7 +123,7 @@ Save the AI settings in a local `.env` file next to `api_server.py`. Copy the ex
 ```powershell
 Copy-Item .env.example .env
 notepad .env
-python web-python.py
+.\.venv\Scripts\python.exe web-python.py
 ```
 
 The `.env` file is ignored by Git. It contains the API key in plain text, so keep it on a trusted local machine and never commit or share it. Existing process environment variables take precedence over values in `.env`. The defaults are `https://api.minimax.cn/v1` for `AI_API_BASE_URL`, `MiniMax-M3.1-Flash` for `AI_MODEL`, and 60,000 characters for `AI_MAX_INPUT_CHARS`. Larger documents are rejected rather than silently truncated. `AI_API_TIMEOUT_SECONDS` defaults to 60. Remote endpoints must use HTTPS.

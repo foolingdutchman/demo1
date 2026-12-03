@@ -1,11 +1,11 @@
 from pathlib import Path
 import re
 
-import import_invoice
-import purchase_contract
+import contract_maker.import_invoice as import_invoice
+import contract_maker.purchase_contract as purchase_contract
 
 
-TEMPLATE_PATH = Path(__file__).with_name("templates") / "import_packinglist_template.md"
+TEMPLATE_PATH = Path(__file__).resolve().parent.parent / "templates" / "import_packinglist_template.md"
 
 
 class PackingListGenerationError(ValueError):

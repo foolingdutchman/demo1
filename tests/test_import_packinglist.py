@@ -4,8 +4,8 @@ from unittest.mock import patch
 
 from pypdf import PdfReader
 
-import import_packinglist
-import import_invoice
+import contract_maker.import_packinglist as import_packinglist
+import contract_maker.import_invoice as import_invoice
 
 
 class ImportPackingListTests(unittest.TestCase):

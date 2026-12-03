@@ -2,11 +2,11 @@ from decimal import Decimal, InvalidOperation, localcontext
 import re
 
 import db_manager
-import pdf_analysis
+import docs_analysis.pdf_analysis as pdf_analysis
 import sale_manager
 
 
-DOCUMENT_TYPES = {"bill_of_lading", "certificate_of_origin", "fumigation_certificate"}
+DOCUMENT_TYPES = {"bill_of_lading", "certificate_of_origin", "phytosanitary_certificate"}
 WEIGHT_UNITS = {
     "MT": "MT", "MTS": "MT", "TON": "MT", "TONS": "MT",
     "KG": "KG", "KGS": "KG", "KILO": "KG", "KILOS": "KG",
@@ -56,7 +56,7 @@ def get_order_progress(user_id, order_id):
                 continue
             if category is None and text:
                 analysis = pdf_analysis.analyze_shipping_document_text(text)
-                if analysis["category"] == "fumigation_certificate":
+                if analysis["category"] in DOCUMENT_TYPES | {"fumigation_certificate"}:
                     category = analysis["category"]
                     number = analysis["fields"].get("BL_NUMBER")
             if category in DOCUMENT_TYPES:
@@ -80,7 +80,7 @@ def get_order_progress(user_id, order_id):
             "shipment_percent": float(shipped / order_kg * 100) if order_kg else None,
             "sales_percent": float(sold / order_kg * 100) if order_kg else None,
             "documents_percent": (
-                sum(len(items) for items in categories.values()) * 100 / (3 * len(categories))
+                sum(len(items) for items in categories.values()) * 100 / (len(DOCUMENT_TYPES) * len(categories))
                 if categories else 0
             ),
             "missing_waybill_weights": missing_weights,
