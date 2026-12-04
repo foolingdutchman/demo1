@@ -25,9 +25,13 @@
 		.status { color: #087f70; }
 		.notice:empty, .status:empty { display: none; }
 		.sale-row { padding: 10px 0; border-bottom: 1px solid #dfe8e5; overflow-wrap: anywhere; }
+		.sale-current { margin-top: 22px; padding: 18px; border: 1px solid #dfe8e5; border-radius: 10px; background: #f8fbfa; }
+		.sale-current h2 { margin-top: 0; }
+		.sale-current-info { min-height: 22px; line-height: 1.8; overflow-wrap: anywhere; white-space: pre-line; }
 		.sale-waybills { margin-top: 18px; border: 1px solid #dfe8e5; border-radius: 7px; }
 		.sale-waybill-row { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(120px, 1fr) minmax(90px, .6fr); gap: 12px; align-items: end; padding: 8px 0; }
-		.sale-waybill-choice { display: flex; align-items: center; overflow-wrap: anywhere; }
+		.sale-waybill-choice { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 8px; overflow-wrap: anywhere; }
+		.sale-waybill-available { grid-column: 2; color: #68758a; font-size: 12px; }
 		.sale-waybill-choice input { width: auto; }
 		@media (max-width: 600px) { .sale-waybill-row { grid-template-columns: 1fr; } }
 		footer { margin-top: 28px; color: #8792a4; text-align: center; }
@@ -46,7 +50,7 @@
 	<main><section class="card">
 		<h1 data-i18n="sale.title"></h1>
 		<p id="sale-order"></p>
-		<p data-i18n="sale.no_pdf"></p>
+		<p data-i18n="sale.contract_hint"></p>
 		<p class="notice" id="notice" role="alert"></p>
 		<p class="status" id="sale-status" role="status"></p>
 		<form id="sale-form">
@@ -68,22 +72,17 @@
 			<p id="sale-buyer-details"></p>
 			<div class="actions"><button id="sale-save" type="submit" disabled data-i18n="sale.save"></button><a href="user_info.html" target="_blank" rel="noopener" data-i18n="sale.manage_profiles"></a><button type="button" id="sale-refresh-profiles" data-i18n="sale.refresh_profiles"></button></div>
 		</form>
-		<h2 data-i18n="sale.add_buyer"></h2>
-		<form id="sale-buyer-form">
-			<div class="fields">
-				<label><span data-i18n="supplier.short_name"></span><input name="short_name" maxlength="200" required></label>
-				<label><span data-i18n="supplier.company_name"></span><input name="company_name" maxlength="500" required></label>
-				<label><span data-i18n="supplier.address"></span><textarea name="company_address" maxlength="2000" required></textarea></label>
-				<label><span data-i18n="supplier.bank_account"></span><textarea name="bank_account" maxlength="2000"></textarea></label>
-			</div>
-			<div class="actions"><button id="sale-buyer-save" type="submit" disabled data-i18n="sale.add_buyer"></button></div>
-		</form>
+		<section class="sale-current" aria-labelledby="sale-current-title">
+			<h2 id="sale-current-title" data-i18n="sale.current_information"></h2>
+			<div id="sale-current-info" class="sale-current-info"></div>
+			<div class="actions"><button id="sale-generate-contract" type="button" disabled data-i18n="sale.generate_contract"></button></div>
+		</section>
 		<h2 data-i18n="sale.existing"></h2>
 		<div id="sale-list" aria-live="polite"></div>
 	</section><footer data-i18n="site.footer"></footer></main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="new_sale.js?v=20261203-edit"></script>
+	<script src="new_sale.js?v=20261204-available-stock"></script>
 	<script src="app.js?v=20261203-sales"></script>
 </body>
 </html>

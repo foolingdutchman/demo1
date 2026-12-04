@@ -44,6 +44,7 @@ async function initOrderDocumentsPage() {
 	let currentDocuments = [];
 	let currentRelatedDocuments = [];
 	let currentWaybills = [];
+	let currentSales = [];
 	let waybillEditors = new Map();
 	let pollingTimer = null;
 	let pollingInFlight = false;
@@ -58,6 +59,7 @@ async function initOrderDocumentsPage() {
 		hasIntermediary = false,
 		relatedDocuments = [],
 		waybills = [],
+		sales = [],
 	) {
 		const scrollPositions = new Map(
 			[...waybillEditors].map(([number, editor]) => [number, editor.scrollLeft]),
@@ -67,6 +69,7 @@ async function initOrderDocumentsPage() {
 		currentDocuments = documents;
 		currentRelatedDocuments = relatedDocuments;
 		currentWaybills = waybills;
+		currentSales = sales;
 		list.replaceChildren();
 		const saved = new Map(documents.map((document) => [document.document_type, document]));
 		const types = hasIntermediary
@@ -76,6 +79,85 @@ async function initOrderDocumentsPage() {
 				...ORDER_DOCUMENT_TYPES.slice(1),
 			]
 			: ORDER_DOCUMENT_TYPES;
+		function appendRelatedFileActions(item, file) {
+			const fileActions = document.createElement("div");
+			fileActions.className = "actions related-file-actions";
+			if (file.analysis?.coo_parser) {
+				const review = document.createElement("button");
+				review.type = "button";
+				review.className = "secondary";
+				review.textContent = App.t("order.document.coo_review");
+				review.addEventListener("click", () => {
+					if (!reviewOpen) showReviewDialog(file);
+				});
+				fileActions.append(review);
+			}
+			if (file.analysis_status === "failed") {
+				const retry = document.createElement("button");
+				retry.type = "button";
+				retry.className = "secondary";
+				retry.textContent = App.t("order.document.retry_analysis");
+				retry.addEventListener("click", async () => {
+					retry.disabled = true;
+					showAnalysisNotice(App.t("order.document.retrying_analysis"));
+					try {
+						await App.api(`/api/orders/${id}/related-documents/${file.id}/analysis`, {
+							method: "POST",
+						});
+						analysisGeneration += 1;
+						render(
+							currentDocuments,
+							currentHasIntermediary,
+							currentRelatedDocuments.map((item) => item.id === file.id
+								? { ...item, analysis_status: "pending" } : item),
+							currentWaybills,
+							currentSales,
+						);
+						if (await pollAnalysis()) startPolling();
+					} catch (error) {
+						document.getElementById("document-analysis-loading")?.remove();
+						handleUnauthorized(error, next);
+						retry.disabled = false;
+					}
+				});
+				fileActions.append(retry);
+			}
+			const download = document.createElement("button");
+			download.type = "button";
+			download.className = "secondary";
+			download.textContent = App.t("order.document.download");
+			download.addEventListener("click", async () => {
+				download.disabled = true;
+				try {
+					await App.download(`/api/orders/${id}/related-documents/${file.id}/content`);
+				} catch (error) {
+					handleUnauthorized(error, next);
+				} finally {
+					download.disabled = false;
+				}
+			});
+			const remove = document.createElement("button");
+			remove.type = "button";
+			remove.className = "delete";
+			remove.textContent = App.t("order.document.delete");
+			remove.addEventListener("click", async () => {
+				if (!await App.confirm(App.t("order.document.confirm_delete", {
+					filename: file.filename,
+				}))) return;
+				remove.disabled = true;
+				try {
+					await App.api(`/api/orders/${id}/related-documents/${file.id}`, {
+						method: "DELETE",
+					});
+					await load();
+				} catch (error) {
+					handleUnauthorized(error, next);
+					remove.disabled = false;
+				}
+			});
+			fileActions.append(download, remove);
+			item.append(fileActions);
+		}
 		for (const [type, labelKey, canGenerate] of types) {
 			const savedDocument = saved.get(type);
 			const row = document.createElement("div");
@@ -84,9 +166,11 @@ async function initOrderDocumentsPage() {
 			title.className = "document-title";
 			title.textContent = App.t(labelKey);
 			const detail = document.createElement("div");
-			const relatedActions = document.createElement("div");
-			relatedActions.className = "related-document-actions";
-			const files = type === "related_documents" ? relatedDocuments : (savedDocument ? [savedDocument] : []);
+			const files = type === "related_documents"
+				? relatedDocuments
+				: type === "sales_contract"
+					? sales
+					: (savedDocument ? [savedDocument] : []);
 			if (!files.length) {
 				const filename = document.createElement("div");
 				filename.className = "empty";
@@ -96,14 +180,49 @@ async function initOrderDocumentsPage() {
 			for (const file of files) {
 				const item = document.createElement("div");
 				item.className = "related-file";
-				if (type === "related_documents") {
+				if (type === "sales_contract") {
+					const filename = document.createElement("div");
+					filename.className = "filename";
+					filename.textContent = `${App.t("sale.number")} #${file.id} · ${file.product || "—"}`;
+					const meta = document.createElement("div");
+					meta.className = "meta";
+					meta.textContent = [
+						`${file.buyer_name || "—"}`,
+						`${file.unit_price} ${(file.price_currency || file.currency)}/${file.price_unit}`,
+						`${file.quantity} ${file.quantity_unit}`,
+						`${file.total_amount} ${file.currency}`,
+						file.delivery_date,
+					].join(" · ");
+					const download = document.createElement("button");
+					download.type = "button";
+					download.className = "secondary";
+					download.textContent = App.t("order.document.download");
+					download.addEventListener("click", async () => {
+						download.disabled = true;
+						App.setNotice("");
+						try {
+							await App.download(`/api/orders/${id}/sales/${file.id}/contract`);
+							status.textContent = App.t("order.document.downloaded", {
+								filename: `sales-contract-${file.id}.pdf`,
+							});
+						} catch (error) {
+							handleUnauthorized(error, next);
+						} finally {
+							download.disabled = false;
+						}
+					});
+					item.append(filename, meta, download);
+				} else if (type === "related_documents") {
+					const filename = document.createElement("div");
+					filename.className = "filename";
+					filename.textContent = file.filename || "—";
 					const summary = document.createElement("div");
 					summary.className = "meta related-file-summary";
 					summary.textContent = `${App.t("order.document.summary")}: ${file.summary || "—"}`;
 					const uploadedAt = document.createElement("div");
 					uploadedAt.className = "meta";
 					uploadedAt.textContent = `${App.t("site.uploaded_at")}: ${file.created_at || "—"}`;
-					item.append(summary, uploadedAt);
+					item.append(filename, summary, uploadedAt);
 					if (file.analysis_status === "complete"
 						&& file.category === "phytosanitary_certificate") {
 						const uploaded = document.createElement("div");
@@ -137,6 +256,7 @@ async function initOrderDocumentsPage() {
 						warning.textContent = App.t(`waybill.${file.analysis.waybill_error}`);
 						item.append(warning);
 					}
+					appendRelatedFileActions(item, file);
 				} else {
 					const filename = document.createElement("div");
 					filename.className = "filename";
@@ -207,6 +327,7 @@ async function initOrderDocumentsPage() {
 							hasIntermediary,
 							currentRelatedDocuments,
 							currentWaybills,
+							currentSales,
 						);
 						status.textContent = App.t("order.contract_generated");
 					} catch (error) {
@@ -219,92 +340,6 @@ async function initOrderDocumentsPage() {
 				actions.append(generate);
 			} else if (type === "related_documents") {
 				actions.className = "actions related-actions";
-				actions.append(relatedActions);
-				for (const file of relatedDocuments) {
-					const fileRow = document.createElement("div");
-					fileRow.className = "related-document-row";
-					const fileName = document.createElement("span");
-					fileName.className = "related-document-name";
-					fileName.textContent = file.filename;
-					const download = document.createElement("button");
-					download.type = "button";
-					download.className = "secondary";
-					download.textContent = App.t("order.document.download");
-					download.addEventListener("click", async () => {
-						download.disabled = true;
-						try {
-							await App.download(
-								`/api/orders/${id}/related-documents/${file.id}/content`,
-							);
-						} catch (error) {
-							handleUnauthorized(error, next);
-						} finally {
-							download.disabled = false;
-						}
-					});
-					const remove = document.createElement("button");
-					remove.type = "button";
-					remove.className = "delete";
-					remove.textContent = App.t("order.document.delete");
-					remove.addEventListener("click", async () => {
-						if (!await App.confirm(App.t("order.document.confirm_delete", {
-							filename: file.filename,
-						}))) return;
-						remove.disabled = true;
-						try {
-							await App.api(
-								`/api/orders/${id}/related-documents/${file.id}`,
-								{ method: "DELETE" },
-							);
-							await load();
-						} catch (error) {
-							handleUnauthorized(error, next);
-							remove.disabled = false;
-						}
-					});
-					fileRow.append(fileName);
-					if (file.analysis?.coo_parser) {
-						const review = document.createElement("button");
-						review.type = "button";
-						review.className = "secondary";
-						review.textContent = App.t("order.document.coo_review");
-						review.addEventListener("click", () => {
-							if (!reviewOpen) showReviewDialog(file);
-						});
-						fileRow.append(review);
-					}
-					if (file.analysis_status === "failed") {
-						const retry = document.createElement("button");
-						retry.type = "button";
-						retry.className = "secondary";
-						retry.textContent = App.t("order.document.retry_analysis");
-						retry.addEventListener("click", async () => {
-							retry.disabled = true;
-							showAnalysisNotice(App.t("order.document.retrying_analysis"));
-							try {
-								await App.api(`/api/orders/${id}/related-documents/${file.id}/analysis`, {
-									method: "POST",
-								});
-								analysisGeneration += 1;
-								render(
-									currentDocuments,
-									currentHasIntermediary,
-									currentRelatedDocuments.map((item) => item.id === file.id
-										? { ...item, analysis_status: "pending" } : item),
-									currentWaybills,
-								);
-								if (await pollAnalysis()) startPolling();
-							} catch (error) {
-								document.getElementById("document-analysis-loading")?.remove();
-								handleUnauthorized(error, next);
-								retry.disabled = false;
-							}
-						});
-						fileRow.append(retry);
-					}
-					fileRow.append(download, remove);
-					relatedActions.append(fileRow);
-				}
 				const input = document.createElement("input");
 				input.type = "file";
 				input.accept = ".pdf,image/*";
@@ -333,6 +368,7 @@ async function initOrderDocumentsPage() {
 							currentHasIntermediary,
 							[...(result.documents || []), ...currentRelatedDocuments],
 							currentWaybills,
+							currentSales,
 						);
 						if (await pollAnalysis()) startPolling();
 						status.textContent = App.t("order.document.uploaded", {
@@ -637,9 +673,10 @@ async function initOrderDocumentsPage() {
 					),
 			);
 			const waybills = data.waybills || [];
-			if (JSON.stringify([data.documents, Boolean(data.has_intermediary), files, waybills])
-				!== JSON.stringify([currentDocuments, currentHasIntermediary, currentRelatedDocuments, currentWaybills])) {
-				render(data.documents, data.has_intermediary, files, waybills);
+			const sales = data.sales || [];
+			if (JSON.stringify([data.documents, Boolean(data.has_intermediary), files, waybills, sales])
+				!== JSON.stringify([currentDocuments, currentHasIntermediary, currentRelatedDocuments, currentWaybills, currentSales])) {
+				render(data.documents, data.has_intermediary, files, waybills, sales);
 			}
 			reviewQueue.push(...newlyCompleted);
 			if (newlyFailed.length) {
@@ -679,6 +716,7 @@ async function initOrderDocumentsPage() {
 			data.has_intermediary,
 			data.related_documents || [],
 			data.waybills || [],
+			data.sales || [],
 		);
 		if ((data.related_documents || []).some(
 			(file) => file.analysis_status === "pending",

@@ -14,24 +14,27 @@ async function initNewSalePage() {
 	document.getElementById("sale-back").href = `order_docs.html?id=${id}`;
 	document.getElementById("sale-order").textContent = App.t("order.number", { id });
 	const form = document.getElementById("sale-form");
-	const buyerForm = document.getElementById("sale-buyer-form");
 	const save = document.getElementById("sale-save");
-	const buyerSave = document.getElementById("sale-buyer-save");
+	const generateContract = document.getElementById("sale-generate-contract");
 	const buyer = document.getElementById("sale-buyer");
 	const seller = document.getElementById("sale-seller");
 	const status = document.getElementById("sale-status");
 	const list = document.getElementById("sale-list");
 	const waybillList = document.getElementById("sale-waybills");
+	const currentInfo = document.getElementById("sale-current-info");
 	let suppliers = [];
 	let profiles = [];
 	let waybillInputs = [];
+	let loadedWaybills = [];
+	let loadedSales = [];
 	let editingSale = null;
+	let currentSaleId = saleId;
 	if (saleId !== null) {
 		document.title = `${App.t("sale.edit")} - ${App.t("site.title")}`;
 		document.querySelector("h1").textContent = App.t("sale.edit");
 	}
 	save.disabled = true;
-	buyerSave.disabled = true;
+	generateContract.disabled = true;
 
 	function addOption(select, value, label, disabled = false) {
 		const option = document.createElement("option");
@@ -42,12 +45,53 @@ async function initNewSalePage() {
 	}
 
 	function weightInteger(value, unit) {
-		if (!/^\d+(?:\.\d{1,6})?$/.test(value) || value.length > 20) return null;
+		value = String(value || "").replaceAll(",", "");
+		unit = normalizeWeightUnit(unit);
+		if (!unit || !/^\d+(?:\.\d{1,6})?$/.test(value) || value.length > 20) return null;
 		const factors = { MT: 100000000000n, KG: 100000000n, LB: 45359237n };
 		if (!(unit in factors)) return null;
 		const [whole, fraction = ""] = value.split(".");
 		const amount = BigInt(whole) * 1000000n + BigInt(fraction.padEnd(6, "0"));
 		return amount > 0n ? amount * factors[unit] : null;
+	}
+
+	function normalizeWeightUnit(unit) {
+		const aliases = {
+			KG: "KG", KGS: "KG", KILOGRAM: "KG", KILOGRAMS: "KG",
+			MT: "MT", TON: "MT", TONS: "MT", T: "MT",
+			LB: "LB", LBS: "LB",
+		};
+		return aliases[String(unit || "").trim().toUpperCase()] || "";
+	}
+
+	function formatWeight(value) {
+		const scaled = value / 1000000n;
+		const remainder = value % 1000000n;
+		if (!remainder) return scaled.toString();
+		return `${scaled}.${remainder.toString().padStart(6, "0").replace(/0+$/, "")}`;
+	}
+
+	function availableStockWeight(number, stockWeight) {
+		let availableWeight = stockWeight;
+		for (const sale of loadedSales) {
+			if (sale.id === saleId) continue;
+			for (const allocation of sale.waybills || []) {
+				if (allocation.bl_number !== number) continue;
+				const soldWeight = weightInteger(allocation.quantity, allocation.quantity_unit);
+				if (soldWeight !== null) availableWeight -= soldWeight;
+			}
+		}
+		return availableWeight > 0n ? availableWeight : 0n;
+	}
+
+	function refreshWaybillAvailability() {
+		for (const item of waybillInputs) {
+			if (item.stockWeight === null) continue;
+			item.availableWeight = availableStockWeight(item.number, item.stockWeight);
+			item.available.textContent = `${App.t("sale.available_quantity")}: ${formatWeight(
+				item.availableWeight / item.stockFactor,
+			)} ${item.stockUnit}`;
+		}
 	}
 
 	function renderWaybills(waybills) {
@@ -72,7 +116,22 @@ async function initNewSalePage() {
 			number.textContent = weight
 				? `${waybill.BL_NUMBER} · ${App.t("waybill.bl_net_weight")}: ${weight}`
 				: waybill.BL_NUMBER;
-			choice.append(checkbox, number);
+			const available = document.createElement("span");
+			available.className = "sale-waybill-available";
+			const stockWeight = weightInteger(waybill.BL_NET_WEIGHT || "", waybill.WEIGHT_UNIT);
+			let availableWeight = null;
+			let stockFactor = null;
+			if (stockWeight !== null) {
+				const stockUnit = normalizeWeightUnit(waybill.WEIGHT_UNIT);
+				stockFactor = { MT: 100000000000n, KG: 100000000n, LB: 45359237n }[stockUnit];
+				availableWeight = availableStockWeight(waybill.BL_NUMBER, stockWeight);
+				available.textContent = `${App.t("sale.available_quantity")}: ${formatWeight(
+					availableWeight / stockFactor,
+				)} ${stockUnit}`;
+			} else {
+				available.textContent = `${App.t("sale.available_quantity")}: ${App.t("sale.available_quantity_unknown")}`;
+			}
+			choice.append(checkbox, number, available);
 			const quantityLabel = document.createElement("label");
 			const quantityTitle = document.createElement("span");
 			quantityTitle.textContent = App.t("sale.waybill_quantity");
@@ -97,18 +156,24 @@ async function initNewSalePage() {
 			});
 			row.append(choice, quantityLabel, unitLabel);
 			waybillList.append(row);
-			waybillInputs.push({ checkbox, quantity, unit, number: waybill.BL_NUMBER });
+			waybillInputs.push({
+				checkbox, quantity, unit, number: waybill.BL_NUMBER,
+				stockUnit: normalizeWeightUnit(waybill.WEIGHT_UNIT), stockFactor, stockWeight,
+				availableWeight, available,
+			});
 		}
 	}
 
 	async function loadSales() {
 		const data = await App.api(`/api/orders/${id}/sales`);
 		if (!Array.isArray(data.sales)) throw new Error(App.t("sale.invalid"));
+		loadedSales = data.sales;
 		list.replaceChildren();
 		if (!data.sales.length) {
 			list.textContent = App.t("sale.empty");
 			return data.sales;
 		}
+
 		list.textContent = "";
 		for (const sale of data.sales) {
 			const row = document.createElement("div");
@@ -128,6 +193,16 @@ async function initNewSalePage() {
 		return data.sales;
 	}
 
+	function setBuyerOptions(selected = "") {
+		buyer.replaceChildren();
+		addOption(buyer, "", App.t("sale.select_buyer"));
+		for (const item of suppliers) {
+			addOption(buyer, item.id, `${item.short_name} · ${item.company_name}`);
+		}
+		addOption(buyer, "__new__", `+ ${App.t("sale.add_buyer")}`);
+		buyer.value = selected;
+	}
+
 	function showParties() {
 		const selectedBuyer = editingSale && String(editingSale.buyer_id) === buyer.value
 			? { company_name: editingSale.buyer_name, company_address: editingSale.buyer_address }
@@ -141,6 +216,64 @@ async function initNewSalePage() {
 		document.getElementById("sale-seller-details").textContent = selectedSeller
 			? `${App.t("sale.seller")}: ${selectedSeller.company_name} · ${selectedSeller.company_address}`
 			: "";
+		renderCurrentInfo();
+	}
+
+	function currentFields() {
+		const [priceCurrency, priceUnit] = document.getElementById("sale-unit").value.split("/");
+		return {
+			buyer_id: buyer.value, seller_id: seller.value,
+			currency: priceCurrency === "USC" ? "USD" : priceCurrency,
+			price_currency: priceCurrency,
+			price_unit: priceUnit,
+			unit_price: document.getElementById("sale-price").value,
+			quantity: document.getElementById("sale-quantity").value,
+			quantity_unit: document.getElementById("sale-quantity-unit").value,
+			delivery_date: document.getElementById("sale-delivery").value,
+			waybills: waybillInputs.filter((item) => item.checkbox.checked).map((item) => ({
+				bl_number: item.number,
+				quantity: item.quantity.value,
+				quantity_unit: item.unit.value,
+			})),
+		};
+	}
+
+	function renderCurrentInfo() {
+		const fields = currentFields();
+		if (
+			currentSaleId !== null && editingSale
+			&& !fields.unit_price && !fields.quantity
+			&& !fields.delivery_date && !fields.waybills.length
+		) {
+			currentInfo.textContent = [
+				`${App.t("sale.seller")}: ${[editingSale.seller_name, editingSale.seller_address].filter(Boolean).join(" · ")}`,
+				`${App.t("sale.buyer")}: ${[editingSale.buyer_name, editingSale.buyer_address].filter(Boolean).join(" · ")}`,
+				`${App.t("sale.price")}: ${editingSale.unit_price} ${(editingSale.price_currency || editingSale.currency)}/${editingSale.price_unit}`,
+				`${App.t("sale.quantity")}: ${editingSale.quantity} ${editingSale.quantity_unit}`,
+				`${App.t("sale.waybills")}: ${(editingSale.waybills || []).map((item) =>
+					`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", ")}`,
+				`${App.t("sale.delivery")}: ${editingSale.delivery_date}`,
+			].filter(Boolean).join("\n");
+			return;
+		}
+		const selectedBuyer = suppliers.find((item) => String(item.id) === fields.buyer_id)
+			|| (editingSale && String(editingSale.buyer_id) === fields.buyer_id
+				? { company_name: editingSale.buyer_name, company_address: editingSale.buyer_address }
+				: null);
+		const selectedSeller = profiles.find((item) => String(item.id) === fields.seller_id)
+			|| (editingSale && String(editingSale.seller_id) === fields.seller_id
+				? { company_name: editingSale.seller_name, company_address: editingSale.seller_address }
+				: null);
+		const values = [
+			selectedSeller ? `${App.t("sale.seller")}: ${[selectedSeller.company_name, selectedSeller.company_address].filter(Boolean).join(" · ")}` : "",
+			selectedBuyer ? `${App.t("sale.buyer")}: ${[selectedBuyer.company_name, selectedBuyer.company_address].filter(Boolean).join(" · ")}` : "",
+			fields.unit_price ? `${App.t("sale.price")}: ${fields.unit_price} ${fields.price_currency}/${fields.price_unit}` : "",
+			fields.quantity ? `${App.t("sale.quantity")}: ${fields.quantity} ${fields.quantity_unit}` : "",
+			fields.waybills.length ? `${App.t("sale.waybills")}: ${fields.waybills.map((item) =>
+				`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", ")}` : "",
+			fields.delivery_date ? `${App.t("sale.delivery")}: ${fields.delivery_date}` : "",
+		].filter(Boolean);
+		currentInfo.textContent = values.length ? values.join("\n") : App.t("sale.current_information_empty");
 	}
 
 	function prefillSale(sales) {
@@ -183,9 +316,19 @@ async function initNewSalePage() {
 		}
 		if (!editingSale.seller_id) App.setNotice(App.t("sale.legacy_seller"));
 		showParties();
+		renderCurrentInfo();
 	}
-	buyer.addEventListener("change", showParties);
+	buyer.addEventListener("change", () => {
+		if (buyer.value === "__new__") {
+			buyer.value = "";
+			openBuyerDialog();
+			return;
+		}
+		showParties();
+	});
 	seller.addEventListener("change", showParties);
+	form.addEventListener("input", renderCurrentInfo);
+	form.addEventListener("change", renderCurrentInfo);
 
 	async function loadProfiles() {
 		const profileData = await App.api("/api/company-profiles");
@@ -213,26 +356,10 @@ async function initNewSalePage() {
 		}
 	});
 
-	form.addEventListener("submit", async (event) => {
-		event.preventDefault();
+	async function saveCurrentSale(downloadContract = false) {
 		App.setNotice("");
 		status.textContent = "";
-		const [priceCurrency, priceUnit] = document.getElementById("sale-unit").value.split("/");
-		const fields = {
-			buyer_id: buyer.value, seller_id: seller.value,
-			currency: priceCurrency === "USC" ? "USD" : priceCurrency,
-			price_currency: priceCurrency,
-			price_unit: priceUnit,
-			unit_price: document.getElementById("sale-price").value,
-			quantity: document.getElementById("sale-quantity").value,
-			quantity_unit: document.getElementById("sale-quantity-unit").value,
-			delivery_date: document.getElementById("sale-delivery").value,
-			waybills: waybillInputs.filter((item) => item.checkbox.checked).map((item) => ({
-				bl_number: item.number,
-				quantity: item.quantity.value,
-				quantity_unit: item.unit.value,
-			})),
-		};
+		const fields = currentFields();
 		const totalWeight = weightInteger(fields.quantity, fields.quantity_unit);
 		let allocated = 0n;
 		for (const item of fields.waybills) {
@@ -241,22 +368,39 @@ async function initNewSalePage() {
 				App.setNotice(App.t("sale.waybill_invalid"));
 				return;
 			}
+			const allocation = waybillInputs.find((input) => input.number === item.bl_number);
+			if (allocation?.availableWeight !== null
+				&& allocation?.availableWeight !== undefined
+				&& weight > allocation.availableWeight) {
+				App.setNotice(App.t("sale.insufficient_stock"));
+				return;
+			}
 			allocated += weight;
 		}
 		if (!fields.waybills.length || totalWeight === null || allocated !== totalWeight) {
 			App.setNotice(App.t("sale.waybill_invalid"));
-			return;
+			return null;
 		}
 		save.disabled = true;
+		generateContract.disabled = true;
 		try {
-			await App.api(`/api/orders/${id}/sales${saleId === null ? "" : `/${saleId}`}`, {
+			const result = await App.api(`/api/orders/${id}/sales${saleId === null ? "" : `/${saleId}`}`, {
 				method: saleId === null ? "POST" : "PATCH", headers: { "Content-Type": "application/json" },
 				body: JSON.stringify(fields),
 			});
 			status.textContent = App.t("sale.saved");
+			const savedSaleId = result.sale?.id || saleId;
+			currentSaleId = savedSaleId;
+			if (downloadContract) {
+				await App.download(`/api/orders/${id}/sales/${savedSaleId}/contract`);
+				status.textContent = App.t("sale.contract_generated");
+			}
+			const sales = await loadSales();
+			editingSale = sales.find((item) => item.id === currentSaleId) || editingSale;
 			if (saleId === null) {
 				document.getElementById("sale-price").value = "";
 				document.getElementById("sale-quantity").value = "";
+				document.getElementById("sale-delivery").value = "";
 				for (const item of waybillInputs) {
 					item.checkbox.checked = false;
 					item.quantity.value = "";
@@ -265,36 +409,117 @@ async function initNewSalePage() {
 					item.unit.disabled = true;
 				}
 			}
-			const sales = await loadSales();
-			if (saleId !== null) editingSale = sales.find((item) => item.id === saleId);
+			refreshWaybillAvailability();
+			renderCurrentInfo();
+			return savedSaleId;
 		} catch (error) {
 			handleUnauthorized(error, next);
+			return null;
 		} finally {
 			save.disabled = false;
+			generateContract.disabled = false;
+		}
+	}
+
+	form.addEventListener("submit", async (event) => {
+		event.preventDefault();
+		await saveCurrentSale(false);
+	});
+
+	generateContract.addEventListener("click", async () => {
+		const fields = currentFields();
+		if (saleId === null && currentSaleId !== null
+			&& !fields.unit_price && !fields.quantity && !fields.delivery_date
+			&& !fields.waybills.length) {
+			generateContract.disabled = true;
+			try {
+				await App.download(`/api/orders/${id}/sales/${currentSaleId}/contract`);
+				status.textContent = App.t("sale.contract_generated");
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				generateContract.disabled = false;
+			}
+			return;
+		}
+		if (!form.reportValidity || form.reportValidity()) {
+			await saveCurrentSale(true);
 		}
 	});
 
-	buyerForm.addEventListener("submit", async (event) => {
-		event.preventDefault();
-		App.setNotice("");
-		buyerSave.disabled = true;
-		try {
-			const result = await App.api("/api/suppliers", {
-				method: "POST", headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(Object.fromEntries(new FormData(buyerForm).entries())),
-			});
-			addOption(buyer, result.supplier.id, `${result.supplier.short_name} · ${result.supplier.company_name}`);
-			suppliers.push(result.supplier);
-			buyer.value = String(result.supplier.id);
-			showParties();
-			buyerForm.reset();
-			status.textContent = App.t("sale.buyer_saved");
-		} catch (error) {
-			handleUnauthorized(error, next);
-		} finally {
-			buyerSave.disabled = false;
+	function openBuyerDialog() {
+		const overlay = document.createElement("div");
+		overlay.className = "app-dialog-overlay";
+		const dialog = document.createElement("div");
+		dialog.className = "app-dialog";
+		const title = document.createElement("h2");
+		title.textContent = App.t("sale.add_buyer");
+		const form = document.createElement("form");
+		const inputs = [];
+		const fields = [
+			["short_name", "supplier.short_name", 200],
+			["company_name", "supplier.company_name", 500],
+			["company_address", "supplier.address", 2000],
+			["bank_account", "supplier.bank_account", 2000],
+		];
+		for (const [name, labelKey, maxLength] of fields) {
+			const label = document.createElement("label");
+			label.className = "review-field";
+			const text = document.createElement("span");
+			text.textContent = App.t(labelKey);
+			const input = document.createElement(
+				["company_address", "bank_account"].includes(name) ? "textarea" : "input",
+			);
+			input.name = name;
+			input.maxLength = maxLength;
+			input.required = name !== "bank_account";
+			label.append(text, input);
+			form.append(label);
+			inputs.push(input);
 		}
-	});
+		const actions = document.createElement("div");
+		actions.className = "app-dialog-actions";
+		const cancel = document.createElement("button");
+		cancel.type = "button";
+		cancel.className = "app-dialog-cancel";
+		cancel.textContent = App.t("site.cancel");
+		const submit = document.createElement("button");
+		submit.type = "submit";
+		submit.className = "app-dialog-confirm";
+		submit.textContent = App.t("sale.add_buyer");
+		actions.append(cancel, submit);
+		form.append(actions);
+		dialog.append(title, form);
+		overlay.append(dialog);
+		document.body.append(overlay);
+		const close = () => overlay.remove();
+		cancel.addEventListener("click", close);
+		overlay.addEventListener("click", (event) => {
+			if (event.target === overlay) close();
+		});
+		form.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			App.setNotice("");
+			submit.disabled = true;
+			try {
+				const values = Object.fromEntries(inputs.map((item) => [item.name, item.value]));
+				const result = await App.api("/api/suppliers", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(values),
+				});
+				suppliers.push(result.supplier);
+				setBuyerOptions(String(result.supplier.id));
+				showParties();
+				status.textContent = App.t("sale.buyer_saved");
+				close();
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				submit.disabled = false;
+			}
+		});
+	}
 
 	try {
 		const [orderData, supplierData, documentData] = await Promise.all([
@@ -306,17 +531,15 @@ async function initNewSalePage() {
 			|| documentData.waybills.some((item) => typeof item.BL_NUMBER !== "string" || !item.BL_NUMBER)) {
 			throw new Error(App.t("sale.invalid"));
 		}
-		renderWaybills(documentData.waybills);
-		addOption(buyer, "", App.t("sale.select_buyer"));
+		loadedWaybills = documentData.waybills;
 		suppliers = supplierData.suppliers;
-		for (const item of supplierData.suppliers) {
-			addOption(buyer, item.id, `${item.short_name} · ${item.company_name}`);
-		}
-		buyer.value = "";
+		setBuyerOptions();
 		const sales = await loadSales();
+		renderWaybills(loadedWaybills);
 		if (saleId !== null) prefillSale(sales);
+		renderCurrentInfo();
 		save.disabled = false;
-		buyerSave.disabled = false;
+		generateContract.disabled = false;
 	} catch (error) {
 		handleUnauthorized(error, next);
 	}

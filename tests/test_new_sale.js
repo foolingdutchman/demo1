@@ -22,8 +22,11 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	for (const unit of ["USD/MT", "CNY/MT", "USC/LB", "CNY/LB", "USD/KG", "CNY/KG"]) {
 		assert.ok(page.includes(`value="${unit}"`));
 	}
+	assert.ok(page.indexOf("sale.current_information") < page.indexOf("sale.generate_contract"));
 	const elements = new Map();
+	const body = element();
 	const document = {
+		body,
 		addEventListener() {},
 		createElement: element,
 		getElementById(id) {
@@ -33,6 +36,7 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	};
 	const calls = [];
 	const sales = [];
+	const downloads = [];
 	let notice = "";
 	const context = vm.createContext({
 		document, window: {}, location: { search: "?id=5" }, URLSearchParams,
@@ -44,11 +48,15 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 		App: {
 			t(key) { return key; },
 			setNotice(message) { notice = message; },
+			async download(url) { downloads.push(url); return "sales-contract.pdf"; },
 			async api(url, options = {}) {
 				calls.push({ url, options });
 				if (url === "/api/orders/5") return { order: { id: 5 } };
 				if (url === "/api/orders/5/documents") return {
-					waybills: [{ BL_NUMBER: "BL-1" }, { BL_NUMBER: "BL-2" }],
+					waybills: [
+						{ BL_NUMBER: "BL-1", BL_NET_WEIGHT: "400", WEIGHT_UNIT: "TONS" },
+						{ BL_NUMBER: "BL-2", BL_NET_WEIGHT: "50,000", WEIGHT_UNIT: "KGS" },
+					],
 				};
 				if (url === "/api/company-profiles") return { profiles: [
 					{ id: "default", company_name: null, company_address: null },
@@ -125,7 +133,14 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	await vm.runInContext("initNewSalePage()", context);
 	assert.equal(elements.get("sale-back").href, "order_docs.html?id=5");
 	assert.equal(elements.get("sale-seller").children[1].disabled, true);
-	await elements.get("sale-buyer-form").events.submit({ preventDefault() {} });
+	elements.get("sale-buyer").value = "__new__";
+	elements.get("sale-buyer").events.change();
+	assert.equal(elements.get("sale-buyer").value, "");
+	const buyerDialogForm = body.children[0].children[0].children[1];
+	for (const [index, value] of ["BUY", "Buyer", "Address", ""].entries()) {
+		buyerDialogForm.children[index].children[1].value = value;
+	}
+	await buyerDialogForm.events.submit({ preventDefault() {} });
 	assert.equal(elements.get("sale-buyer").value, "4");
 	elements.get("sale-seller").value = "9";
 	elements.get("sale-seller").events.change();
@@ -154,6 +169,13 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	await elements.get("sale-form").events.submit({ preventDefault() {} });
 	assert.equal(notice, "sale.waybill_invalid");
 	assert.equal(calls.filter((item) => item.url === "/api/orders/5/sales" && item.options.method === "POST").length, 0);
+	document.getElementById("sale-quantity").value = "451";
+	firstQuantity.value = "401";
+	secondQuantity.value = "50000";
+	await elements.get("sale-form").events.submit({ preventDefault() {} });
+	assert.equal(notice, "sale.insufficient_stock");
+	document.getElementById("sale-quantity").value = "200";
+	firstQuantity.value = "150";
 	secondQuantity.value = "50000";
 	await elements.get("sale-form").events.submit({ preventDefault() {} });
 	const payload = JSON.parse(calls.find((item) => item.url === "/api/orders/5/sales" && item.options.method === "POST").options.body);
@@ -170,6 +192,10 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	assert.equal(elements.get("sale-status").textContent, "sale.saved");
 	assert.match(elements.get("sale-list").children[0].textContent, /Buyer.*1.25 USD\/KG.*200 MT.*sale.total_amount: 250000.00 USD/);
 	assert.equal(elements.get("sale-price").value, "");
+	assert.match(elements.get("sale-current-info").textContent, /Seller[\s\S]*Buyer[\s\S]*200 MT/);
+	assert.equal(elements.get("sale-generate-contract").disabled, false);
+	await elements.get("sale-generate-contract").events.click();
+	assert.equal(downloads.at(-1), "/api/orders/5/sales/1/contract");
 	document.getElementById("sale-price").value = "1.50";
 	document.getElementById("sale-unit").value = "USC/LB";
 	document.getElementById("sale-quantity").value = "100";

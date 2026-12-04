@@ -2,138 +2,342 @@ async function initUserInfoPage() {
 	const next = "user_info.html";
 	if (!await initAuthenticatedPage(next)) return;
 	document.title = `${App.t("profile.title")} - ${App.t("site.title")}`;
-	const form = document.getElementById("profile-form");
-	const save = document.getElementById("profile-save");
-	const passwordForm = document.getElementById("password-form");
-	const passwordSave = document.getElementById("profile-password-save");
+	const panel = document.getElementById("profile-panel");
 	const status = document.getElementById("profile-status");
-	const fields = {
-		company_name: document.getElementById("profile-company-name"),
-		company_address: document.getElementById("profile-company-address"),
-		company_name_zh: document.getElementById("profile-company-name-zh"),
-		company_address_zh: document.getElementById("profile-company-address-zh"),
-		foreign_bank_account: document.getElementById("profile-foreign-bank"),
-		cny_bank_account: document.getElementById("profile-cny-bank"),
-	};
-	const profileForm = document.getElementById("company-profile-form");
-	const profileSelect = document.getElementById("company-profile-select");
-	const profileSave = document.getElementById("company-profile-save");
-	const companyFields = {
-		company_name: document.getElementById("company-profile-name"),
-		company_address: document.getElementById("company-profile-address"),
-		company_name_zh: document.getElementById("company-profile-name-zh"),
-		company_address_zh: document.getElementById("company-profile-address-zh"),
-		foreign_bank_account: document.getElementById("company-profile-foreign-bank"),
-		cny_bank_account: document.getElementById("company-profile-cny-bank"),
-	};
-	let profiles = [];
+	let profile = null;
+	let companies = [];
+	let suppliers = [];
+	let sales = [];
+	let activeTab = "account";
 
-	function displayCompanyProfile() {
-		const selected = profiles.find((item) => String(item.id) === profileSelect.value);
-		for (const [key, input] of Object.entries(companyFields)) input.value = selected?.[key] || "";
+	function element(tag, className = "", text = "") {
+		const node = document.createElement(tag);
+		if (className) node.className = className;
+		if (text) node.textContent = text;
+		return node;
 	}
 
-	async function loadCompanyProfiles(selected = "") {
+	function button(text, className = "") {
+		const node = element("button", className, text);
+		node.type = "button";
+		return node;
+	}
+
+	function field(labelKey, name, value = "", options = {}) {
+		const label = element("label");
+		label.append(element("span", "", App.t(labelKey)));
+		const input = element(options.multiline ? "textarea" : "input");
+		input.name = name;
+		input.value = value ?? "";
+		input.maxLength = options.maxLength || 2000;
+		input.required = Boolean(options.required);
+		input.type = options.type || "text";
+		if (options.autocomplete) input.autocomplete = options.autocomplete;
+		if (options.readonly) input.readOnly = true;
+		label.append(input);
+		return { label, input };
+	}
+
+	function formActions(saveText, onCancel) {
+		const actions = element("div", "actions");
+		const save = element("button", "", App.t(saveText));
+		save.type = "submit";
+		actions.append(save);
+		if (onCancel) {
+			const cancel = button(App.t("site.cancel"), "secondary");
+			cancel.addEventListener("click", onCancel);
+			actions.append(cancel);
+		}
+		return { actions, save };
+	}
+
+	function resetNotice(message = "") {
+		App.setNotice("");
+		status.textContent = message;
+	}
+
+	function renderCompanyList(items, onEdit, onAdd) {
+		const list = element("div", "entity-list");
+		for (const item of items) {
+			const row = element("div", "entity-item");
+			const info = element("div");
+			info.append(element(
+				"div",
+				"entity-name",
+				item.company_name || item.short_name || "—",
+			));
+			info.append(element("div", "entity-detail", [
+				item.company_name_zh,
+				item.company_address,
+				item.company_address_zh,
+				item.foreign_bank_account
+					? `${App.t("profile.foreign_bank_account")}: ${item.foreign_bank_account}`
+					: "",
+				item.cny_bank_account
+					? `${App.t("profile.cny_bank_account")}: ${item.cny_bank_account}`
+					: "",
+				item.bank_account ? `${App.t("supplier.bank_account")}: ${item.bank_account}` : "",
+			].filter(Boolean).join("\n")));
+			const actions = element("div", "entity-actions");
+			const edit = button(App.t("profile.edit"));
+			edit.addEventListener("click", () => onEdit(item));
+			actions.append(edit);
+			row.append(info, actions);
+			list.append(row);
+		}
+		if (!items.length) list.append(element("div", "empty", App.t("profile.empty")));
+		const add = button(App.t(onAdd.label), "secondary");
+		add.addEventListener("click", onAdd.action);
+		return { list, add };
+	}
+
+	function renderAccount() {
+		panel.replaceChildren();
+		const header = element("div", "profile-panel-header");
+		header.append(element("h2", "", App.t("profile.account")));
+		panel.append(header);
+		const username = field("auth.username", "username", profile.username, { readonly: true });
+		const details = element("div", "fields");
+		details.append(username.label);
+		const editPassword = button(App.t("profile.change_password"));
+		editPassword.addEventListener("click", renderPasswordEditor);
+		const actions = element("div", "actions");
+		actions.append(editPassword);
+		panel.append(details, actions);
+	}
+
+	function renderPasswordEditor() {
+		const existing = panel.querySelector?.(".editor");
+		existing?.remove();
+		const editor = element("form", "editor");
+		editor.id = "password-form";
+		const fields = element("div", "fields");
+		fields.append(
+			field("profile.current_password", "current_password", "", {
+				type: "password", required: true, autocomplete: "current-password",
+			}).label,
+			field("profile.new_password", "new_password", "", {
+				type: "password", required: true, autocomplete: "new-password",
+			}).label,
+			field("profile.confirm_password", "confirm_password", "", {
+				type: "password", required: true, autocomplete: "new-password",
+			}).label,
+		);
+		const { actions, save } = formActions("profile.change_password", renderAccount);
+		editor.append(fields, actions);
+		editor.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			resetNotice();
+			save.disabled = true;
+			try {
+				await App.api("/api/user-password", {
+					method: "PATCH",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(Object.fromEntries(new FormData(editor).entries())),
+				});
+				status.textContent = App.t("profile.password_changed");
+				renderAccount();
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				save.disabled = false;
+			}
+		});
+		panel.append(editor);
+	}
+
+	function companyValues(item) {
+		return {
+			company_name: item?.company_name || "",
+			company_name_zh: item?.company_name_zh || "",
+			company_address: item?.company_address || "",
+			company_address_zh: item?.company_address_zh || "",
+			foreign_bank_account: item?.foreign_bank_account || "",
+			cny_bank_account: item?.cny_bank_account || "",
+		};
+	}
+
+	function renderCompanyEditor(item = null) {
+		const editor = element("form", "editor");
+		editor.append(element("h2", "", App.t(item ? "profile.edit_company" : "sale.new_profile")));
+		const fields = element("div", "fields");
+		const values = companyValues(item);
+		const inputs = [
+			field("profile.company_name", "company_name", values.company_name, { required: true, maxLength: 500 }),
+			field("profile.company_name_zh", "company_name_zh", values.company_name_zh, { maxLength: 500 }),
+			field("profile.company_address", "company_address", values.company_address, { required: true, multiline: true }),
+			field("profile.company_address_zh", "company_address_zh", values.company_address_zh, { multiline: true }),
+			field("profile.foreign_bank_account", "foreign_bank_account", values.foreign_bank_account, { multiline: true }),
+			field("profile.cny_bank_account", "cny_bank_account", values.cny_bank_account, { multiline: true }),
+		];
+		for (const input of inputs) fields.append(input.label);
+		const { actions, save } = formActions("profile.save", renderCompanies);
+		editor.append(fields, actions);
+		editor.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			resetNotice();
+			save.disabled = true;
+			const values = Object.fromEntries(inputs.map(({ input }) => [input.name, input.value]));
+			const isDefault = item?.id === "default";
+			const path = isDefault
+				? "/api/user-profile"
+				: item
+					? `/api/company-profiles/${item.id}`
+					: "/api/company-profiles";
+			try {
+				const result = await App.api(path, {
+					method: isDefault || item ? "PATCH" : "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(values),
+				});
+				status.textContent = App.t("profile.saved");
+				await Promise.all([loadProfile(), loadCompanies()]);
+				renderCompanies(result?.id ? String(result.id) : item?.id);
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				save.disabled = false;
+			}
+		});
+		panel.querySelector?.(".editor")?.remove();
+		panel.append(editor);
+	}
+
+	function renderCompanies() {
+		activeTab = "companies";
+		panel.replaceChildren();
+		panel.append(element("h2", "", App.t("profile.companies")));
+		const rendered = renderCompanyList(companies, renderCompanyEditor, {
+			label: "profile.add_company",
+			action: () => renderCompanyEditor(),
+		});
+		panel.append(rendered.list);
+		const actions = element("div", "actions");
+		actions.append(rendered.add);
+		panel.append(actions);
+	}
+
+	function supplierValues(item) {
+		return {
+			short_name: item?.short_name || "",
+			company_name: item?.company_name || "",
+			company_address: item?.company_address || "",
+			bank_account: item?.bank_account || "",
+		};
+	}
+
+	function renderSupplierEditor(item = null, returnToCustomers = false) {
+		const editor = element("form", "editor");
+		editor.append(element("h2", "", App.t(item
+			? "profile.edit_supplier"
+			: returnToCustomers ? "profile.add_customer" : "profile.add_supplier")));
+		const values = supplierValues(item);
+		const fields = element("div", "fields");
+		const inputs = [
+			field("supplier.short_name", "short_name", values.short_name, { required: true, maxLength: 200 }),
+			field("supplier.company_name", "company_name", values.company_name, { required: true, maxLength: 500 }),
+			field("supplier.address", "company_address", values.company_address, { required: true, multiline: true }),
+			field("supplier.bank_account", "bank_account", values.bank_account, { multiline: true }),
+		];
+		for (const input of inputs) fields.append(input.label);
+		const returnRenderer = returnToCustomers ? renderCustomers : renderSuppliers;
+		const { actions, save } = formActions("supplier.save", returnRenderer);
+		editor.append(fields, actions);
+		editor.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			resetNotice();
+			save.disabled = true;
+			const values = Object.fromEntries(inputs.map(({ input }) => [input.name, input.value]));
+			try {
+				await App.api(item ? `/api/suppliers/${item.id}` : "/api/suppliers", {
+					method: item ? "PATCH" : "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(values),
+				});
+				status.textContent = App.t("supplier.saved");
+				await loadSuppliers();
+				returnRenderer();
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				save.disabled = false;
+			}
+		});
+		panel.querySelector?.(".editor")?.remove();
+		panel.append(editor);
+	}
+
+	function renderSuppliers() {
+		activeTab = "suppliers";
+		panel.replaceChildren();
+		panel.append(element("h2", "", App.t("profile.suppliers")));
+		const rendered = renderCompanyList(suppliers, (item) => renderSupplierEditor(item), {
+			label: "profile.add_supplier",
+			action: () => renderSupplierEditor(),
+		});
+		panel.append(rendered.list);
+		const actions = element("div", "actions");
+		actions.append(rendered.add);
+		panel.append(actions);
+	}
+
+	function renderCustomers() {
+		activeTab = "customers";
+		panel.replaceChildren();
+		panel.append(element("h2", "", App.t("profile.customers")));
+		const customerIds = new Set(sales.map((sale) => String(sale.buyer_id)));
+		const customers = suppliers.filter((supplier) => customerIds.has(String(supplier.id)));
+		const rendered = renderCompanyList(customers, (item) => renderSupplierEditor(item, true), {
+			label: "profile.add_customer",
+			action: () => renderSupplierEditor(null, true),
+		});
+		panel.append(rendered.list);
+		const actions = element("div", "actions");
+		actions.append(rendered.add);
+		panel.append(actions);
+	}
+
+	function render() {
+		for (const tab of document.querySelectorAll("[data-profile-tab]")) {
+			tab.setAttribute("aria-current", tab.dataset.profileTab === activeTab ? "page" : "false");
+		}
+		({ account: renderAccount, companies: renderCompanies,
+			suppliers: renderSuppliers, customers: renderCustomers }[activeTab])();
+	}
+
+	async function loadProfile() {
+		const data = await App.api("/api/user-profile");
+		if (!data.profile) throw new Error(App.t("profile.invalid"));
+		profile = data.profile;
+	}
+
+	async function loadCompanies() {
 		const data = await App.api("/api/company-profiles");
 		if (!Array.isArray(data.profiles)) throw new Error(App.t("sale.profile_invalid"));
-		profiles = data.profiles.filter((item) => item.id !== "default");
-		profileSelect.replaceChildren();
-		const create = document.createElement("option");
-		create.value = "";
-		create.textContent = App.t("sale.new_profile");
-		profileSelect.append(create);
-		for (const item of profiles) {
-			const option = document.createElement("option");
-			option.value = String(item.id);
-			option.textContent = item.company_name;
-			profileSelect.append(option);
-		}
-		profileSelect.value = selected;
-		displayCompanyProfile();
-		profileSave.disabled = false;
+		companies = data.profiles;
 	}
 
-	profileSelect.addEventListener("change", displayCompanyProfile);
-	profileForm.addEventListener("submit", async (event) => {
-		event.preventDefault();
-		App.setNotice("");
-		status.textContent = "";
-		profileSave.disabled = true;
-		try {
-			const id = profileSelect.value;
-			const result = await App.api(id ? `/api/company-profiles/${id}` : "/api/company-profiles", {
-				method: id ? "PATCH" : "POST",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(Object.fromEntries(
-					Object.entries(companyFields).map(([key, input]) => [key, input.value]),
-				)),
-			});
-			status.textContent = App.t("profile.saved");
-			await loadCompanyProfiles(String(result.id));
-		} catch (error) {
-			handleUnauthorized(error, next);
-		} finally {
-			profileSave.disabled = false;
+	async function loadSuppliers() {
+		const [supplierData, salesData] = await Promise.all([
+			App.api("/api/suppliers"), App.api("/api/sales"),
+		]);
+		if (!Array.isArray(supplierData.suppliers) || !Array.isArray(salesData.sales)) {
+			throw new Error(App.t("supplier.list_invalid"));
 		}
-	});
-
-	async function load() {
-		const data = await App.api("/api/user-profile");
-		if (!data.profile || typeof data.profile !== "object") {
-			throw new Error(App.t("profile.invalid"));
-		}
-		document.getElementById("profile-username").value = data.profile.username || "";
-		for (const [name, input] of Object.entries(fields)) {
-			input.value = data.profile[name] || "";
-		}
+		suppliers = supplierData.suppliers;
+		sales = salesData.sales;
 	}
 
-	form.addEventListener("submit", async (event) => {
-		event.preventDefault();
-		App.setNotice("");
-		status.textContent = "";
-		save.disabled = true;
-		try {
-			await App.api("/api/user-profile", {
-				method: "PATCH",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(Object.fromEntries(
-					Object.entries(fields).map(([name, input]) => [name, input.value]),
-				)),
-			});
-			status.textContent = App.t("profile.saved");
-		} catch (error) {
-			handleUnauthorized(error, next);
-		} finally {
-			save.disabled = false;
-		}
-	});
-
-	passwordForm.addEventListener("submit", async (event) => {
-		event.preventDefault();
-		App.setNotice("");
-		status.textContent = "";
-		passwordSave.disabled = true;
-		const values = Object.fromEntries(
-			new FormData(passwordForm).entries(),
-		);
-		try {
-			await App.api("/api/user-password", {
-				method: "PATCH",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(values),
-			});
-			passwordForm.reset();
-			status.textContent = App.t("profile.password_changed");
-		} catch (error) {
-			handleUnauthorized(error, next);
-		} finally {
-			passwordSave.disabled = false;
-		}
-	});
+	for (const tab of document.querySelectorAll("[data-profile-tab]")) {
+		tab.addEventListener("click", () => {
+			activeTab = tab.dataset.profileTab;
+			render();
+		});
+	}
 
 	try {
-		await Promise.all([load(), loadCompanyProfiles()]);
+		await Promise.all([loadProfile(), loadCompanies(), loadSuppliers()]);
+		render();
 	} catch (error) {
 		handleUnauthorized(error, next);
 	}

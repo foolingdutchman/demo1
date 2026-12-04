@@ -812,6 +812,56 @@ def create_supplier(user_id, fields):
     ))
 
 
+def update_supplier(user_id, supplier_id, fields):
+    expected = {
+        "short_name",
+        "company_name",
+        "company_address",
+        "bank_account",
+    }
+    if fields.keys() != expected:
+        raise ValueError("Invalid supplier fields")
+    if not all(fields[key].strip() for key in (
+        "short_name", "company_name", "company_address"
+    )):
+        raise ValueError("Required supplier fields are missing")
+    if any(len(value) > 2000 for value in fields.values()):
+        raise ValueError("Supplier fields are too long")
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
+            """UPDATE suppliers
+               SET short_name = ?, company_name = ?, company_address = ?, bank_account = ?
+               WHERE id = ? AND user_id = ?""",
+            (
+                fields["short_name"].strip(),
+                fields["company_name"].strip(),
+                fields["company_address"].strip(),
+                fields["bank_account"].strip() or None,
+                supplier_id,
+                user_id,
+            ),
+        )
+        row = connection.execute(
+            """SELECT id, short_name, company_name, company_address,
+                      bank_account, created_at
+               FROM suppliers WHERE id = ? AND user_id = ?""",
+            (supplier_id, user_id),
+        ).fetchone()
+    if row is None:
+        return None
+    return dict(zip(
+        (
+            "id",
+            "short_name",
+            "company_name",
+            "company_address",
+            "bank_account",
+            "created_at",
+        ),
+        row,
+    ))
+
+
 def supplier_belongs_to_user(user_id, supplier_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
         return connection.execute(

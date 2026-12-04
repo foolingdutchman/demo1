@@ -15,24 +15,41 @@
 		button { min-height: 38px; padding: 8px 14px; color: #fff; background: #087f70; border: 0; border-radius: 7px; font: inherit; cursor: pointer; }
 		button:disabled { opacity: .6; cursor: default; }
 		.language-switch { display: flex; gap: 8px; }
-		.language-switch button { color: #087f70; background: #f1f5f4; border: 1px solid #dfe8e5; }
-		main { width: min(900px, 100%); margin: 4vh auto; padding: 0 24px; }
+		.language-switch button, .secondary { color: #087f70; background: #f1f5f4; border: 1px solid #dfe8e5; }
+		main { width: min(1120px, 100%); margin: 4vh auto; padding: 0 24px; }
 		.card { padding: 28px; background: #fff; border-radius: 16px; box-shadow: 0 12px 35px #24344a12; }
-		h1 { margin: 0 0 8px; font-size: clamp(24px, 5vw, 34px); }
-		h2 { margin: 30px 0 12px; font-size: 19px; }
-		.hint, .readonly { color: #68758a; }
-		.fields { display: grid; gap: 16px; }
-		label { display: grid; gap: 6px; color: #46546a; font-size: 13px; }
-		input, textarea { width: 100%; padding: 10px; border: 1px solid #cbd6d3; border-radius: 7px; font: inherit; }
-		select { width: 100%; padding: 10px; border: 1px solid #cbd6d3; border-radius: 7px; font: inherit; }
-		input[readonly] { color: #68758a; background: #f5f7f7; }
-		textarea { min-height: 100px; resize: vertical; }
-		.actions { display: flex; gap: 10px; margin-top: 16px; }
+		h1 { margin: 0 0 20px; font-size: clamp(24px, 5vw, 34px); }
+		h2 { margin: 0 0 14px; font-size: 20px; }
+		.profile-layout { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 28px; min-height: 500px; }
+		.profile-nav { display: grid; align-content: start; gap: 8px; padding-right: 22px; border-right: 1px solid #dfe8e5; }
+		.profile-nav button { width: 100%; color: #46546a; background: #f6f9f8; border: 1px solid #e1e9e7; text-align: left; }
+		.profile-nav button[aria-current="page"] { color: #fff; background: #087f70; border-color: #087f70; }
+		.profile-panel { min-width: 0; }
+		.profile-panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+		.hint, .meta, .empty { color: #68758a; }
 		.notice { color: #9c2f25; }
 		.status { color: #087f70; }
 		.notice:empty, .status:empty { display: none; }
+		.entity-list { display: grid; gap: 12px; }
+		.entity-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; padding: 16px; border: 1px solid #dfe8e5; border-radius: 10px; }
+		.entity-name { font-weight: 700; overflow-wrap: anywhere; }
+		.entity-detail { margin-top: 5px; color: #68758a; line-height: 1.7; overflow-wrap: anywhere; white-space: pre-line; }
+		.entity-actions { align-self: start; }
+		.editor { margin-top: 18px; padding: 18px; border: 1px solid #b9d8d3; border-radius: 10px; background: #f8fbfa; }
+		.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+		label { display: grid; gap: 6px; color: #46546a; font-size: 13px; }
+		input, textarea { width: 100%; padding: 10px; border: 1px solid #cbd6d3; border-radius: 7px; font: inherit; }
+		textarea { min-height: 90px; resize: vertical; }
+		input[readonly] { color: #68758a; background: #f5f7f7; }
+		.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
 		footer { margin-top: 28px; color: #8792a4; font-size: 14px; text-align: center; }
-		@media (max-width: 640px) { header { align-items: flex-start; flex-direction: column; } main { padding: 0 16px; } .card { padding: 20px; } }
+		@media (max-width: 720px) {
+			header { align-items: flex-start; flex-direction: column; }
+			main { padding: 0 16px; }
+			.card { padding: 20px; }
+			.profile-layout { grid-template-columns: 1fr; }
+			.profile-nav { grid-template-columns: repeat(2, 1fr); padding: 0 0 16px; border-right: 0; border-bottom: 1px solid #dfe8e5; }
+		}
 	</style>
 </head>
 <body data-page="user-info">
@@ -48,84 +65,23 @@
 	<main>
 		<section class="card">
 			<h1 data-i18n="profile.title"></h1>
-			<p class="hint" data-i18n="profile.intro"></p>
 			<p class="notice" id="notice" role="alert"></p>
 			<p class="status" id="profile-status" role="status"></p>
-			<form id="profile-form">
-				<div class="fields">
-					<label>
-						<span data-i18n="auth.username"></span>
-						<input id="profile-username" type="text" readonly>
-					</label>
-					<label>
-						<span data-i18n="profile.company_name"></span>
-						<input id="profile-company-name" name="company_name" type="text" maxlength="500">
-					</label>
-					<label>
-						<span data-i18n="profile.company_name_zh"></span>
-						<input id="profile-company-name-zh" name="company_name_zh" type="text" maxlength="500">
-					</label>
-					<label>
-						<span data-i18n="profile.company_address"></span>
-						<textarea id="profile-company-address" name="company_address" maxlength="2000"></textarea>
-					</label>
-					<label>
-						<span data-i18n="profile.company_address_zh"></span>
-						<textarea id="profile-company-address-zh" name="company_address_zh" maxlength="2000"></textarea>
-					</label>
-					<label>
-						<span data-i18n="profile.foreign_bank_account"></span>
-						<textarea id="profile-foreign-bank" name="foreign_bank_account" maxlength="2000"></textarea>
-					</label>
-					<label>
-						<span data-i18n="profile.cny_bank_account"></span>
-						<textarea id="profile-cny-bank" name="cny_bank_account" maxlength="2000"></textarea>
-					</label>
-				</div>
-				<div class="actions">
-					<button id="profile-save" type="submit" data-i18n="profile.save"></button>
-				</div>
-			</form>
-			<h2 data-i18n="sale.additional_profiles"></h2>
-			<form id="company-profile-form">
-				<div class="fields">
-					<label><span data-i18n="sale.profile_choice"></span><select id="company-profile-select"></select></label>
-					<label><span data-i18n="profile.company_name"></span><input id="company-profile-name" maxlength="500" required></label>
-					<label><span data-i18n="profile.company_name_zh"></span><input id="company-profile-name-zh" maxlength="500"></label>
-					<label><span data-i18n="profile.company_address"></span><textarea id="company-profile-address" maxlength="2000" required></textarea></label>
-					<label><span data-i18n="profile.company_address_zh"></span><textarea id="company-profile-address-zh" maxlength="2000"></textarea></label>
-					<label><span data-i18n="profile.foreign_bank_account"></span><textarea id="company-profile-foreign-bank" maxlength="2000"></textarea></label>
-					<label><span data-i18n="profile.cny_bank_account"></span><textarea id="company-profile-cny-bank" maxlength="2000"></textarea></label>
-				</div>
-				<div class="actions"><button id="company-profile-save" type="submit" disabled data-i18n="profile.save"></button></div>
-			</form>
-			<h2 data-i18n="profile.change_password"></h2>
-			<p class="hint" data-i18n="profile.password_intro"></p>
-			<form id="password-form">
-				<div class="fields">
-					<label>
-						<span data-i18n="profile.current_password"></span>
-						<input id="profile-current-password" name="current_password" type="password" autocomplete="current-password" required>
-					</label>
-					<label>
-						<span data-i18n="profile.new_password"></span>
-						<input id="profile-new-password" name="new_password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required>
-					</label>
-					<label>
-						<span data-i18n="profile.confirm_password"></span>
-						<input id="profile-confirm-password" name="confirm_password" type="password" minlength="8" maxlength="128" autocomplete="new-password" required>
-					</label>
-				</div>
-				<div class="actions">
-					<button id="profile-password-save" type="submit" data-i18n="profile.change_password"></button>
-				</div>
-			</form>
+			<div class="profile-layout">
+				<nav class="profile-nav" aria-label="profile sections">
+					<button type="button" data-profile-tab="account" data-i18n="profile.account"></button>
+					<button type="button" data-profile-tab="companies" data-i18n="profile.companies"></button>
+					<button type="button" data-profile-tab="suppliers" data-i18n="profile.suppliers"></button>
+					<button type="button" data-profile-tab="customers" data-i18n="profile.customers"></button>
+				</nav>
+				<div class="profile-panel" id="profile-panel"></div>
+			</div>
 		</section>
 		<footer data-i18n="site.footer"></footer>
 	</main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="user_info.js?v=20261202-company-zh"></script>
+	<script src="user_info.js?v=20261204-profile-layout"></script>
 	<script src="app.js"></script>
 </body>
 </html>

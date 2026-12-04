@@ -1,6 +1,6 @@
 from contextlib import closing
 from datetime import date
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 import re
 import sqlite3
 
@@ -16,6 +16,18 @@ WEIGHT_IN_KG = {
     "KG": Decimal("1"),
     "LB": Decimal("0.45359237"),
 }
+WEIGHT_UNIT_ALIASES = {
+    "KG": "KG",
+    "KGS": "KG",
+    "KILOGRAM": "KG",
+    "KILOGRAMS": "KG",
+    "MT": "MT",
+    "TON": "MT",
+    "TONS": "MT",
+    "T": "MT",
+    "LB": "LB",
+    "LBS": "LB",
+}
 
 
 class OrderNotFound(ValueError):
@@ -23,6 +35,10 @@ class OrderNotFound(ValueError):
 
 
 class SaleAllocationError(ValueError):
+    pass
+
+
+class SaleInventoryError(SaleAllocationError):
     pass
 
 
@@ -91,6 +107,20 @@ def _positive_number(value, max_length=20):
     if Decimal(value) <= 0:
         raise ValueError("Amount must be positive")
     return value
+
+
+def _waybill_net_weight_kg(value, unit):
+    normalized_unit = WEIGHT_UNIT_ALIASES.get(str(unit or "").strip().upper())
+    if normalized_unit is None or value in (None, ""):
+        return None
+    try:
+        text = str(value).strip().replace(",", "")
+        number = Decimal(text)
+    except (InvalidOperation, ValueError) as error:
+        raise SaleAllocationError("Invalid waybill net weight") from error
+    if not number.is_finite() or number <= 0:
+        raise SaleAllocationError("Invalid waybill net weight")
+    return number * WEIGHT_IN_KG[normalized_unit]
 
 
 def _sale_total(unit_price, price_unit, quantity, quantity_unit, price_currency=None):
@@ -226,11 +256,36 @@ def save_sale(user_id, order_id, fields, sale_id=None):
             if previous is None:
                 return None
         for number in numbers:
-            if not connection.execute(
-                "SELECT 1 FROM waybills WHERE BL_NUMBER = ? AND order_id = ?",
+            waybill = connection.execute(
+                "SELECT BL_NET_WEIGHT, WEIGHT_UNIT FROM waybills WHERE BL_NUMBER = ? AND order_id = ?",
                 (number, order_id),
-            ).fetchone():
+            ).fetchone()
+            if waybill is None:
                 raise SaleAllocationError("Waybill does not belong to order")
+            available_weight, stock_unit = waybill
+            total_stock = _waybill_net_weight_kg(available_weight, stock_unit)
+            if total_stock is not None:
+                allocated_stock = connection.execute(
+                    """SELECT sw.quantity, sw.quantity_unit
+                       FROM sale_waybills AS sw JOIN sales AS s ON s.id = sw.sale_id
+                       WHERE sw.BL_NUMBER = ? AND s.order_id = ? AND s.user_id = ?
+                         AND s.id != COALESCE(?, -1)""",
+                    (number, order_id, user_id, sale_id),
+                ).fetchall()
+                sold_weight = sum(
+                    (Decimal(str(amount)) * WEIGHT_IN_KG[unit]
+                     for amount, unit in allocated_stock),
+                    Decimal(0),
+                )
+                requested = next(
+                    item for item in allocations if item["bl_number"] == number
+                )
+                requested_weight = (
+                    Decimal(requested["quantity"])
+                    * WEIGHT_IN_KG[requested["quantity_unit"]]
+                )
+                if total_stock - sold_weight < requested_weight:
+                    raise SaleInventoryError("Waybill inventory is insufficient")
         buyer = connection.execute(
             "SELECT company_name, company_address FROM suppliers WHERE id = ? AND user_id = ?",
             (buyer_id, user_id),

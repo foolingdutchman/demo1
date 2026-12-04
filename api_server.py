@@ -18,6 +18,7 @@ import db_manager
 import docs_analysis.image_analysis as image_analysis
 import contract_maker.import_invoice as import_invoice
 import contract_maker.import_packinglist as import_packinglist
+import contract_maker.domestic_sale_contract as domestic_sale_contract
 import order_manager
 import order_progress
 import outcall_api
@@ -454,6 +455,24 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"supplier": supplier}, 201)
 
+    def _handle_update_supplier(self, user_id, supplier_id):
+        fields = self._read_json()
+        if fields is None:
+            return
+        try:
+            supplier = db_manager.update_supplier(user_id, supplier_id, fields)
+        except ValueError:
+            self._send_error_json(400, "supplier_invalid", self._t("supplier.invalid"))
+            return
+        except db_manager.DatabaseError:
+            logging.exception("Could not update supplier %s", supplier_id)
+            self._send_error_json(500, "supplier_save_failed", self._t("supplier.save_failed"))
+            return
+        if supplier is None:
+            self._send_error_json(404, "supplier_not_found", self._t("supplier.required"))
+            return
+        self._send_json({"supplier": supplier})
+
     def _handle_list_orders(self, user_id, order_id=None):
         try:
             orders = db_manager.list_orders(user_id, order_id)
@@ -588,6 +607,10 @@ class ApiHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": True})
         except sale_manager.OrderNotFound:
             self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+        except sale_manager.SaleInventoryError:
+            self._send_error_json(
+                400, "insufficient_waybill_stock", self._t("sale.insufficient_stock")
+            )
         except sale_manager.SaleAllocationError:
             self._send_error_json(400, "invalid_sale_waybills", self._t("sale.waybill_invalid"))
         except ValueError:
@@ -595,6 +618,44 @@ class ApiHandler(BaseHTTPRequestHandler):
         except db_manager.DatabaseError:
             logging.exception("Could not process sales for order %s", order_id)
             self._send_error_json(500, "database_error", self._t("sale.save_failed"))
+
+    def _handle_generate_sale_contract(self, user_id, order_id, sale_id):
+        try:
+            sales = sale_manager.list_sales(user_id, order_id)
+            sale = next((item for item in sales if item["id"] == sale_id), None)
+            if sale is None:
+                self._send_error_json(404, "sale_not_found", self._t("sale.not_found"))
+                return
+            orders = db_manager.list_orders(user_id, order_id)
+            if not orders:
+                self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+                return
+            profile = next(
+                (
+                    item for item in sale_manager.list_profiles(user_id)
+                    if str(item["id"]) == str(sale.get("seller_id"))
+                ),
+                {},
+            )
+            pdf = domestic_sale_contract.build_sale_contract_pdf(
+                sale, orders[0], profile
+            )
+        except sale_manager.OrderNotFound:
+            self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+            return
+        except domestic_sale_contract.SaleContractGenerationError:
+            logging.exception("Could not generate sales contract for sale %s", sale_id)
+            self._send_error_json(500, "contract_failed", self._t("order.contract_failed"))
+            return
+        except (db_manager.DatabaseError, json.JSONDecodeError):
+            logging.exception("Could not read sales contract data for sale %s", sale_id)
+            self._send_error_json(500, "database_error", self._t("request.database_read_error"))
+            return
+        self._send_file(
+            pdf,
+            "application/pdf",
+            f"sales-contract-{sale_id}.pdf",
+        )
 
     def _handle_update_user_profile(self, user_id):
         fields = self._read_json()
@@ -657,6 +718,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             related_documents = db_manager.list_order_related_documents(
                 user_id, order_id
             )
+            sales = sale_manager.list_sales(user_id, order_id)
             waybills = db_manager.list_waybills(user_id, order_id)
             self._queue_pending_document_analysis(
                 user_id, order_id, related_documents, self._locale()
@@ -668,6 +730,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         self._send_json({
             "documents": documents,
             "related_documents": related_documents,
+            "sales": sales,
             "waybills": waybills,
             "has_intermediary": bool(orders[0].get("intermediary_id")),
         })
@@ -1040,6 +1103,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             return None
         return tuple(int(value) for value in match.groups())
 
+    def _sale_contract_match(self, path):
+        match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/sales/"
+            r"([1-9][0-9]{0,18})/contract",
+            path,
+        )
+        if match is None or any(int(value) >= 2 ** 63 for value in match.groups()):
+            return None
+        return tuple(int(value) for value in match.groups())
+
     def _order_documents_match(self, path):
         match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/documents"
@@ -1297,6 +1370,12 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlsplit(self.path)
+        sale_contract_match = self._sale_contract_match(parsed.path)
+        if sale_contract_match is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_generate_sale_contract(user[0], *sale_contract_match)
+            return
         if parsed.path == "/api/health":
             self._send_json({"status": "ok"})
             return
@@ -1604,6 +1683,12 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         parsed = urlsplit(self.path)
+        supplier_match = re.fullmatch(r"/api/suppliers/([1-9][0-9]{0,18})", parsed.path)
+        if supplier_match is not None and int(supplier_match.group(1)) < 2 ** 63:
+            user = self._require_user()
+            if user is not None:
+                self._handle_update_supplier(user[0], int(supplier_match.group(1)))
+            return
         sale_match = self._sale_match(parsed.path)
         if sale_match is not None:
             user = self._require_user()
