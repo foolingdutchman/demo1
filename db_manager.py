@@ -408,6 +408,7 @@ def initialize_waybills(connection):
             COUNTRY_OF_ORIGIN TEXT,
             ISSUE_DATE TEXT,
             CONSIGNEE TEXT,
+            WAREHOUSE_RECEIPT_JSON TEXT,
             product TEXT,
             origin TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -418,7 +419,10 @@ def initialize_waybills(connection):
     columns = {
         row[1] for row in connection.execute("PRAGMA table_info(waybills)")
     }
-    for column in ("product", "origin", "GROSS_WEIGHT", *WAYBILL_FIELDS[11:]):
+    for column in (
+        "product", "origin", "GROSS_WEIGHT", "WAREHOUSE_RECEIPT_JSON",
+        *WAYBILL_FIELDS[11:],
+    ):
         if column not in columns:
             connection.execute(f"ALTER TABLE waybills ADD COLUMN {column} TEXT")
     if "updated_sequence" not in columns:
@@ -1072,7 +1076,10 @@ WAYBILL_FIELDS = (
 
 def _merge_recognized_waybill(connection, user_id, order_id, document_id, analysis):
     category = analysis.get("category")
-    if category not in ("bill_of_lading", "certificate_of_origin", "phytosanitary_certificate", "fumigation_certificate"):
+    if category not in (
+        "bill_of_lading", "certificate_of_origin", "phytosanitary_certificate",
+        "fumigation_certificate", "warehouse_manifest",
+    ):
         return
     fields = analysis.get("fields") or {}
     recognized = analysis.get("waybill") or fields
@@ -1112,6 +1119,11 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
         }
         if category == "certificate_of_origin":
             values["COO_NUMBER"] = str(fields.get("certificate_number") or "").strip()
+    warehouse_receipt = analysis.get("warehouse_receipt")
+    if category == "warehouse_manifest" and warehouse_receipt:
+        values["WAREHOUSE_RECEIPT_JSON"] = json.dumps(
+            warehouse_receipt, ensure_ascii=False, allow_nan=False
+        )
     names = tuple(values)
     connection.execute(
         f"""INSERT INTO waybills
@@ -1246,7 +1258,7 @@ def update_waybill(user_id, order_id, number, fields):
 def get_waybill(connection, number):
     row = connection.execute(
         f"""SELECT order_id, product, origin, {', '.join(WAYBILL_FIELDS)},
-                   created_at, updated_at
+                   WAREHOUSE_RECEIPT_JSON, created_at, updated_at
            FROM waybills WHERE BL_NUMBER = ?""",
         (number,),
     ).fetchone()
@@ -1258,11 +1270,14 @@ def get_waybill(connection, number):
             "product",
             "origin",
             *WAYBILL_FIELDS,
+            "WAREHOUSE_RECEIPT_JSON",
             "created_at",
             "updated_at",
         ),
         row,
     ))
+    raw_receipt = result.pop("WAREHOUSE_RECEIPT_JSON")
+    result["warehouse_receipt"] = json.loads(raw_receipt) if raw_receipt else None
     result["related_document_ids"] = [
         item[0] for item in connection.execute(
             "SELECT related_document_id FROM waybill_documents WHERE BL_NUMBER = ? ORDER BY related_document_id",

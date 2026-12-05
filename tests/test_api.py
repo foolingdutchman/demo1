@@ -2006,6 +2006,125 @@ Gross/Net Weight: 120000/98500 KGS
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM waybill_documents").fetchone()[0], 0)
 
+    def test_excel_warehouse_manifest_is_analyzed_and_bound_to_waybill(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        workbook = Workbook()
+        sheet = workbook.active
+        for row in (
+            ("提单号", "BL-WEIGH-1"),
+            ("集装箱号", "毛重(KG)", "皮重(KG)", "净重(KG)", "包数",
+             "溢/短包数", "净重盈亏(KG)"),
+            ("TEMU0000001", 20010, 10, 20000, 1000, 1, 20),
+            ("TEMU0000002", 30020, 20, 30000, 1500, -1, -30),
+            ("合计", 50030, 30, 50000, 2500, 0, -10),
+        ):
+            sheet.append(row)
+        content = io.BytesIO()
+        workbook.save(content)
+        workbook.close()
+
+        class ImmediateThread:
+            def __init__(self, target, args, daemon):
+                self.target, self.args = target, args
+            def start(self):
+                self.target(*self.args)
+
+        boundary = "warehouse-manifest-boundary"
+        body = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; '
+            'filename="warehouse.xlsx"\r\n'
+            "Content-Type: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n\r\n"
+        ).encode() + content.getvalue() + (
+            f"\r\n--{boundary}--\r\n"
+        ).encode()
+        with patch.object(api_server.threading, "Thread", ImmediateThread):
+            response = self.request(
+                "/api/orders/1/documents/related_documents",
+                "POST",
+                body,
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+
+        self.assertEqual(response.code, 201)
+        document = json.loads(response.read())["documents"][0]
+        stored = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(stored["id"], document["id"])
+        self.assertEqual(stored["category"], "warehouse_manifest")
+        waybill = db_manager.list_waybills(1, 1)[0]
+        self.assertEqual(waybill["BL_NUMBER"], "BL-WEIGH-1")
+        self.assertEqual(waybill["BL_NET_WEIGHT"], "50000")
+        self.assertEqual(waybill["GROSS_WEIGHT"], "50030")
+        self.assertEqual(waybill["PACK_NUMBER"], "2500")
+        self.assertEqual(waybill["warehouse_receipt"]["package_variance"], "0")
+        self.assertEqual(waybill["warehouse_receipt"]["net_weight_variance"], "-10")
+        self.assertEqual(
+            [container["container_number"] for container in waybill["warehouse_receipt"]["containers"]],
+            ["TEMU0000001", "TEMU0000002"],
+        )
+        response = self.request("/api/orders/1/documents")
+        self.assertEqual(response.code, 200)
+        self.assertEqual(
+            json.loads(response.read())["waybills"][0]["warehouse_receipt"],
+            waybill["warehouse_receipt"],
+        )
+
+    def test_excel_customs_manifest_uses_cross_sheet_pair_layout(self):
+        workbook = Workbook()
+        summary = workbook.active
+        summary.title = "汇总表"
+        for row in (
+            ("提单号", "BL-CUSTOMS"),
+            ("总毛重：", 30030),
+            ("总皮重：", 30),
+            ("总净重：", 30000),
+            ("总包数：", 1500),
+            ("溢/短包数：", "", "", -2),
+            ("净重盈（+）/亏（-）： + 20千克",),
+        ):
+            summary.append(row)
+        weights = workbook.create_sheet("衡重记录")
+        for row in (
+            ("箱号", "毛重", "皮重", "净重", "箱号", "毛重", "皮重", "净重"),
+            ("ABCD0000001", 10010, 10, 10000, "EFGH0000002", 20020, 20, 20000),
+            ("小计", "箱数", "毛重", "", "皮重", "", "净重", ""),
+        ):
+            weights.append(row)
+        packages = workbook.create_sheet("包装数量记录")
+        for row in (
+            ("提单号", "BL-CUSTOMS"),
+            ("箱号", "包装类型", "包数", "箱号", "包装类型", "包数"),
+            ("ABCD0000001", "塑料包装", 500, "EFGH0000002", "塑料包装", 1000),
+        ):
+            packages.append(row)
+        content = io.BytesIO()
+        workbook.save(content)
+        workbook.close()
+
+        analysis = excel_analysis.build_excel_analysis(content.getvalue())
+
+        self.assertEqual(analysis["category"], "warehouse_manifest")
+        receipt = analysis["warehouse_receipt"]
+        self.assertEqual(receipt["bl_number"], "BL-CUSTOMS")
+        self.assertEqual(
+            (receipt["total_gross_weight"], receipt["total_net_weight"],
+             receipt["total_package_count"]),
+            ("30030", "30000", "1500"),
+        )
+        self.assertEqual(receipt["package_variance"], "-2")
+        self.assertEqual(receipt["net_weight_variance"], "20")
+        self.assertEqual(
+            [container["package_count"] for container in receipt["containers"]],
+            ["500", "1000"],
+        )
+
     def test_origin_certificate_table_text_populates_waybill_fields(self):
         text = """CERTIFICATE OF ORIGIN
 B/L NO: BL-COO-123

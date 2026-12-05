@@ -29,6 +29,36 @@ test("waybill detail table scrolls horizontally instead of wrapping fields", () 
 		page,
 		/\.waybill-table th, \.waybill-table td \{[^}]*white-space: nowrap;/,
 	);
+	assert.match(page, /order_docs\.js\?v=20261205-warehouse-excel/);
+});
+
+test("related document upload accepts Excel workbooks", async () => {
+	const elements = new Map();
+	const document = {
+		body: element(), documentElement: { lang: "zh-CN" }, addEventListener() {},
+		createElement: element,
+		getElementById(id) {
+			if (!elements.has(id)) elements.set(id, element());
+			return elements.get(id);
+		},
+	};
+	const context = vm.createContext({
+		document, window: { document, location: { href: "" } },
+		location: { search: "?id=5" }, URLSearchParams,
+		App: {
+			t(key) { return key; }, setNotice() {},
+			async api() {
+				return { documents: [], related_documents: [], waybills: [], sales: [] };
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext(docs, context);
+	vm.runInContext("initAuthenticatedPage = async () => true", context);
+	await vm.runInContext("initOrderDocumentsPage()", context);
+	const relatedRow = elements.get("order-docs-list").children[1];
+	const input = relatedRow.children[2].children[0].children[0];
+	assert.equal(input.accept, ".pdf,.xls,.xlsx,image/*");
 });
 
 test("recognized phytosanitary documents show uploaded status and red-number warning", async () => {

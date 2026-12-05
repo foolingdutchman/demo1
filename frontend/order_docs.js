@@ -29,6 +29,66 @@ const WAYBILL_METADATA_FIELDS = [
 	["origin", "market.cotton_column.origin"],
 ];
 
+function appendWarehouseReceipt(container, receipt) {
+	if (!receipt || !Array.isArray(receipt.containers) || !receipt.containers.length) return;
+	const section = document.createElement("section");
+	section.className = "warehouse-receipt";
+	const heading = document.createElement("h3");
+	heading.textContent = App.t("warehouse_receipt.title");
+	section.append(heading);
+	const summary = document.createElement("div");
+	summary.className = "warehouse-receipt-summary";
+	const totals = [
+		["total_gross_weight", "warehouse_receipt.total_gross_weight"],
+		["total_tare_weight", "warehouse_receipt.total_tare_weight"],
+		["total_net_weight", "warehouse_receipt.total_net_weight"],
+		["total_package_count", "warehouse_receipt.total_package_count"],
+		["package_variance", "warehouse_receipt.package_variance"],
+		["net_weight_variance", "warehouse_receipt.net_weight_variance"],
+	];
+	for (const [field, label] of totals) {
+		const item = document.createElement("span");
+		const value = receipt[field] ?? "—";
+		const unit = ["package_count", "package_variance"].some((name) => field.includes(name))
+			? "" : ` ${receipt.weight_unit || ""}`.trimEnd();
+		item.textContent = `${App.t(label)}: ${value}${unit}`;
+		summary.append(item);
+	}
+	section.append(summary);
+	const table = document.createElement("table");
+	table.className = "waybill-table warehouse-container-table";
+	const headers = [
+		["container_number", "warehouse_receipt.container_number"],
+		["gross_weight", "warehouse_receipt.gross_weight"],
+		["tare_weight", "warehouse_receipt.tare_weight"],
+		["net_weight", "warehouse_receipt.net_weight"],
+		["package_count", "warehouse_receipt.package_count"],
+		["package_variance", "warehouse_receipt.package_variance"],
+		["net_weight_variance", "warehouse_receipt.net_weight_variance"],
+	];
+	const thead = document.createElement("thead");
+	const headerRow = document.createElement("tr");
+	for (const [, label] of headers) {
+		const th = document.createElement("th");
+		th.textContent = App.t(label);
+		headerRow.append(th);
+	}
+	thead.append(headerRow);
+	const tbody = document.createElement("tbody");
+	for (const entry of receipt.containers) {
+		const tr = document.createElement("tr");
+		for (const [field] of headers) {
+			const td = document.createElement("td");
+			td.textContent = entry[field] ?? "—";
+			tr.append(td);
+		}
+		tbody.append(tr);
+	}
+	table.append(thead, tbody);
+	section.append(table);
+	container.append(section);
+}
+
 async function initOrderDocumentsPage() {
 	const idText = new URLSearchParams(location.search).get("id") || "";
 	const id = Number(idText);
@@ -218,7 +278,13 @@ async function initOrderDocumentsPage() {
 					filename.textContent = file.filename || "—";
 					const summary = document.createElement("div");
 					summary.className = "meta related-file-summary";
-					summary.textContent = `${App.t("order.document.summary")}: ${file.summary || "—"}`;
+					const categoryKey = file.analysis_status === "pending"
+						? "order.document.analysis_pending"
+						: `order.document.category.${file.analysis?.category || "unrecognized"}`;
+					const summaryText = `${App.t("order.document.summary")}: ${file.summary || "—"}`;
+					summary.textContent = /\.(?:xls|xlsx)$/i.test(file.filename || "")
+						? `${App.t(categoryKey)} · ${summaryText}`
+						: summaryText;
 					const uploadedAt = document.createElement("div");
 					uploadedAt.className = "meta";
 					uploadedAt.textContent = `${App.t("site.uploaded_at")}: ${file.created_at || "—"}`;
@@ -256,6 +322,7 @@ async function initOrderDocumentsPage() {
 						warning.textContent = App.t(`waybill.${file.analysis.waybill_error}`);
 						item.append(warning);
 					}
+					appendWarehouseReceipt(item, file.analysis?.warehouse_receipt);
 					appendRelatedFileActions(item, file);
 				} else {
 					const filename = document.createElement("div");
@@ -342,7 +409,7 @@ async function initOrderDocumentsPage() {
 				actions.className = "actions related-actions";
 				const input = document.createElement("input");
 				input.type = "file";
-				input.accept = ".pdf,image/*";
+				input.accept = ".pdf,.xls,.xlsx,image/*";
 				input.multiple = true;
 				input.hidden = true;
 				const upload = document.createElement("button");
@@ -545,6 +612,7 @@ async function initOrderDocumentsPage() {
 				table.append(thead, tbody);
 				renderRow();
 				wrapper.append(caption, table);
+				appendWarehouseReceipt(wrapper, waybill.warehouse_receipt);
 				section.append(wrapper);
 			}
 			list.append(section);

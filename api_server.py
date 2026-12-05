@@ -103,7 +103,9 @@ def analyze_related_document(user_id, order_id, document_id, locale):
                 return
             filename, _content_type, content, previous_category = stored
             extension = Path(filename).suffix.lower()
-            if extension in PDF_EXTENSIONS:
+            if extension in EXCEL_EXTENSIONS:
+                analysis = build_excel_analysis(content, locale)
+            elif extension in PDF_EXTENSIONS:
                 analysis = analyze_pdf_shipping_document(content, locale)
             else:
                 analysis = analyze_image_shipping_document(filename, content, locale)
@@ -836,7 +838,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         for filename, _content_type, _content in uploaded_files:
             extension = Path(filename).suffix.lower()
-            if extension not in PDF_EXTENSIONS and extension not in IMAGE_MIME_TYPES:
+            if (
+                extension not in PDF_EXTENSIONS
+                and extension not in IMAGE_MIME_TYPES
+                and extension not in EXCEL_EXTENSIONS
+            ):
                 self._send_error_json(
                     415, "invalid_document_type", self._t("order.document.file_type")
                 )

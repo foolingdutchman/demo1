@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 import json
 import re
@@ -191,6 +192,418 @@ class ExcelAnalysisError(Exception):
     pass
 
 
+WAREHOUSE_HEADER_ALIASES = {
+    "container_number": (
+        "集装箱号", "箱号", "柜号", "container", "containerno", "container number",
+    ),
+    "gross_weight": (
+        "毛重", "总毛重", "grossweight", "gross weight", "gwt",
+    ),
+    "tare_weight": (
+        "皮重", "总皮重", "tareweight", "tare weight", "tare",
+    ),
+    "net_weight": (
+        "净重", "总净重", "netweight", "net weight", "nwt",
+    ),
+    "package_count": (
+        "包数", "总包数", "packages", "packagecount", "package count",
+    ),
+    "package_variance": (
+        "溢短包数", "溢/短包数", "溢短包", "overshort", "over/short", "packagevariance",
+    ),
+    "net_weight_variance": (
+        "净重盈亏", "净重盈亏数", "净重增减", "netweightvariance",
+        "net weight variance", "weightvariance",
+    ),
+    "bl_number": (
+        "提单号", "提单号码", "blnumber", "b/lno", "billofladingno",
+        "bill of lading number",
+    ),
+}
+WAREHOUSE_TOTAL_LABELS = {
+    "合计", "总计", "总重量", "汇总", "subtotal", "total", "grandtotal",
+}
+
+
+def normalize_warehouse_header(value):
+    if value is None or pd.isna(value):
+        return ""
+    return re.sub(
+        r"[\s:：/_()（）\-.+]",
+        "",
+        str(value),
+    ).casefold()
+
+
+def _warehouse_field(header):
+    normalized = normalize_warehouse_header(header)
+    matches = [
+        (len(alias_normalized), field)
+        for field, aliases in WAREHOUSE_HEADER_ALIASES.items()
+        for alias in aliases
+        if (alias_normalized := normalize_warehouse_header(alias))
+        and normalized == alias_normalized
+    ]
+    if matches:
+        return max(matches)[1]
+    matches = [
+        (len(alias_normalized), field)
+        for field, aliases in WAREHOUSE_HEADER_ALIASES.items()
+        for alias in aliases
+        if (alias_normalized := normalize_warehouse_header(alias))
+        and len(alias_normalized) >= 2
+        and alias_normalized in normalized
+    ]
+    if matches:
+        return max(matches)[1]
+    return None
+
+
+def _warehouse_text(value):
+    if value is None or pd.isna(value):
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value).strip()
+
+
+def _warehouse_number(value):
+    text = _warehouse_text(value)
+    if not text:
+        return None
+    match = re.search(r"[-+]?\d[\d,]*(?:\.\d+)?", text)
+    if not match:
+        return None
+    return format(Decimal(match.group(0).replace(",", "")), "f")
+
+
+def _find_bl_number(data):
+    for row in data.iloc[:30].itertuples(index=False, name=None):
+        for index, cell in enumerate(row):
+            text = _warehouse_text(cell)
+            if _warehouse_field(text) == "bl_number" and index + 1 < len(row):
+                candidate = _warehouse_text(row[index + 1])
+                if candidate:
+                    return candidate
+            matched = re.search(
+                r"(?:B/?L(?:\s*(?:NO\.?|NUMBER))?|提单号)\s*[:：]?\s*"
+                r"([A-Za-z0-9][A-Za-z0-9./-]{2,})",
+                text,
+                re.IGNORECASE,
+            )
+            if matched:
+                return matched.group(1).strip()
+    return None
+
+
+def _decimal_sum(values):
+    total = Decimal(0)
+    found = False
+    for value in values:
+        try:
+            total += Decimal(str(value))
+        except (InvalidOperation, TypeError, ValueError):
+            continue
+        found = True
+    return format(total, "f") if found else None
+
+
+def _row_number_after_label(data, labels):
+    wanted = {normalize_warehouse_header(label) for label in labels}
+    for row in data.itertuples(index=False, name=None):
+        for index, cell in enumerate(row):
+            normalized = normalize_warehouse_header(cell)
+            if normalized not in wanted and not any(label in normalized for label in wanted):
+                continue
+            inline = _warehouse_number(cell)
+            if inline is not None and normalized not in {
+                normalize_warehouse_header(label) for label in labels
+            }:
+                return inline
+            for candidate in row[index + 1:]:
+                value = _warehouse_number(candidate)
+                if value is not None:
+                    return value
+    return None
+
+
+def _pair_layout_containers(data):
+    containers = {}
+    for header_index, row in enumerate(
+        data.iloc[:30].itertuples(index=False, name=None)
+    ):
+        starts = [
+            index for index, header in enumerate(row)
+            if _warehouse_field(header) == "container_number"
+        ]
+        groups = []
+        for start in starts:
+            group = {}
+            for index in range(start, min(start + 8, len(row))):
+                field = _warehouse_field(row[index])
+                if field in {
+                    "container_number", "gross_weight", "tare_weight",
+                    "net_weight", "package_count", "package_variance",
+                    "net_weight_variance",
+                }:
+                    group.setdefault(field, index)
+            if {
+                "container_number", "gross_weight", "tare_weight", "net_weight",
+            } <= group.keys():
+                groups.append(group)
+        if not groups:
+            continue
+        for values in data.iloc[header_index + 1:].itertuples(index=False, name=None):
+            for group in groups:
+                container = _warehouse_text(values[group["container_number"]])
+                if (
+                    not container
+                    or not re.fullmatch(r"(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9-]{5,}", container)
+                ):
+                    continue
+                if normalize_warehouse_header(container) in {
+                    "小计", "合计", "总计", "subtotal", "total",
+                }:
+                    continue
+                entry = containers.setdefault(container, {"container_number": container})
+                for field in (
+                    "gross_weight", "tare_weight", "net_weight",
+                    "package_count", "package_variance", "net_weight_variance",
+                ):
+                    if field not in group:
+                        continue
+                    value = _warehouse_number(values[group[field]])
+                    if value is not None:
+                        entry[field] = value
+        if containers:
+            return list(containers.values())
+    return []
+
+
+def _pair_layout_packages(data, containers):
+    if not containers:
+        return
+    by_number = {entry["container_number"]: entry for entry in containers}
+    for header_index, row in enumerate(
+        data.iloc[:30].itertuples(index=False, name=None)
+    ):
+        starts = [
+            index for index, header in enumerate(row)
+            if _warehouse_field(header) == "container_number"
+        ]
+        groups = []
+        for start in starts:
+            package_index = next(
+                (
+                    index
+                    for index in range(start + 1, min(start + 6, len(row)))
+                    if _warehouse_field(row[index]) == "package_count"
+                ),
+                None,
+            )
+            if package_index is not None:
+                groups.append((start, package_index))
+        if not groups:
+            continue
+        for values in data.iloc[header_index + 1:].itertuples(index=False, name=None):
+            for container_index, package_index in groups:
+                container = _warehouse_text(values[container_index])
+                if not re.fullmatch(r"(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9-]{5,}", container):
+                    continue
+                package_count = _warehouse_number(values[package_index])
+                if container in by_number and package_count is not None:
+                    by_number[container]["package_count"] = package_count
+
+
+def _extract_standard_warehouse_layout(sheets):
+    containers = []
+    bl_number = None
+    for _sheet_name, data in sheets:
+        bl_number = bl_number or _find_bl_number(data)
+        parsed = _pair_layout_containers(data)
+        if parsed:
+            containers = parsed
+    for _sheet_name, data in sheets:
+        _pair_layout_packages(data, containers)
+    if not containers or not bl_number:
+        return None
+
+    summary = {
+        "gross_weight": None,
+        "tare_weight": None,
+        "net_weight": None,
+        "package_count": None,
+        "package_variance": None,
+        "net_weight_variance": None,
+    }
+    label_fields = {
+        "gross_weight": ("总毛重", "总毛重："),
+        "tare_weight": ("总皮重", "总皮重："),
+        "net_weight": ("总净重", "总净重："),
+        "package_count": ("总包数", "总包数："),
+        "package_variance": ("溢/短包数", "溢/短包数："),
+        "net_weight_variance": (
+            "净重盈亏", "净重盈（+）/亏（-）", "净重盈（+）/亏（-）：",
+        ),
+    }
+    for _sheet_name, data in sheets:
+        for field, labels in label_fields.items():
+            if summary[field] is None:
+                summary[field] = _row_number_after_label(data, labels)
+    for field in (
+        "gross_weight", "tare_weight", "net_weight", "package_count",
+        "package_variance", "net_weight_variance",
+    ):
+        if summary[field] is None:
+            summary[field] = _decimal_sum(
+                entry.get(field) for entry in containers
+            )
+
+    unit = "KG"
+    return {
+        "sheet_name": next(
+            (name for name, data in sheets if _pair_layout_containers(data)),
+            sheets[0][0],
+        ),
+        "bl_number": bl_number,
+        "weight_unit": unit,
+        "total_gross_weight": summary["gross_weight"],
+        "total_tare_weight": summary["tare_weight"],
+        "total_net_weight": summary["net_weight"],
+        "total_package_count": summary["package_count"],
+        "package_variance": summary["package_variance"],
+        "net_weight_variance": summary["net_weight_variance"],
+        "containers": containers,
+    }
+
+
+def analyze_warehouse_manifest(file_bytes):
+    try:
+        with pd.ExcelFile(BytesIO(file_bytes)) as workbook:
+            sheets = [
+                (
+                    sheet_name,
+                    pd.read_excel(
+                        workbook, sheet_name=sheet_name, header=None, dtype=object
+                    ),
+                )
+                for sheet_name in workbook.sheet_names
+            ]
+            standard_layout = _extract_standard_warehouse_layout(sheets)
+            if standard_layout is not None:
+                return standard_layout
+            candidates = []
+            for sheet_name, data in sheets:
+                for header_index, row in enumerate(
+                    data.iloc[:30].itertuples(index=False, name=None)
+                ):
+                    fields = {}
+                    for column_index, header in enumerate(row):
+                        field = _warehouse_field(header)
+                        if field is not None and field != "bl_number":
+                            fields.setdefault(field, column_index)
+                    required = {
+                        "container_number", "gross_weight", "tare_weight",
+                        "net_weight", "package_count",
+                    }
+                    if required <= fields.keys():
+                        candidates.append((len(fields), sheet_name, data, header_index, fields))
+            if not candidates:
+                return None
+            _score, sheet_name, data, header_index, fields = max(
+                candidates, key=lambda item: item[0]
+            )
+            bl_number = None
+            bl_columns = [
+                index
+                for index, header in enumerate(data.iloc[header_index])
+                if _warehouse_field(header) == "bl_number"
+            ]
+            total = {}
+            containers = []
+            for row in data.iloc[header_index + 1:].itertuples(index=False, name=None):
+                raw = {
+                    field: _warehouse_text(row[column_index])
+                    for field, column_index in fields.items()
+                    if column_index < len(row)
+                }
+                row_bl = next(
+                    (
+                        _warehouse_text(row[column_index])
+                        for column_index in bl_columns
+                        if column_index < len(row)
+                    ),
+                    "",
+                )
+                if row_bl:
+                    bl_number = bl_number or row_bl
+                label = normalize_warehouse_header(raw.get("container_number"))
+                values = {
+                    "container_number": raw.get("container_number", ""),
+                    **{
+                        field: _warehouse_number(raw.get(field))
+                        for field in (
+                            "gross_weight", "tare_weight", "net_weight",
+                            "package_count", "package_variance",
+                            "net_weight_variance",
+                        )
+                    },
+                }
+                if label in {
+                    normalize_warehouse_header(value)
+                    for value in WAREHOUSE_TOTAL_LABELS
+                }:
+                    total = {
+                        key: value for key, value in values.items()
+                        if key != "container_number" and value is not None
+                    }
+                    continue
+                if not values["container_number"]:
+                    continue
+                if values["gross_weight"] or values["net_weight"] or values["package_count"]:
+                    containers.append(values)
+            bl_number = bl_number or _find_bl_number(data)
+            for field in (
+                "gross_weight", "tare_weight", "net_weight", "package_count",
+                "package_variance", "net_weight_variance",
+            ):
+                if total.get(field) is None:
+                    total[field] = _decimal_sum(
+                        container.get(field) for container in containers
+                    )
+            unit = "KG"
+            header_text = " ".join(
+                _warehouse_text(data.iloc[header_index, column_index])
+                for column_index in fields.values()
+            )
+            if re.search(r"吨|MT|TON", header_text, re.IGNORECASE):
+                unit = "MT"
+            receipt = {
+                "sheet_name": sheet_name,
+                "bl_number": bl_number,
+                "weight_unit": unit,
+                "total_gross_weight": total.get("gross_weight"),
+                "total_tare_weight": total.get("tare_weight"),
+                "total_net_weight": total.get("net_weight"),
+                "total_package_count": total.get("package_count"),
+                "package_variance": total.get("package_variance"),
+                "net_weight_variance": total.get("net_weight_variance"),
+                "containers": containers,
+            }
+            if not bl_number or not containers:
+                return None
+            return receipt
+    except (
+        ImportError,
+        InvalidFileException,
+        OSError,
+        ValueError,
+        XLRDError,
+        zipfile.BadZipFile,
+    ) as error:
+        raise ExcelAnalysisError(str(error)) from error
+
+
 def normalize_cotton_quotation_header(value):
     if value is None or pd.isna(value):
         return ""
@@ -307,6 +720,25 @@ def summarize_sheet(data, locale="zh-CN"):
 
 def build_excel_analysis(file_bytes, locale="zh-CN"):
     try:
+        warehouse_manifest = analyze_warehouse_manifest(file_bytes)
+        if warehouse_manifest is not None:
+            receipt = warehouse_manifest
+            return {
+                "type": "excel",
+                "category": "warehouse_manifest",
+                "status": "recognized",
+                "fields": {"BL_NUMBER": receipt["bl_number"]},
+                "waybill": {
+                    "BL_NUMBER": receipt["bl_number"],
+                    "BL_NET_WEIGHT": receipt["total_net_weight"],
+                    "GROSS_WEIGHT": receipt["total_gross_weight"],
+                    "PACK_NUMBER": receipt["total_package_count"],
+                    "WEIGHT_UNIT": receipt["weight_unit"],
+                },
+                "warehouse_receipt": receipt,
+                "matched": True,
+                "text": extract_excel_text(file_bytes),
+            }
         sheets = []
         with pd.ExcelFile(BytesIO(file_bytes)) as workbook:
             if not workbook.sheet_names:

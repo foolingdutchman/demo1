@@ -107,13 +107,72 @@ async function initOrderDetailPage() {
 		wrapper.append(table);
 		container.append(wrapper);
 	}
-	async function loadTable(container, url, key, columns, emptyKey, invalidKey) {
+	function renderWarehouseReceipts(container, rows) {
+		const receipts = rows.filter((row) => row.warehouse_receipt);
+		for (const row of receipts) {
+			const receipt = row.warehouse_receipt;
+			const section = document.createElement("section");
+			section.className = "warehouse-receipt";
+			const heading = document.createElement("h3");
+			heading.textContent = `${row.BL_NUMBER} · ${App.t("warehouse_receipt.title")}`;
+			section.append(heading);
+			const summary = document.createElement("div");
+			summary.className = "warehouse-receipt-summary";
+			const totals = [
+				["total_gross_weight", "warehouse_receipt.total_gross_weight"],
+				["total_tare_weight", "warehouse_receipt.total_tare_weight"],
+				["total_net_weight", "warehouse_receipt.total_net_weight"],
+				["total_package_count", "warehouse_receipt.total_package_count"],
+				["package_variance", "warehouse_receipt.package_variance"],
+				["net_weight_variance", "warehouse_receipt.net_weight_variance"],
+			];
+			for (const [field, label] of totals) {
+				const item = document.createElement("span");
+				item.textContent = `${App.t(label)}: ${receipt[field] ?? "—"}`;
+				summary.append(item);
+			}
+			section.append(summary);
+			const table = document.createElement("table");
+			const thead = document.createElement("thead");
+			const head = document.createElement("tr");
+			const columns = [
+				["container_number", "warehouse_receipt.container_number"],
+				["gross_weight", "warehouse_receipt.gross_weight"],
+				["tare_weight", "warehouse_receipt.tare_weight"],
+				["net_weight", "warehouse_receipt.net_weight"],
+				["package_count", "warehouse_receipt.package_count"],
+				["package_variance", "warehouse_receipt.package_variance"],
+				["net_weight_variance", "warehouse_receipt.net_weight_variance"],
+			];
+			for (const [, label] of columns) {
+				const th = document.createElement("th");
+				th.textContent = App.t(label);
+				head.append(th);
+			}
+			thead.append(head);
+			const tbody = document.createElement("tbody");
+			for (const entry of receipt.containers || []) {
+				const tr = document.createElement("tr");
+				for (const [field] of columns) {
+					const td = document.createElement("td");
+					td.textContent = entry[field] ?? "—";
+					tr.append(td);
+				}
+				tbody.append(tr);
+			}
+			table.append(thead, tbody);
+			section.append(table);
+			container.append(section);
+		}
+	}
+	async function loadTable(container, url, key, columns, emptyKey, invalidKey, afterRender = null) {
 		container.replaceChildren();
 		container.textContent = App.t("order.table_loading");
 		try {
 			const data = await App.api(url);
 			if (!data || !Array.isArray(data[key])) throw new Error(App.t(invalidKey));
 			renderTable(container, data[key], columns, emptyKey);
+			if (afterRender) afterRender(container, data[key]);
 		} catch (error) {
 			container.textContent = App.t("order.table_failed", { error: error.message });
 			if (error.status === 401) handleUnauthorized(error, next);
@@ -132,7 +191,18 @@ async function initOrderDetailPage() {
 			["PORT_OF_LOADING", "waybill.port_of_loading"], ["PORT_OF_DISCHARGE", "waybill.port_of_discharge"],
 			["COUNTRY_OF_ORIGIN", "waybill.country_of_origin"], ["ISSUE_DATE", "waybill.issue_date"],
 			["CONSIGNEE", "waybill.consignee"],
-		].map(([name, label]) => [label, (row) => row[name]]);
+			["warehouse_receipt.total_gross_weight", "warehouse_receipt.total_gross_weight"],
+			["warehouse_receipt.total_tare_weight", "warehouse_receipt.total_tare_weight"],
+			["warehouse_receipt.total_net_weight", "warehouse_receipt.total_net_weight"],
+			["warehouse_receipt.total_package_count", "warehouse_receipt.total_package_count"],
+			["warehouse_receipt.package_variance", "warehouse_receipt.package_variance"],
+			["warehouse_receipt.net_weight_variance", "warehouse_receipt.net_weight_variance"],
+		].map(([name, label]) => [
+			label,
+			(row) => name.startsWith("warehouse_receipt.")
+				? row.warehouse_receipt?.[name.slice("warehouse_receipt.".length)]
+				: row[name],
+		]);
 		const saleColumns = [
 			["sale.number", (row) => row.id],
 			["sale.seller", (row) => row.seller_name],
@@ -149,7 +219,7 @@ async function initOrderDetailPage() {
 				`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", ")],
 		];
 		return Promise.all([
-			loadTable(waybillTable, `/api/orders/${id}/documents`, "waybills", waybillColumns, "waybill.list_empty", "waybill.list_invalid"),
+			loadTable(waybillTable, `/api/orders/${id}/documents`, "waybills", waybillColumns, "waybill.list_empty", "waybill.list_invalid", renderWarehouseReceipts),
 			loadTable(salesTable, `/api/orders/${id}/sales`, "sales", saleColumns, "sale.empty", "sale.list_invalid"),
 		]);
 	}
