@@ -148,6 +148,7 @@ def list_sales(user_id, order_id=None):
             f"""SELECT id, order_id, buyer_id, seller_id, buyer_name, buyer_address, seller_name, seller_address,
                       product, currency, price_unit, unit_price, quantity, quantity_unit,
                       price_currency, total_amount, delivery_date, created_at
+                      , (SELECT short_name FROM suppliers WHERE suppliers.id = buyer_id) AS buyer_short_name
                FROM sales WHERE {where} ORDER BY id DESC""",
             parameters,
         ).fetchall()

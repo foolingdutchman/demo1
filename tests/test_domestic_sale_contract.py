@@ -79,14 +79,38 @@ class DomesticSaleContractTests(unittest.TestCase):
         self.assertIn("Purity: 98", text)
         self.assertNotIn("SUDANESE COTTON SALES CONTRACT", text)
 
+    def test_cotton_sale_falls_back_to_average_strength(self):
+        text = domestic_sale_contract.render_sale_contract_text(
+            self.sale(),
+            self.order(strength_min=None, strength_average=27),
+        )
+
+        self.assertIn("Strength:27 GPT MIN.", text)
+
+    def test_contract_number_uses_product_buyer_and_date(self):
+        context = domestic_sale_contract.build_sale_contract_context(
+            self.sale(buyer_short_name="程驰"),
+            self.order(),
+        )
+
+        self.assertEqual(context["contract_no"], "SC-COT-CC-20261204")
+
     def test_pdf_is_downloadable_and_contains_template_text(self):
-        pdf = domestic_sale_contract.build_sale_contract_pdf(self.sale(), self.order())
+        pdf = domestic_sale_contract.build_sale_contract_pdf(
+            self.sale(),
+            self.order(),
+            {
+                "company_name_zh": "卖方有限公司",
+                "company_address_zh": "卖方中文地址",
+            },
+        )
         text = " ".join(
             page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf)).pages
         )
 
         self.assertIn("SUDANESE COTTON SALES CONTRACT", text)
         self.assertIn("Seller Ltd", text)
+        self.assertIn("卖方中文地址", text)
         self.assertIn("BL-1", text)
 
 

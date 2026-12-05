@@ -836,7 +836,7 @@ class ApiIntegrationTests(unittest.TestCase):
             for page in PdfReader(io.BytesIO(contract_pdf)).pages
         )
         self.assertIn("SALES CONTRACT", contract_text)
-        self.assertIn(f"PC-{order_id:06d}", contract_text)
+        self.assertRegex(contract_text, r"PC-COT-TES-\d{8}")
         self.assertIn("Test Cotton Export Company", contract_text)
         self.assertIn("Khartoum, Sudan", contract_text)
         self.assertIn("Buyer Company Ltd.", contract_text)
@@ -2285,8 +2285,8 @@ DATE: 11/5/2026
         self.assertEqual(len(invoices), 2)
         self.assertTrue(all(d["id"] in data["waybills"][0]["related_document_ids"] for d in invoices))
         for invoice, expected_party, expected_contract in (
-            (next(d for d in invoices if "supplier-intermediary" in d["filename"]), "Seller Ltd", "PC-000001-A"),
-            (next(d for d in invoices if "intermediary-user" in d["filename"]), "Middle Ltd", "PC-000001-B"),
+            (next(d for d in invoices if "supplier-intermediary" in d["filename"]), "Seller Ltd", "PC-COT-SUP-"),
+            (next(d for d in invoices if "intermediary-user" in d["filename"]), "Middle Ltd", "PC-COT-MID-"),
         ):
             response = self.request(f"/api/orders/1/related-documents/{invoice['id']}/content")
             self.assertEqual(response.headers.get_content_type(), "application/pdf")
@@ -2352,8 +2352,8 @@ DATE: 11/5/2026
         self.assertEqual(len(documents), 2)
         self.assertTrue(all(doc["id"] in details["waybills"][0]["related_document_ids"] for doc in documents))
         for document, party, contract in (
-            (next(doc for doc in documents if "supplier-intermediary" in doc["filename"]), "Seller Ltd", "PC-000001-A"),
-            (next(doc for doc in documents if "intermediary-user" in doc["filename"]), "Middle Ltd", "PC-000001-B"),
+            (next(doc for doc in documents if "supplier-intermediary" in doc["filename"]), "Seller Ltd", "PC-COT-SEL-"),
+            (next(doc for doc in documents if "intermediary-user" in doc["filename"]), "Middle Ltd", "PC-COT-MID-"),
         ):
             response = self.request(f"/api/orders/1/related-documents/{document['id']}/content")
             self.assertEqual(response.headers.get_content_type(), "application/pdf")

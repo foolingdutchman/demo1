@@ -9,6 +9,8 @@ from reportlab.platypus import KeepTogether, SimpleDocTemplate, Spacer, Table, T
 from contract_maker.purchase_contract import (
     DOCUMENT_FONT,
     _DocumentParagraph,
+    _contract_abbreviation,
+    _contract_date_code,
     _contract_styles,
     _paragraph,
     BORDER,
@@ -175,7 +177,11 @@ def build_sale_contract_context(sale, order, profile=None):
     seller_name = _text(sale.get("seller_name"))
     seller_address = _text(sale.get("seller_address"))
     return {
-        "contract_no": f"SC-{int(sale['id']):06d}",
+        "contract_no": (
+            f"SC-{_contract_abbreviation(product_type)}-"
+            f"{_contract_abbreviation(sale.get('buyer_short_name') or sale.get('buyer_name'))}-"
+            f"{_contract_date_code(sale.get('created_at'))}"
+        ),
         "date": _text(sale.get("created_at"))[:10],
         "contract_date": _text(sale.get("created_at"))[:10],
         "seller_name": seller_name,
@@ -195,8 +201,15 @@ def build_sale_contract_context(sale, order, profile=None):
         if order.get("length_mm") not in (None, "") else "—",
         "mic": _number(order.get("micronaire"), 2)
         if order.get("micronaire") not in (None, "") else "—",
-        "strength": _number(order.get("strength_min"), 2)
-        if order.get("strength_min") not in (None, "") else "—",
+        "strength": _number(
+            order.get("strength_min")
+            if order.get("strength_min") not in (None, "")
+            else order.get("strength_average"),
+            2,
+        )
+        if order.get("strength_min") not in (None, "")
+        or order.get("strength_average") not in (None, "")
+        else "—",
         "purity": _number(order.get("purity_percent"), 2)
         if order.get("purity_percent") not in (None, "") else "—",
         "oil_content": _number(order.get("oil_percent"), 2)
@@ -267,6 +280,16 @@ def _sales_page_decorator(contract_no):
     return decorate
 
 
+def _bilingual_paragraph(primary, localized, styles):
+    if localized and localized != primary:
+        return _DocumentParagraph(
+            f"{escape(primary).replace(chr(10), '<br/>')}"
+            f"<br/>{escape(localized).replace(chr(10), '<br/>')}",
+            styles,
+        )
+    return _paragraph(primary, styles)
+
+
 def _sale_contract_flowables(text, styles, context):
     lines = text.splitlines()
     flowables = [_paragraph(lines[0], styles["title"])]
@@ -303,7 +326,11 @@ def _sale_contract_flowables(text, styles, context):
         ],
         [
             _paragraph("ADD. / 地址", styles["party_label"]),
-            _paragraph(context["seller_address"], styles["party_value"]),
+            _bilingual_paragraph(
+                context["seller_address"],
+                context["seller_address_chinese"],
+                styles["party_value"],
+            ),
         ],
         [
             _paragraph("BUYER / 买方", styles["party_label"]),
@@ -311,7 +338,11 @@ def _sale_contract_flowables(text, styles, context):
         ],
         [
             _paragraph("ADD. / 地址", styles["party_label"]),
-            _paragraph(context["buyer_address"], styles["party_value"]),
+            _bilingual_paragraph(
+                context["buyer_address"],
+                context["buyer_address_chinese"],
+                styles["party_value"],
+            ),
         ],
     ], colWidths=[82, 312])
     parties.setStyle(TableStyle([

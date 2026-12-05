@@ -61,6 +61,21 @@ class PurchaseContractTests(unittest.TestCase):
         contract = purchase_contract.render_contract_text(order, "buyer")
         self.assertIn("Packing:\tIn BALES", contract)
 
+    def test_contract_number_uses_product_supplier_and_date(self):
+        order = {
+            "id": 1,
+            "created_at": "2026-11-27 10:00:00",
+            "quantity_tons": 10,
+            "supplier_price_usd_per_ton": 1000,
+            "source_quotation_product": "cotton",
+            "supplier_short_name": "TUHAMA",
+            "supplier_company_name": "TUHAMA TRADING L.L.C",
+        }
+
+        context = purchase_contract.build_contract_context(order, "buyer")
+
+        self.assertEqual(context["contract_no"], "PC-COT-TUH-20261127")
+
     def test_contract_pdf_renders_bold_and_signature(self):
         order = {
             "id": 1, "quantity_tons": 10, "supplier_price_usd_per_ton": 1000,

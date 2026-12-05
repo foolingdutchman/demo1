@@ -11,9 +11,12 @@ import contract_maker.import_invoice as import_invoice
 class ImportPackingListTests(unittest.TestCase):
     def setUp(self):
         self.order = {
-            "id": 42, "quantity_tons": 200, "supplier_price_usd_per_ton": 1150,
+            "id": 42, "created_at": "2026-11-05 10:00:00",
+            "quantity_tons": 200, "supplier_price_usd_per_ton": 1150,
             "supplier_quote_basis": "CIF", "source_quotation_product": "cotton",
+            "supplier_short_name": "Seller",
             "supplier_company_name": "Seller Ltd", "supplier_address": "Seller address",
+            "intermediary_short_name": "Middle",
             "intermediary_company_name": "Middle Ltd", "intermediary_address": "Middle address",
         }
         self.waybill = {
@@ -40,7 +43,7 @@ class ImportPackingListTests(unittest.TestCase):
         ])
         text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf)).pages)
         for expected in (
-            "Packing List", "PC-000042", "11/5/2026", "INV/42", "Seller Ltd", "Buyer Ltd",
+            "Packing List", "PC-COT-SEL-20261105", "11/5/2026", "INV/42", "Seller Ltd", "Buyer Ltd",
             "COTTON", "QINGDAO", "PORT SUDAN", "SHIP 01", "BL/42", "BALES", "500", "100250", "110500",
         ):
             self.assertIn(expected, text)

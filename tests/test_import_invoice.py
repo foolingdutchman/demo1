@@ -11,9 +11,12 @@ from reportlab.lib.styles import ParagraphStyle
 class ImportInvoiceTests(unittest.TestCase):
     def setUp(self):
         self.order = {
-            "id": 42, "quantity_tons": 200, "supplier_price_usd_per_ton": 1150,
+            "id": 42, "created_at": "2026-11-05 10:00:00",
+            "quantity_tons": 200, "supplier_price_usd_per_ton": 1150,
             "supplier_quote_basis": "CIF", "source_quotation_product": "cotton",
+            "supplier_short_name": "Seller",
             "supplier_company_name": "Seller Ltd", "supplier_address": "Seller address",
+            "intermediary_short_name": "Middle",
             "intermediary_company_name": "Middle Ltd", "intermediary_address": "Middle address",
         }
         self.waybill = {
@@ -69,16 +72,16 @@ class ImportInvoiceTests(unittest.TestCase):
         self.assertNotIn("USC/LB", text)
 
     def test_intermediary_parties_and_missing_weight(self):
-        for role, seller, buyer, suffix in (
-            ("supplier_intermediary", "Seller Ltd", "Middle Ltd", "-A"),
-            ("intermediary_user", "Middle Ltd", "Buyer Ltd", "-B"),
+        for role, seller, buyer, contract_no in (
+            ("supplier_intermediary", "Seller Ltd", "Middle Ltd", "PC-COT-SEL-20261105"),
+            ("intermediary_user", "Middle Ltd", "Buyer Ltd", "PC-COT-MID-20261105"),
         ):
             context = import_invoice.build_invoice_context(
                 self.order, {**self.waybill, "BL_NET_WEIGHT": "2.5", "WEIGHT_UNIT": "MT"},
                 "buyer", self.profile, role,
             )
             self.assertEqual((context["seller"], context["buyer"]), (seller, buyer))
-            self.assertTrue(context["contract_no"].endswith(suffix))
+            self.assertEqual(context["contract_no"], contract_no)
             self.assertEqual(context["total_amount"], "2,875.00")
         for change in (
             {"WEIGHT_UNIT": ""}, {"WEIGHT_UNIT": "LB"}, {"BL_NET_WEIGHT": ""},

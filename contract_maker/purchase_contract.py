@@ -1,9 +1,11 @@
 from decimal import Decimal, InvalidOperation
+from datetime import date
 from html import escape
 from io import BytesIO
 from pathlib import Path
 import re
 
+from pypinyin import Style, lazy_pinyin
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
 from reportlab.lib.pagesizes import A4
@@ -115,6 +117,27 @@ def _number(value, places=2, default="—"):
     return rendered or "0"
 
 
+def _contract_abbreviation(value):
+    text = str(value or "").strip()
+    chinese = "".join(character for character in text if "\u4e00" <= character <= "\u9fff")
+    if chinese:
+        letters = "".join(
+            lazy_pinyin(chinese, style=Style.FIRST_LETTER, errors="ignore")
+        )
+    else:
+        letters = re.sub(r"[^A-Za-z]", "", text)
+    abbreviation = letters.upper()[:3]
+    return abbreviation or "UNK"
+
+
+def _contract_date_code(value):
+    text = str(value or "").strip()
+    matched = re.match(r"^(\d{4})-(\d{2})-(\d{2})", text)
+    if matched:
+        return "".join(matched.groups())
+    return date.today().isoformat().replace("-", "")
+
+
 def build_contract_context(order, username, profile=None, party_role="direct"):
     profile = profile or {}
     quantity = _decimal(order.get("quantity_tons"))
@@ -143,21 +166,25 @@ def build_contract_context(order, username, profile=None, party_role="direct"):
         seller_address = order.get("supplier_address")
         buyer = order.get("intermediary_company_name")
         buyer_address = order.get("intermediary_address")
-        number_suffix = "-A"
+        supplier_reference = order.get("supplier_short_name") or seller
     elif party_role == "intermediary_user":
         seller = order.get("intermediary_company_name")
         seller_address = order.get("intermediary_address")
         buyer = user_company
         buyer_address = user_address
-        number_suffix = "-B"
+        supplier_reference = order.get("intermediary_short_name") or seller
     else:
         seller = order.get("supplier_company_name") or order.get("processor") or order.get("origin")
         seller_address = order.get("supplier_address")
         buyer = user_company
         buyer_address = user_address
-        number_suffix = ""
+        supplier_reference = order.get("supplier_short_name") or seller
     return {
-        "contract_no": f"PC-{int(order['id']):06d}{number_suffix}",
+        "contract_no": (
+            f"PC-{_contract_abbreviation(product_type)}-"
+            f"{_contract_abbreviation(supplier_reference)}-"
+            f"{_contract_date_code(created_at or quotation_date)}"
+        ),
         "date": created_at[:10] or quotation_date,
         "seller": _text(seller),
         "seller_address": _text(seller_address),
