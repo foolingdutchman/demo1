@@ -2,8 +2,10 @@ import io
 import unittest
 
 from pypdf import PdfReader
+from pypdf.generic import ContentStream
 
 from contract_maker import domestic_sale_contract
+import sale_invoice
 
 
 class DomesticSaleContractTests(unittest.TestCase):
@@ -138,6 +140,71 @@ class DomesticSaleContractTests(unittest.TestCase):
         self.assertIn("Seller Ltd", text)
         self.assertIn("卖方中文地址", text)
         self.assertIn("BL-1", text)
+
+    def test_sales_documents_use_full_receipt_and_adapt_non_cotton(self):
+        sale = self.sale(
+            product="sesame", currency="USD", price_currency="USC", price_unit="LB",
+            unit_price="100", price_term=None, delivery_place=None, delivery_place_zh=None,
+            buyer_short_name="BUY",
+        )
+        order = self.order(source_quotation_product="sesame", product="Sesame", package_unit="BAGS")
+        waybill = {
+            "BL_NUMBER": "BL-1", "BL_NET_WEIGHT": "1", "WEIGHT_UNIT": "MT", "PACK_UNIT": "BAGS",
+            "PORT_OF_LOADING": "Port A", "PORT_OF_DISCHARGE": "Port B", "VESSEL": "Ship",
+            "VOYAGE_NUMBER": "Ship Voyage",
+        }
+        receipt = {
+            "weight_unit": "KG", "total_net_weight": "500", "total_gross_weight": "520",
+            "total_package_count": "20", "containers": [
+                {"container_number": "AAA", "net_weight": "300", "gross_weight": "312", "package_count": "12"},
+                {"container_number": "BBB", "net_weight": "200", "gross_weight": "208", "package_count": "8"},
+            ],
+        }
+        selected = [{"container_number": "AAA"}, {"container_number": "BBB"}]
+        invoice, packing, weight, amount, currency = sale_invoice._render_documents(
+            sale, order, waybill, receipt, selected, "INV-TEST-001", "2026-12-06"
+        )
+        self.assertEqual((weight, amount, currency), ("500", "1102.31", "USD"))
+        invoice_text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(invoice)).pages)
+        packing_text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(packing)).pages)
+        self.assertIn("sesame", invoice_text)
+        self.assertNotIn("AFRICAN RAW COTTON", invoice_text)
+        self.assertNotIn("STAPLE:", invoice_text)
+        self.assertIn("1,102.31", invoice_text)
+        self.assertIn("BL-1", packing_text)
+        self.assertIn("1000", packing_text)
+        self.assertEqual(packing_text.count("Ship Voyage"), 1)
+        self.assertNotIn("Ship Ship", packing_text)
+        self.assertNotIn("AAA", packing_text)
+        receipt["containers"].append({
+            "container_number": "CCC", "net_weight": "100", "gross_weight": "105", "package_count": "5",
+        })
+        invoice, packing, weight, amount, _ = sale_invoice._render_documents(
+            sale, order, waybill, receipt, selected, "INV-TEST-002", "2026-12-06"
+        )
+        self.assertEqual((weight, amount), ("500", "1102.31"))
+        invoice_reader = PdfReader(io.BytesIO(invoice))
+        invoice_text = " ".join(page.extract_text() or "" for page in invoice_reader.pages)
+        packing_text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(packing)).pages)
+        self.assertIn("666.667", invoice_text)
+        self.assertIn("666.667", packing_text)
+        self.assertIn("TOTAL", packing_text)
+        self.assertIn("AAA", packing_text)
+        self.assertIn("BBB", packing_text)
+        self.assertNotIn("CCC", packing_text)
+        positions = {}
+        def capture(text, cm, tm, _font, _size):
+            stripped = text.strip()
+            if stripped:
+                positions[stripped] = (cm[4] + tm[4], cm[5] + tm[5])
+        invoice_reader.pages[0].extract_text(visitor_text=capture)
+        self.assertAlmostEqual(positions["PRICE(USC/LB)"][0], positions["100"][0])
+        self.assertAlmostEqual(positions["NET WEIGHT(KGS)"][0], positions["666.667"][0])
+        self.assertAlmostEqual(positions["TOTAL AMOUNT(USD)"][0], positions["1,469.75"][0])
+        self.assertAlmostEqual(positions["100"][1], positions["666.667"][1])
+        self.assertAlmostEqual(positions["100"][1], positions["1,469.75"][1])
+        operations = ContentStream(invoice_reader.pages[0].get_contents(), invoice_reader).operations
+        self.assertFalse(any(operator in {b"l", b"re"} for _, operator in operations))
 
 
 if __name__ == "__main__":

@@ -89,6 +89,7 @@ function appendWarehouseReceipt(container, receipt, waybill, orderId, onSaved, n
 	table.append(thead, tbody);
 	section.append(table);
 	setupTransferSelection(transferActions, table, waybill, orderId, onSaved, next);
+	setupTransferSelection(transferActions, table, waybill, orderId, onSaved, next, "sale_invoice");
 	container.append(section);
 }
 
@@ -794,6 +795,7 @@ async function initOrderDocumentsPage() {
 			data.sales || [],
 		);
 		renderTransferRecords(document.getElementById("order-transfer-list"), data.goods_transfers || [], id, next, refreshTransferData);
+		renderSaleInvoiceRecords(document.getElementById("order-invoice-list"), data.sale_invoices || [], id, next, refreshTransferData);
 		if ((data.related_documents || []).some(
 			(file) => file.analysis_status === "pending",
 		)) {

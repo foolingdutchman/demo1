@@ -56,22 +56,22 @@ test("warehouse transfer selection submits available containers and refreshes", 
 	vm.runInContext("appendWarehouseReceipt(wrapper, waybill.warehouse_receipt, waybill, 5, refresh, 'next')", context);
 	const section = wrapper.children[0];
 	const [start, button] = section.children[1].children;
-	const headerCell = section.children[3].children[0].children[0].children.at(-1);
+	const headerCell = section.children[3].children[0].children[0].children.at(-2);
 	const rows = section.children[3].children[1].children;
 	assert.equal(headerCell.hidden, true);
-	assert.equal(rows[0].children.at(-1).hidden, true);
+	assert.equal(rows[0].children.at(-2).hidden, true);
 	start.events.click();
 	assert.equal(headerCell.hidden, false);
-	assert.equal(rows[1].children.at(-1).hidden, false);
-	assert.equal(rows[0].children.at(-1).children[0].disabled, true);
+	assert.equal(rows[1].children.at(-2).hidden, false);
+	assert.equal(rows[0].children.at(-2).children[0].disabled, true);
 	assert.equal(button.disabled, true);
-	rows[1].children.at(-1).children[0].checked = true;
-	rows[1].children.at(-1).children[0].events.change();
+	rows[1].children.at(-2).children[0].checked = true;
+	rows[1].children.at(-2).children[0].events.change();
 	assert.equal(headerCell.children[0].indeterminate, true);
 	headerCell.children[0].checked = true;
 	headerCell.children[0].events.change();
-	assert.equal(rows[0].children.at(-1).children[0].checked, undefined);
-	assert.equal(rows[2].children.at(-1).children[0].checked, true);
+	assert.equal(rows[0].children.at(-2).children[0].checked, undefined);
+	assert.equal(rows[2].children.at(-2).children[0].checked, true);
 	await button.events.click();
 	assert.equal(button.disabled, true);
 	const overlay = document.body.children[0];
@@ -98,10 +98,10 @@ test("warehouse transfer selection submits available containers and refreshes", 
 	const wholeSection = wrapper2.children[0];
 	const [wholeStart, wholeButton] = wholeSection.children[1].children;
 	wholeStart.events.click();
-	const all = wholeSection.children[3].children[0].children[0].children.at(-1).children[0];
+	const all = wholeSection.children[3].children[0].children[0].children.at(-2).children[0];
 	all.checked = true;
 	all.events.change();
-	assert.equal(wholeSection.children[3].children[1].children.every((row) => row.children.at(-1).children[0].checked), true);
+	assert.equal(wholeSection.children[3].children[1].children.every((row) => row.children.at(-2).children[0].checked), true);
 	await wholeButton.events.click();
 	const wholeOverlay = document.body.children.at(-1);
 	const wholeForm = wholeOverlay.children[0].children[2];
@@ -111,6 +111,65 @@ test("warehouse transfer selection submits available containers and refreshes", 
 		[{ container_number: "AAA" }, { container_number: "BBB" }, { container_number: "CCC" }]);
 	assert.equal(wholeOverlay.removed, true);
 	assert.match(notice, /transfer\.saved transfer\.refresh_failed offline/);
+});
+
+test("sales invoice selection ignores outbound status but excludes invoiced containers", async () => {
+	const document = { body: element(), addEventListener() {}, createElement: element };
+	const calls = [];
+	const downloads = [];
+	let refreshes = 0;
+	const context = vm.createContext({
+		document, window: { document, location: {} },
+		App: {
+			t(key) { return key; }, setNotice() {},
+			async download(url) { downloads.push(url); },
+			async api(url, options = {}) {
+				calls.push({ url, options });
+				return options.method ? {} : { sales: [
+					{ id: 8, buyer_name: "Buyer", waybills: [{ bl_number: "BL-1", quantity: "1", quantity_unit: "KG" }] },
+				] };
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext(docs, context);
+	context.wrapper = element();
+	context.waybill = {
+		BL_NUMBER: "BL-1", outbound_containers: ["AAA"], invoiced_containers: ["BBB"],
+		warehouse_receipt: { containers: [{ container_number: "AAA" }, { container_number: "BBB" }] },
+	};
+	context.refresh = async () => { refreshes++; };
+	vm.runInContext("appendWarehouseReceipt(wrapper, waybill.warehouse_receipt, waybill, 5, refresh, 'next')", context);
+	const section = context.wrapper.children[0];
+	const actions = section.children[1].children;
+	actions[3].events.click();
+	assert.equal(actions[0].hidden, true);
+	const table = section.children[3];
+	const rows = table.children[1].children;
+	assert.equal(rows[0].children.at(-1).children[0].disabled, false);
+	assert.equal(rows[1].children.at(-1).children[0].disabled, true);
+	const all = table.children[0].children[0].children.at(-1).children[0];
+	all.checked = true;
+	all.events.change();
+	await actions[4].events.click();
+	const form = document.body.children[0].children[0].children[2];
+	form.children[0].children[1].value = "8";
+	await form.events.submit({ preventDefault() {} });
+	assert.equal(calls[1].url, "/api/orders/5/waybills/BL-1/sale-invoices");
+	assert.deepEqual(JSON.parse(calls[1].options.body), {
+		sale_id: "8", containers: [{ container_number: "AAA" }],
+	});
+	assert.equal(refreshes, 1);
+	context.list = element();
+	context.records = [{
+		id: 3, created_at: "today", invoice_no: "INV-1", BL_NUMBER: "BL-1", containers: ["AAA"],
+		sale_id: 8, buyer_name: "Buyer", payable_weight_kg: "300", payable_amount: "600.00", currency: "CNY",
+	}];
+	vm.runInContext("renderSaleInvoiceRecords(list, records, 5, 'next')", context);
+	const buttons = context.list.children[0].children[1].children[0].children[8].children;
+	await buttons[0].events.click();
+	await buttons[1].events.click();
+	assert.deepEqual(downloads, ["/api/orders/5/sale-invoices/3/invoice", "/api/orders/5/sale-invoices/3/packing-list"]);
 });
 
 test("transfer record deletion reports request and refresh failures distinctly", async () => {
@@ -147,6 +206,58 @@ test("transfer record deletion reports request and refresh failures distinctly",
 	assert.equal(notice, "transfer.deleted transfer.refresh_failed offline");
 });
 
+test("invoice deletion confirms and distinguishes request and refresh failures", async () => {
+	const document = { addEventListener() {}, createElement: element };
+	const container = element();
+	const record = {
+		id: 77, created_at: "today", invoice_no: "INV-77", BL_NUMBER: "BL-1",
+		containers: ["BOX"], sale_id: 8, buyer_name: "Buyer", payable_weight_kg: "300",
+		payable_amount: "600.00", currency: "CNY",
+	};
+	let confirmed = false;
+	let failDelete = true;
+	let failRefresh = true;
+	let notice = "";
+	let refreshes = 0;
+	const requests = [];
+	const context = vm.createContext({
+		document, container, record, window: { document, location: {} },
+		App: {
+			t(key) { return key; },
+			async confirm() { return confirmed; },
+			setNotice(message) { notice = message; },
+			async api(url, options) {
+				requests.push({ url, options });
+				if (failDelete) throw new Error("delete failed");
+			},
+		},
+		refresh() { refreshes++; if (failRefresh) throw new Error("offline"); },
+	});
+	vm.runInContext(app, context);
+	vm.runInContext("renderSaleInvoiceRecords(container, [record], 5, 'next', refresh)", context);
+	const remove = container.children[0].children[1].children[0].children[8].children[2];
+	await remove.events.click();
+	assert.equal(requests.length, 0);
+	assert.equal(remove.disabled, false);
+	confirmed = true;
+	await remove.events.click();
+	assert.equal(notice, "delete failed");
+	assert.equal(remove.disabled, false);
+	assert.equal(refreshes, 0);
+	failDelete = false;
+	await remove.events.click();
+	assert.equal(requests.at(-1).url, "/api/orders/5/sale-invoices/77");
+	assert.equal(requests.at(-1).options.method, "DELETE");
+	assert.equal(refreshes, 1);
+	assert.equal(notice, "sale_invoice.deleted transfer.refresh_failed offline");
+	failRefresh = false;
+	vm.runInContext("renderSaleInvoiceRecords(container, [record], 5, 'next', refresh)", context);
+	const retryRemove = container.children[0].children[1].children[0].children[8].children[2];
+	await retryRemove.events.click();
+	assert.equal(refreshes, 2);
+	assert.equal(notice, "sale_invoice.deleted");
+});
+
 test("waybill detail table scrolls horizontally instead of wrapping fields", () => {
 	assert.match(
 		page,
@@ -157,7 +268,7 @@ test("waybill detail table scrolls horizontally instead of wrapping fields", () 
 		page,
 		/\.waybill-table th, \.waybill-table td \{[^}]*white-space: nowrap;/,
 	);
-	assert.match(page, /order_docs\.js\?v=20261206-transfer-delete/);
+	assert.match(page, /order_docs\.js\?v=20261206-invoice-delete/);
 });
 
 test("warehouse receipt details are hidden only in related documents", async () => {

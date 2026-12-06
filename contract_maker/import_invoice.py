@@ -99,7 +99,7 @@ def build_invoice_pdf(order, waybill, username, profile, party_role="direct"):
     return build_document_pdf(text, "Commercial Invoice")
 
 
-def build_document_pdf(text, document_title):
+def build_document_pdf(text, document_title, *, table_borders=True):
     font = purchase_contract.DOCUMENT_FONT
     body = ParagraphStyle("InvoiceBody", fontName=font, fontSize=9, leading=13)
     title = ParagraphStyle("InvoiceTitle", parent=body, fontSize=18, leading=24, alignment=TA_CENTER)
@@ -111,7 +111,7 @@ def build_document_pdf(text, document_title):
     def make_table(rows, repeat_rows=0):
         table = Table(rows, colWidths=[155, 110, 100, 146], repeatRows=repeat_rows)
         table.setStyle(TableStyle([
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.black),
+            *([("GRID", (0, 0), (-1, -1), 0.5, colors.black)] if table_borders else []),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("TOPPADDING", (0, 0), (-1, -1), 6),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 6),

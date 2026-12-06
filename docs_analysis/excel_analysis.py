@@ -747,10 +747,6 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
                 "fields": {"BL_NUMBER": receipt["bl_number"]},
                 "waybill": {
                     "BL_NUMBER": receipt["bl_number"],
-                    "BL_NET_WEIGHT": receipt["total_net_weight"],
-                    "GROSS_WEIGHT": receipt["total_gross_weight"],
-                    "PACK_NUMBER": receipt["total_package_count"],
-                    "WEIGHT_UNIT": receipt["weight_unit"],
                 },
                 "warehouse_receipt": receipt,
                 "matched": True,

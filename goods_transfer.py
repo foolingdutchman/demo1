@@ -63,6 +63,7 @@ def _render_pdf(values):
         if "goods_transfer_notice" not in workbook:
             raise TransferTemplateError("Goods transfer template is unavailable")
         sheet = workbook["goods_transfer_notice"]
+        last_row = max(24, sheet.max_row)
         replacements = {
             "{date}": values["date"],
             "{custodian}": values["custodian"],
@@ -76,8 +77,10 @@ def _render_pdf(values):
             "{date+7 days}": values["storage_end"],
             "{seller_chinese}": values["seller"],
         }
+        required = set(replacements)
+        replacements["{product_chinese}"] = values["product"]
         found = set()
-        for row in sheet.iter_rows(min_row=1, max_row=24, min_col=1, max_col=6):
+        for row in sheet.iter_rows(min_row=1, max_row=last_row, min_col=1, max_col=6):
             for cell in row:
                 if not isinstance(cell.value, str):
                     continue
@@ -91,11 +94,11 @@ def _render_pdf(values):
                 if re.search(r"\{[^{}]+\}", text):
                     raise TransferTemplateError("Unknown placeholder in goods transfer template")
                 cell.value = text
-        if found != replacements.keys():
+        if not required.issubset(found):
             raise TransferTemplateError("Incomplete goods transfer template")
 
         widths = [(sheet.column_dimensions[chr(65 + i)].width or 13) * 7 for i in range(6)]
-        heights = [sheet.row_dimensions[i].height or 15 for i in range(1, 25)]
+        heights = [sheet.row_dimensions[i].height or 15 for i in range(1, last_row + 1)]
         page_width, page_height = A4
         content_margin = PRINT_MARGIN + 1
         scale = min(
@@ -120,14 +123,14 @@ def _render_pdf(values):
                     cell.value = entry[key] if entry else None
                     if index:
                         cell.alignment = copy(sheet.cell(11, column).alignment)
-            for row in sheet.iter_rows(min_row=1, max_row=24, min_col=1, max_col=6):
+            for row in sheet.iter_rows(min_row=1, max_row=last_row, min_col=1, max_col=6):
                 for cell in row:
                     x1, x2 = xs[cell.column - 1], xs[cell.column]
                     y1, y2 = ys[cell.row - 1], ys[cell.row]
                     for region in sheet.merged_cells.ranges:
                         if cell.coordinate == region.start_cell.coordinate:
                             x2 = xs[min(region.max_col, 6)]
-                            y2 = ys[min(region.max_row, 24)]
+                            y2 = ys[min(region.max_row, last_row)]
                             break
                     for side, coords in (
                         (cell.border.top, (x1, y1, x2, y1)),

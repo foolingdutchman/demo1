@@ -28,6 +28,7 @@ import contract_maker.purchase_contract as purchase_contract
 import quotation_manager
 import products_pricing
 import sale_manager
+import sale_invoice
 from docs_analysis.ai_analysis import TEXT_EXTENSIONS, decode_text_file
 from docs_analysis.excel_analysis import EXCEL_EXTENSIONS, ExcelAnalysisError, build_excel_analysis
 from i18n import SUPPORTED_LOCALES, get_locale, get_messages, translate
@@ -731,6 +732,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             sales = sale_manager.list_sales(user_id, order_id)
             waybills = db_manager.list_waybills(user_id, order_id)
             transfers = db_manager.list_goods_transfers(user_id, order_id)
+            invoices = db_manager.list_sale_invoices(user_id, order_id)
             self._queue_pending_document_analysis(
                 user_id, order_id, related_documents, self._locale()
             )
@@ -744,6 +746,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             "sales": sales,
             "waybills": waybills,
             "goods_transfers": transfers,
+            "sale_invoices": invoices,
             "has_intermediary": bool(orders[0].get("intermediary_id")),
         })
 
@@ -1095,6 +1098,52 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         self._send_json({"document_id": document_id}, 201)
 
+    def _handle_create_sale_invoice(self, user_id, order_id, number):
+        fields = self._read_json(array_fields=("containers",))
+        if fields is None:
+            return
+        try:
+            invoice_id = sale_invoice.create_invoice(user_id, order_id, number, fields)
+        except sale_invoice.SaleInvoiceError as error:
+            key = "sale_invoice.already_invoiced" if str(error) == "Container already invoiced" else "sale_invoice.invalid"
+            self._send_error_json(400, "invalid_sale_invoice", self._t(key))
+            return
+        except sale_invoice.SaleInvoiceTemplateError:
+            logging.exception("Could not render sales invoice for order %s", order_id)
+            self._send_error_json(500, "sale_invoice_template_failed", self._t("sale_invoice.failed"))
+            return
+        except (db_manager.DatabaseError, json.JSONDecodeError):
+            logging.exception("Could not save sales invoice for order %s", order_id)
+            self._send_error_json(500, "sale_invoice_save_failed", self._t("sale_invoice.failed"))
+            return
+        self._send_json({"invoice_id": invoice_id}, 201)
+
+    def _handle_sale_invoice_file(self, user_id, order_id, invoice_id, kind):
+        try:
+            result = db_manager.get_sale_invoice_file(user_id, order_id, invoice_id, kind)
+        except db_manager.DatabaseError:
+            logging.exception("Could not read sales invoice %s", invoice_id)
+            self._send_error_json(500, "database_error", self._t("request.database_read_error"))
+            return
+        if result is None:
+            self._send_error_json(404, "invoice_not_found", self._t("sale_invoice.not_found"))
+            return
+        number, pdf = result
+        filename = f"{number}.pdf" if kind == "invoice" else f"{number}-packing-list.pdf"
+        self._send_file(pdf, "application/pdf", filename)
+
+    def _handle_delete_sale_invoice(self, user_id, order_id, invoice_id):
+        try:
+            deleted = db_manager.delete_sale_invoice(user_id, order_id, invoice_id)
+        except db_manager.DatabaseError:
+            logging.exception("Could not delete sales invoice %s", invoice_id)
+            self._send_error_json(500, "database_error", self._t("sale_invoice.delete_failed"))
+            return
+        if not deleted:
+            self._send_error_json(404, "invoice_not_found", self._t("sale_invoice.not_found"))
+            return
+        self._send_json({"ok": True})
+
     def _handle_delete_related_document(self, user_id, order_id, document_id):
         try:
             deleted = db_manager.delete_order_related_document(
@@ -1419,6 +1468,20 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlsplit(self.path)
+        invoice_file_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/sale-invoices/([1-9][0-9]{0,18})/(invoice|packing-list)",
+            parsed.path,
+        )
+        if invoice_file_match is not None and all(
+            int(invoice_file_match.group(i)) < 2 ** 63 for i in (1, 2)
+        ):
+            user = self._require_user()
+            if user is not None:
+                self._handle_sale_invoice_file(
+                    user[0], int(invoice_file_match.group(1)), int(invoice_file_match.group(2)),
+                    invoice_file_match.group(3),
+                )
+            return
         sale_contract_match = self._sale_contract_match(parsed.path)
         if sale_contract_match is not None:
             user = self._require_user()
@@ -1644,6 +1707,16 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlsplit(self.path)
+        invoice_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)/sale-invoices", parsed.path
+        )
+        if invoice_match is not None and int(invoice_match.group(1)) < 2 ** 63:
+            user = self._require_user()
+            if user is not None:
+                self._handle_create_sale_invoice(
+                    user[0], int(invoice_match.group(1)), unquote(invoice_match.group(2))
+                )
+            return
         transfer_match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)/goods-transfers", parsed.path
         )
@@ -1828,6 +1901,16 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         parsed = urlsplit(self.path)
+        invoice_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/sale-invoices/([1-9][0-9]{0,18})", parsed.path
+        )
+        if invoice_match is not None and all(int(invoice_match.group(i)) < 2 ** 63 for i in (1, 2)):
+            user = self._require_user()
+            if user is not None:
+                self._handle_delete_sale_invoice(
+                    user[0], int(invoice_match.group(1)), int(invoice_match.group(2))
+                )
+            return
         sale_match = self._sale_match(parsed.path)
         if sale_match is not None:
             user = self._require_user()

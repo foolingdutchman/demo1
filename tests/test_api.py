@@ -20,12 +20,13 @@ import docs_analysis.ai_analysis as ai_analysis
 import api_server
 import db_manager
 import goods_transfer
+import sale_invoice
 import docs_analysis.excel_analysis as excel_analysis
 import docs_analysis.image_analysis as image_analysis
 import order_manager
 import docs_analysis.pdf_analysis as pdf_analysis
 import pandas as pd
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from pypdf import PdfReader
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
@@ -2074,6 +2075,11 @@ Gross/Net Weight: 120000/98500 KGS
                     supplier_quote_basis, pricing_inputs, pricing_result)
                    VALUES (1, '', 1, 1, '', '{}', '{}')"""
             )
+            connection.execute(
+                """INSERT INTO waybills
+                   (BL_NUMBER, order_id, BL_NET_WEIGHT, GROSS_WEIGHT, WEIGHT_UNIT, PACK_NUMBER, PACK_UNIT)
+                   VALUES ('BL-WEIGH-1', 1, '49', '51', 'MT', '2400', 'BALES')"""
+            )
         workbook = Workbook()
         sheet = workbook.active
         for row in (
@@ -2117,11 +2123,27 @@ Gross/Net Weight: 120000/98500 KGS
         stored = db_manager.list_order_related_documents(1, 1)[0]
         self.assertEqual(stored["id"], document["id"])
         self.assertEqual(stored["category"], "warehouse_manifest")
+        self.assertEqual(stored["analysis"]["waybill"], {"BL_NUMBER": "BL-WEIGH-1"})
         waybill = db_manager.list_waybills(1, 1)[0]
         self.assertEqual(waybill["BL_NUMBER"], "BL-WEIGH-1")
-        self.assertEqual(waybill["BL_NET_WEIGHT"], "50000")
-        self.assertEqual(waybill["GROSS_WEIGHT"], "50030")
-        self.assertEqual(waybill["PACK_NUMBER"], "2500")
+        self.assertEqual(
+            (waybill["BL_NET_WEIGHT"], waybill["GROSS_WEIGHT"], waybill["WEIGHT_UNIT"],
+             waybill["PACK_NUMBER"], waybill["PACK_UNIT"]),
+            ("49", "51", "MT", "2400", "BALES"),
+        )
+        self.assertEqual(
+            (waybill["warehouse_receipt"]["total_net_weight"],
+             waybill["warehouse_receipt"]["total_gross_weight"],
+             waybill["warehouse_receipt"]["weight_unit"],
+             waybill["warehouse_receipt"]["total_package_count"]),
+            ("50000", "50030", "KG", "2500"),
+        )
+        with patch("contract_maker.purchase_contract.build_contract_context", return_value={"product": "Cotton"}):
+            packing = api_server.import_packinglist.build_packinglist_context({}, waybill, "user", {})
+        self.assertEqual(
+            (packing["total_net_weight"], packing["total_gross_weight"], packing["pack_number"]),
+            ("49000", "51000", "2400"),
+        )
         self.assertEqual(waybill["warehouse_receipt"]["package_variance"], "0")
         self.assertEqual(waybill["warehouse_receipt"]["net_weight_variance"], "-10")
         self.assertEqual(
@@ -2146,6 +2168,204 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(db_manager.delete_order_related_document(1, 1, document["id"]), 1)
         self.assertEqual(json.loads(self.request("/api/orders/1").read())["progress"]["warehouse_percent"], 5000)
 
+    def test_manifest_before_bill_and_legacy_analysis_keep_waybill_weights_separate(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        receipt = {
+            "weight_unit": "KG", "total_net_weight": "50000",
+            "total_gross_weight": "50030", "total_package_count": "2500",
+        }
+        legacy = {
+            "category": "warehouse_manifest", "fields": {"BL_NUMBER": "BL-FIRST"},
+            "waybill": {
+                "BL_NUMBER": "BL-FIRST", "BL_NET_WEIGHT": "50000", "GROSS_WEIGHT": "50030",
+                "WEIGHT_UNIT": "KG", "PACK_NUMBER": "2500", "PACK_UNIT": "BAGS",
+            },
+            "warehouse_receipt": receipt,
+        }
+        manifest = db_manager.create_order_related_document(1, 1, "manifest.xlsx", "application/vnd.ms-excel", b"x")
+        db_manager.update_order_related_analysis(manifest["id"], 1, 1, legacy)
+        waybill = db_manager.list_waybills(1, 1)[0]
+        for field in ("BL_NET_WEIGHT", "GROSS_WEIGHT", "WEIGHT_UNIT", "PACK_NUMBER", "PACK_UNIT"):
+            self.assertFalse(waybill[field])
+        self.assertEqual(waybill["warehouse_receipt"], receipt)
+
+        bill = db_manager.create_order_related_document(1, 1, "bill.pdf", "application/pdf", b"x")
+        db_manager.update_order_related_analysis(bill["id"], 1, 1, {
+            "category": "bill_of_lading", "fields": {"BL_NUMBER": "BL-FIRST"},
+            "waybill": {
+                "BL_NUMBER": "BL-FIRST", "BL_NET_WEIGHT": "49", "GROSS_WEIGHT": "51",
+                "WEIGHT_UNIT": "MT", "PACK_NUMBER": "2400", "PACK_UNIT": "BALES",
+            },
+        })
+        db_manager.update_order_related_analysis(manifest["id"], 1, 1, legacy)
+        waybill = db_manager.list_waybills(1, 1)[0]
+        self.assertEqual(
+            (waybill["BL_NET_WEIGHT"], waybill["GROSS_WEIGHT"], waybill["WEIGHT_UNIT"],
+             waybill["PACK_NUMBER"], waybill["PACK_UNIT"]),
+            ("49", "51", "MT", "2400", "BALES"),
+        )
+        self.assertEqual(waybill["warehouse_receipt"], receipt)
+
+    def test_sale_invoice_saves_selected_weights_and_prevents_duplicate_containers(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body({
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "", "cny_bank_account": "",
+        }), headers).code, 200)
+        response = self.request("/api/suppliers", "POST", body({
+            "short_name": "BUY", "company_name": "Buyer", "company_address": "Address",
+            "bank_account": "",
+        }), headers)
+        buyer_id = str(json.loads(response.read())["supplier"]["id"])
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders (user_id, product, source_quotation_product, benchmark_source,
+                   quantity_tons, supplier_price_usd_per_ton, supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, 'Cotton', 'cotton', 'manual', 2, 1000, 'CIF', '{}', '{}')"""
+            )
+            connection.execute(
+                "INSERT INTO waybills (BL_NUMBER, order_id, BL_NET_WEIGHT, WEIGHT_UNIT) VALUES ('BL-1', 1, '1000', 'KG')"
+            )
+        receipt = {
+            "weight_unit": "KG", "total_net_weight": "600", "total_gross_weight": "625",
+            "total_package_count": "25",
+            "containers": [
+                {"container_number": "AAA1", "gross_weight": "312", "net_weight": "300", "package_count": "12"},
+                {"container_number": "BBB2", "gross_weight": "208", "net_weight": "200", "package_count": "8"},
+                {"container_number": "CCC3", "gross_weight": "105", "net_weight": "100", "package_count": "5"},
+            ],
+        }
+        doc = db_manager.create_order_related_document(1, 1, "manifest.xlsx", "application/vnd.ms-excel", b"x")
+        db_manager.update_order_related_analysis(doc["id"], 1, 1, {
+            "category": "warehouse_manifest", "fields": {"BL_NUMBER": "BL-1"},
+            "waybill": {"BL_NUMBER": "BL-1", "BL_NET_WEIGHT": "1000", "WEIGHT_UNIT": "KG"},
+            "warehouse_receipt": receipt,
+        })
+        sale = {
+            "buyer_id": buyer_id, "seller_id": "default", "currency": "CNY",
+            "price_unit": "KG", "unit_price": "2", "quantity": "800", "quantity_unit": "KG",
+            "delivery_date": "2027-01-10",
+            "waybills": [{"bl_number": "BL-1", "quantity": "800", "quantity_unit": "KG"}],
+        }
+        response = self.request("/api/orders/1/sales", "POST", body(sale), headers)
+        self.assertEqual(response.code, 201)
+        sale_id = json.loads(response.read())["sale"]["id"]
+        second_sale = {**sale, "quantity": "200", "waybills": [
+            {"bl_number": "BL-1", "quantity": "200", "quantity_unit": "KG"}]}
+        response = self.request("/api/orders/1/sales", "POST", body(second_sale), headers)
+        self.assertEqual(response.code, 201)
+        other_sale_id = json.loads(response.read())["sale"]["id"]
+        path = "/api/orders/1/waybills/BL-1/sale-invoices"
+        request = {"sale_id": str(sale_id), "containers": [{"container_number": "AAA1"}]}
+        with patch.object(sale_invoice, "TEMPLATE_DIR", Path(self.temp_dir.name)):
+            self.assertEqual(self.request(path, "POST", body(request), headers).code, 500)
+        self.assertEqual(db_manager.list_waybills(1, 1)[0]["invoiced_containers"], [])
+        self.assertEqual(self.request(path, "POST", body(request), headers).code, 201)
+        self.assertEqual(self.request(path, "POST", body(request), headers).code, 400)
+        self.assertEqual(self.request(path, "POST", body({
+            **request, "sale_id": str(other_sale_id),
+        }), headers).code, 400)
+        self.assertEqual(self.request(path, "POST", body({
+            **request, "containers": [{"container_number": "BBB2"}],
+        }), headers).code, 201)
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(set(details["waybills"][0]["invoiced_containers"]), {"AAA1", "BBB2"})
+        self.assertEqual(details["waybills"][0]["outbound_containers"], [])
+        first, second = sorted(details["sale_invoices"], key=lambda item: item["id"])
+        self.assertTrue(first["invoice_no"].endswith("-001"))
+        self.assertTrue(second["invoice_no"].endswith("-002"))
+        self.assertEqual((first["payable_weight_kg"], first["payable_amount"], first["currency"]),
+                         ("300", "600.00", "CNY"))
+        pdf = self.request(f"/api/orders/1/sale-invoices/{first['id']}/invoice")
+        self.assertEqual(pdf.headers.get_content_type(), "application/pdf")
+        text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf.read())).pages)
+        for expected in ("333.333", "666.67", "300", "600.00", first["invoice_no"]):
+            self.assertIn(expected, text)
+        pdf = self.request(f"/api/orders/1/sale-invoices/{first['id']}/packing-list")
+        text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf.read())).pages)
+        self.assertIn("AAA1", text)
+        self.assertIn("333.333", text)
+        self.assertNotIn("BBB2", text)
+        with self.assertRaises(sale_invoice.SaleInvoiceError):
+            sale_invoice.create_invoice(2, 1, "BL-1", request)
+        self.assertIsNone(db_manager.get_sale_invoice_file(2, 1, first["id"], "invoice"))
+        self.assertEqual(self.request("/api/orders/1/waybills/BL-1/goods-transfers", "POST", body({
+            "sale_id": str(other_sale_id), "container_number": "AAA1",
+            "custodian": "Warehouse", "date": "2026-12-06",
+        }), headers).code, 201)
+        changed_doc = db_manager.create_order_related_document(1, 1, "new.xlsx", "application/vnd.ms-excel", b"x")
+        db_manager.update_order_related_analysis(changed_doc["id"], 1, 1, {
+            "category": "warehouse_manifest", "fields": {"BL_NUMBER": "BL-1"},
+            "waybill": {"BL_NUMBER": "BL-1"},
+            "warehouse_receipt": {**receipt, "total_net_weight": "601"},
+        })
+        changed = next(item for item in db_manager.list_order_related_documents(1, 1) if item["id"] == changed_doc["id"])
+        self.assertEqual(changed["analysis"]["waybill_error"], "warehouse_invoice_locked")
+
+        concurrent_request = {**request, "containers": [{"container_number": "CCC3"}]}
+        def create_same_invoice():
+            try:
+                return sale_invoice.create_invoice(1, 1, "BL-1", concurrent_request)
+            except sale_invoice.SaleInvoiceError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: create_same_invoice(), range(2)))
+        self.assertEqual(sum(result is not None for result in results), 1)
+        db_manager.update_waybill(1, 1, "BL-1", {"BL_NUMBER": "BL-NEW"})
+        self.assertEqual(set(db_manager.list_waybills(1, 1)[0]["invoiced_containers"]), {"AAA1", "BBB2", "CCC3"})
+        self.assertTrue(all(record["BL_NUMBER"] == "BL-NEW" for record in db_manager.list_sale_invoices(1, 1)))
+        self.assertEqual(self.request(f"/api/orders/1/sales/{sale_id}", "DELETE").code, 200)
+        self.assertEqual(self.request(f"/api/orders/1/sale-invoices/{first['id']}/invoice").code, 200)
+        self.assertEqual(db_manager.delete_sale_invoice(2, 1, first["id"]), 0)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """CREATE TRIGGER block_invoice_delete BEFORE DELETE ON sale_invoices
+                   BEGIN SELECT RAISE(ABORT, 'delete blocked'); END"""
+            )
+        delete_path = f"/api/orders/1/sale-invoices/{first['id']}"
+        self.assertEqual(self.request(delete_path, "DELETE").code, 500)
+        self.assertIn("AAA1", db_manager.list_waybills(1, 1)[0]["invoiced_containers"])
+        self.assertEqual(self.request(f"{delete_path}/packing-list").code, 200)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("DROP TRIGGER block_invoice_delete")
+        self.assertEqual(self.request(delete_path, "DELETE").code, 200)
+        self.assertEqual(self.request(delete_path, "DELETE").code, 404)
+        self.assertEqual(self.request(f"{delete_path}/invoice").code, 404)
+        self.assertEqual(self.request(f"{delete_path}/packing-list").code, 404)
+        self.assertNotIn("AAA1", db_manager.list_waybills(1, 1)[0]["invoiced_containers"])
+        self.assertIn("AAA1", db_manager.list_waybills(1, 1)[0]["outbound_containers"])
+        new_request = {**request, "sale_id": str(other_sale_id)}
+        self.assertEqual(self.request("/api/orders/1/waybills/BL-NEW/sale-invoices", "POST", body(new_request), headers).code, 201)
+        self.assertTrue(db_manager.list_sale_invoices(1, 1)[0]["invoice_no"].endswith("-004"))
+
+    def test_goods_transfer_product_placeholder_and_legacy_template(self):
+        template = Path(self.temp_dir.name) / "transfer.xlsx"
+        values = {
+            "date": "2026-12-06", "storage_end": "2026-12-13",
+            "custodian": "Warehouse", "buyer": "Buyer", "seller": "Seller",
+            "bl_number": "BL-1", "full": True, "product": "芝麻",
+            "rows": [{"number": "BL-1", "gross_weight": "520", "net_weight": "500", "packages": "20"}],
+        }
+        for product in ("棉花", "{product_chinese}"):
+            workbook = load_workbook(goods_transfer.TEMPLATE)
+            workbook["goods_transfer_notice"]["B8"] = f"项下以下{product}货权转至受让方名下。"
+            workbook.save(template)
+            workbook.close()
+            with patch.object(goods_transfer, "TEMPLATE", template):
+                pdf = goods_transfer._render_pdf(values)
+            text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf)).pages)
+            self.assertIn("芝麻", text)
+
     def test_goods_transfer_tracks_delivery_and_rolls_back_on_delete(self):
         headers = {"Content-Type": "application/json"}
         body = lambda value: json.dumps(value, ensure_ascii=False).encode()
@@ -2165,6 +2385,9 @@ Gross/Net Weight: 120000/98500 KGS
                 """INSERT INTO orders (user_id, product, source_quotation_product, benchmark_source,
                    quantity_tons, supplier_price_usd_per_ton, supplier_quote_basis, pricing_inputs, pricing_result)
                    VALUES (1, 'Cotton', 'cotton', 'manual', 1, 1000, 'CIF', '{}', '{}')"""
+            )
+            connection.execute(
+                "INSERT INTO waybills (BL_NUMBER, order_id, BL_NET_WEIGHT, WEIGHT_UNIT) VALUES ('BL-1', 1, '500', 'KG')"
             )
         receipt = {
             "weight_unit": "KG", "total_net_weight": "500", "total_gross_weight": "520",
@@ -2303,6 +2526,8 @@ Gross/Net Weight: 120000/98500 KGS
                 for page in pdf.pages:
                     self.assertAlmostEqual(float(page.mediabox.width), A4[0], places=3)
                     self.assertAlmostEqual(float(page.mediabox.height), A4[1], places=3)
+                    segments = []
+                    start = None
 
                     def check_text(text, cm, tm, font, size):
                         text = text.strip()
@@ -2316,14 +2541,40 @@ Gross/Net Weight: 120000/98500 KGS
                         self.assertLessEqual(y + size, A4[1] - margin)
 
                     def check_line(operator, operands, cm, tm):
+                        nonlocal start
                         if operator in (b"m", b"l"):
                             x, y = map(float, operands)
                             self.assertGreaterEqual(x - 0.5, margin)
                             self.assertLessEqual(x + 0.5, A4[0] - margin)
                             self.assertGreaterEqual(y - 0.5, margin)
                             self.assertLessEqual(y + 0.5, A4[1] - margin)
+                            if operator == b"m":
+                                start = (x, y)
+                            elif start is not None:
+                                segments.append((*start, x, y))
+                                start = (x, y)
 
                     page.extract_text(visitor_text=check_text, visitor_operand_before=check_line)
+                    bottom = min(min(y1, y2) for _, y1, _, y2 in segments)
+                    left = min(min(x1, x2) for x1, _, x2, _ in segments)
+                    right = max(max(x1, x2) for x1, _, x2, _ in segments)
+                    bottom_lines = sorted(
+                        (min(x1, x2), max(x1, x2))
+                        for x1, y1, x2, y2 in segments
+                        if abs(y1 - bottom) < 0.01 and abs(y2 - bottom) < 0.01
+                    )
+                    self.assertTrue(bottom_lines, "Missing bottom border")
+                    covered = left
+                    for x1, x2 in bottom_lines:
+                        self.assertLessEqual(x1, covered + 0.01, "Gap in bottom border")
+                        covered = max(covered, x2)
+                    self.assertGreaterEqual(covered + 0.01, right)
+                    for edge in (left, right):
+                        self.assertTrue(any(
+                            abs(x1 - edge) < 0.01 and abs(x2 - edge) < 0.01
+                            and abs(min(y1, y2) - bottom) < 0.01
+                            for x1, y1, x2, y2 in segments
+                        ), "Side border does not meet bottom border")
                 text = "\n".join(page.extract_text() for page in pdf.pages)
                 for row in selected:
                     self.assertIn(row["number"], text)
@@ -2348,6 +2599,9 @@ Gross/Net Weight: 120000/98500 KGS
                 """INSERT INTO orders (user_id, product, source_quotation_product, benchmark_source,
                    quantity_tons, supplier_price_usd_per_ton, supplier_quote_basis, pricing_inputs, pricing_result)
                    VALUES (1, 'Cotton', 'cotton', 'manual', 1, 1000, 'CIF', '{}', '{}')"""
+            )
+            connection.execute(
+                "INSERT INTO waybills (BL_NUMBER, order_id, BL_NET_WEIGHT, WEIGHT_UNIT) VALUES ('BL-1', 1, '615', 'KG')"
             )
         containers = [{"container_number": f"BOX{i}", "gross_weight": str(110 + i),
                        "net_weight": str(100 + i), "package_count": str(10 + i)} for i in range(6)]

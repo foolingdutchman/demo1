@@ -165,6 +165,7 @@ async function initOrderDetailPage() {
 			table.append(thead, tbody);
 			section.append(table);
 			setupTransferSelection(transferActions, table, row, id, loadTables, next);
+			setupTransferSelection(transferActions, table, row, id, loadTables, next, "sale_invoice");
 			container.append(section);
 		}
 	}
@@ -227,6 +228,7 @@ async function initOrderDetailPage() {
 			loadTable(waybillTable, `/api/orders/${id}/documents`, "waybills", waybillColumns, "waybill.list_empty", "waybill.list_invalid", (container, rows, data) => {
 				renderWarehouseReceipts(container, rows);
 				renderTransferRecords(document.getElementById("order-transfer-list"), data.goods_transfers || [], id, next, () => loadTables(true));
+				renderSaleInvoiceRecords(document.getElementById("order-invoice-list"), data.sale_invoices || [], id, next, () => loadTables(true));
 			}, throwOnError),
 			loadTable(salesTable, `/api/orders/${id}/sales`, "sales", saleColumns, "sale.empty", "sale.list_invalid", null, throwOnError),
 		]);

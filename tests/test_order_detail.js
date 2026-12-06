@@ -129,8 +129,8 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(receipt.children[1].children[0].disabled, false);
 	const receiptRows = receipt.children[3].children[1].children;
 	receipt.children[1].children[0].events.click();
-	assert.equal(receiptRows[0].children.at(-1).children[0].disabled, true);
-	assert.equal(receiptRows[1].children.at(-1).children[0].disabled, false);
+	assert.equal(receiptRows[0].children.at(-2).children[0].disabled, true);
+	assert.equal(receiptRows[1].children.at(-2).children[0].disabled, false);
 	const transferRow = elements.get("order-transfer-list").children[0].children[1].children[0];
 	assert.equal(transferRow.children[2].textContent, "AAA");
 	await transferRow.children[6].children[0].events.click();

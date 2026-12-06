@@ -1256,19 +1256,19 @@ async function initAssetsPage() {
 		loadSalesList(document.getElementById("assets-sales-list"), "/api/sales", "assets.html")]);
 }
 
-function setupTransferSelection(section, table, waybill, orderId, onSaved, next) {
+function setupTransferSelection(section, table, waybill, orderId, onSaved, next, mode = "transfer") {
 	const entries = waybill.warehouse_receipt?.containers || [];
-	const outbound = waybill.outbound_containers || [];
+	const unavailable = (mode === "transfer" ? waybill.outbound_containers : waybill.invoiced_containers) || [];
 	const start = document.createElement("button");
 	start.type = "button";
-	start.textContent = App.t("transfer.create");
+	start.textContent = App.t(`${mode}.create`);
 	const headerCell = document.createElement("th");
 	headerCell.hidden = true;
 	const all = document.createElement("input");
 	all.type = "checkbox";
-	all.setAttribute("aria-label", App.t("transfer.select_all"));
+	all.setAttribute("aria-label", App.t(`${mode}.select_all`));
 	const allLabel = document.createElement("span");
-	allLabel.textContent = App.t("transfer.select_all");
+	allLabel.textContent = App.t(`${mode}.select_all`);
 	headerCell.append(all, allLabel);
 	table.children[0].children[0].append(headerCell);
 	const inputs = entries.map((entry, index) => {
@@ -1276,12 +1276,12 @@ function setupTransferSelection(section, table, waybill, orderId, onSaved, next)
 		cell.hidden = true;
 		const input = document.createElement("input");
 		input.type = "checkbox";
-		input.disabled = outbound.includes(entry.container_number) || !entry.container_number;
+		input.disabled = unavailable.includes(entry.container_number) || !entry.container_number;
 		input.setAttribute("aria-label", `${App.t("transfer.select_container")} ${entry.container_number || ""}`);
 		cell.append(input);
-		if (input.disabled && outbound.includes(entry.container_number)) {
+		if (input.disabled && unavailable.includes(entry.container_number)) {
 			const label = document.createElement("span");
-			label.textContent = App.t("transfer.outbound");
+			label.textContent = App.t(mode === "transfer" ? "transfer.outbound" : "sale_invoice.invoiced");
 			cell.append(label);
 		}
 		table.children[1].children[index].append(cell);
@@ -1290,7 +1290,7 @@ function setupTransferSelection(section, table, waybill, orderId, onSaved, next)
 	const available = inputs.filter(({ input }) => !input.disabled);
 	start.disabled = !available.length;
 	const proceed = goodsTransferButton(orderId, waybill,
-		() => available.filter(({ input }) => input.checked).map(({ number }) => number), onSaved, next);
+		() => available.filter(({ input }) => input.checked).map(({ number }) => number), onSaved, next, mode);
 	proceed.hidden = true;
 	proceed.disabled = true;
 	const cancel = document.createElement("button");
@@ -1309,6 +1309,7 @@ function setupTransferSelection(section, table, waybill, orderId, onSaved, next)
 	});
 	for (const { input } of available) input.addEventListener("change", update);
 	start.addEventListener("click", () => {
+		for (const item of section.selectionStarts) item.hidden = true;
 		headerCell.hidden = false;
 		for (const { cell } of inputs) cell.hidden = false;
 		start.hidden = true;
@@ -1318,15 +1319,17 @@ function setupTransferSelection(section, table, waybill, orderId, onSaved, next)
 	cancel.addEventListener("click", () => {
 		headerCell.hidden = true;
 		for (const { input, cell } of inputs) { input.checked = false; cell.hidden = true; }
-		start.hidden = false;
+		for (const item of section.selectionStarts) item.hidden = false;
 		proceed.hidden = true;
 		cancel.hidden = true;
 		update();
 	});
+	if (!section.selectionStarts) section.selectionStarts = [];
+	section.selectionStarts.push(start);
 	section.append(start, proceed, cancel);
 }
 
-function goodsTransferButton(orderId, waybill, getContainers, onSaved, next) {
+function goodsTransferButton(orderId, waybill, getContainers, onSaved, next, mode = "transfer") {
 	const button = document.createElement("button");
 	button.type = "button";
 	button.textContent = App.t("transfer.continue");
@@ -1351,10 +1354,10 @@ function goodsTransferButton(orderId, waybill, getContainers, onSaved, next) {
 			dialog.setAttribute("role", "dialog");
 			dialog.setAttribute("aria-modal", "true");
 			const title = document.createElement("h2");
-			title.textContent = App.t("transfer.title");
+			title.textContent = App.t(`${mode}.title`);
 			const description = document.createElement("p");
 			const full = containers.length === (waybill.warehouse_receipt?.containers || []).length;
-			description.textContent = [waybill.BL_NUMBER, App.t(full ? "transfer.full_selection" : "transfer.partial_selection"),
+			description.textContent = [waybill.BL_NUMBER, App.t(`${mode}.${full ? "full_selection" : "partial_selection"}`),
 				containers.join(", ")].join(" · ");
 			const form = document.createElement("form");
 			function field(key, input) {
@@ -1383,13 +1386,13 @@ function goodsTransferButton(orderId, waybill, getContainers, onSaved, next) {
 			custodian.required = true;
 			custodian.maxLength = 200;
 			custodian.value = waybill.warehouse_receipt?.weighing_place || "";
-			field("transfer.custodian", custodian);
+			if (mode === "transfer") field("transfer.custodian", custodian);
 			const noticeDate = document.createElement("input");
 			noticeDate.type = "date";
 			noticeDate.required = true;
 			const today = new Date();
 			noticeDate.value = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-			field("transfer.date", noticeDate);
+			if (mode === "transfer") field("transfer.date", noticeDate);
 			const errorMessage = document.createElement("p");
 			errorMessage.className = "notice";
 			errorMessage.setAttribute("role", "alert");
@@ -1406,19 +1409,23 @@ function goodsTransferButton(orderId, waybill, getContainers, onSaved, next) {
 			const submit = document.createElement("button");
 			submit.type = "submit";
 			submit.className = "app-dialog-confirm";
-			submit.textContent = App.t("transfer.submit");
+			submit.textContent = App.t(`${mode}.submit`);
 			form.addEventListener("submit", async (event) => {
 				event.preventDefault();
 				submit.disabled = true;
 				cancel.disabled = true;
 				errorMessage.textContent = "";
 				try {
-					await App.api(`/api/orders/${orderId}/waybills/${encodeURIComponent(waybill.BL_NUMBER)}/goods-transfers`, {
+					const payload = {
+						sale_id: select.value, containers: containers.map((container_number) => ({ container_number })),
+					};
+					if (mode === "transfer") {
+						payload.custodian = custodian.value;
+						payload.date = noticeDate.value;
+					}
+					await App.api(`/api/orders/${orderId}/waybills/${encodeURIComponent(waybill.BL_NUMBER)}/${mode === "transfer" ? "goods-transfers" : "sale-invoices"}`, {
 						method: "POST", headers: { "Content-Type": "application/json" },
-						body: JSON.stringify({
-							sale_id: select.value, containers: containers.map((container_number) => ({ container_number })),
-							custodian: custodian.value, date: noticeDate.value,
-						}),
+						body: JSON.stringify(payload),
 					});
 				} catch (error) {
 					if (error.status === 401) handleUnauthorized(error, next);
@@ -1430,10 +1437,10 @@ function goodsTransferButton(orderId, waybill, getContainers, onSaved, next) {
 				overlay.remove();
 				try {
 					await onSaved();
-					App.setNotice(App.t("transfer.saved"));
+					App.setNotice(App.t(`${mode}.saved`));
 				} catch (error) {
 					if (error.status === 401) handleUnauthorized(error, next);
-					else App.setNotice(`${App.t("transfer.saved")} ${App.t("transfer.refresh_failed")} ${error.message}`);
+					else App.setNotice(`${App.t(`${mode}.saved`)} ${App.t("transfer.refresh_failed")} ${error.message}`);
 				}
 			});
 			actions.append(cancel, submit);
@@ -1450,6 +1457,79 @@ function goodsTransferButton(orderId, waybill, getContainers, onSaved, next) {
 		}
 	});
 	return button;
+}
+
+function renderSaleInvoiceRecords(container, records, orderId, next, onDeleted) {
+	container.replaceChildren();
+	if (!records.length) {
+		container.textContent = App.t("sale_invoice.empty");
+		return;
+	}
+	const table = document.createElement("table");
+	table.className = "order-table";
+	const thead = document.createElement("thead");
+	const heading = document.createElement("tr");
+	for (const key of ["transfer.created_at", "sale_invoice.number", "waybill.bl_number",
+		"warehouse_receipt.container_number", "sale.number", "sale.buyer",
+		"sale_invoice.payable_weight", "sale_invoice.payable_amount", "site.actions"]) {
+		const th = document.createElement("th");
+		th.textContent = App.t(key);
+		heading.append(th);
+	}
+	thead.append(heading);
+	const tbody = document.createElement("tbody");
+	for (const record of records) {
+		const tr = document.createElement("tr");
+		for (const value of [record.created_at, record.invoice_no, record.BL_NUMBER,
+			record.containers.join(", "), record.sale_id, record.buyer_name,
+			record.payable_weight_kg, `${record.payable_amount} ${record.currency}`]) {
+			const td = document.createElement("td");
+			td.textContent = value ?? "—";
+			tr.append(td);
+		}
+		const actions = document.createElement("td");
+		for (const [kind, label] of [["invoice", "sale_invoice.download_invoice"], ["packing-list", "sale_invoice.download_packing"]]) {
+			const button = document.createElement("button");
+			button.type = "button";
+			button.textContent = App.t(label);
+			button.addEventListener("click", async () => {
+				try {
+					await App.download(`/api/orders/${orderId}/sale-invoices/${record.id}/${kind}`);
+				} catch (error) {
+					handleUnauthorized(error, next);
+				}
+			});
+			actions.append(button);
+		}
+		const remove = document.createElement("button");
+		remove.type = "button";
+		remove.className = "delete";
+		remove.textContent = App.t("order.document.delete");
+		remove.addEventListener("click", async () => {
+			remove.disabled = true;
+			let deleted = false;
+			try {
+				if (!await App.confirm(App.t("sale_invoice.confirm_delete", { number: record.invoice_no }))) return;
+				await App.api(`/api/orders/${orderId}/sale-invoices/${record.id}`, { method: "DELETE" });
+				deleted = true;
+				await onDeleted();
+				App.setNotice(App.t("sale_invoice.deleted"));
+			} catch (error) {
+				if (deleted && error.status !== 401) {
+					App.setNotice(`${App.t("sale_invoice.deleted")} ${App.t("transfer.refresh_failed")} ${error.message}`);
+				} else {
+					handleUnauthorized(error, next);
+				}
+			} finally {
+				if (!deleted) remove.disabled = false;
+			}
+		});
+		actions.append(remove);
+		tr.append(actions);
+		tbody.append(tr);
+	}
+	table.append(thead, tbody);
+	container.append(table);
 }
 
 function renderTransferRecords(container, records, orderId, next, onDeleted) {
