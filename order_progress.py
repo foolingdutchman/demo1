@@ -1,4 +1,5 @@
 from decimal import Decimal, InvalidOperation, localcontext
+import json
 import re
 
 import db_manager
@@ -15,7 +16,7 @@ WEIGHT_UNITS = {
 
 
 def _weight_kg(value, unit):
-    raw = str(value or "").strip()
+    raw = str(value if value is not None else "").strip()
     normalized_unit = WEIGHT_UNITS.get(str(unit or "").strip().upper())
     if not normalized_unit or len(raw) > 64 or not re.fullmatch(
         r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", raw
@@ -50,7 +51,19 @@ def get_order_progress(user_id, order_id):
                 shipped += amount
 
         uncounted_documents = 0
-        for category, analysis_status, text, number in documents:
+        invalid_warehouse_weights = 0
+        warehouse = Decimal(0)
+        for category, analysis_status, text, number, analysis_json in documents:
+            if category == "warehouse_manifest":
+                analysis = json.loads(analysis_json) if analysis_json else {}
+                receipt = analysis.get("warehouse_receipt") or {}
+                amount = _weight_kg(
+                    receipt.get("total_net_weight"), receipt.get("weight_unit")
+                ) if analysis_status == "complete" else None
+                if amount is None:
+                    invalid_warehouse_weights += 1
+                else:
+                    warehouse += amount
             if analysis_status != "complete":
                 uncounted_documents += 1
                 continue
@@ -78,12 +91,14 @@ def get_order_progress(user_id, order_id):
         order_kg = order_quantity * Decimal(1000) if order_quantity is not None else None
         return {
             "shipment_percent": float(shipped / order_kg * 100) if order_kg else None,
+            "warehouse_percent": float(warehouse / order_kg * 100) if order_kg else None,
             "sales_percent": float(sold / order_kg * 100) if order_kg else None,
             "documents_percent": (
                 sum(len(items) for items in categories.values()) * 100 / (len(DOCUMENT_TYPES) * len(categories))
                 if categories else 0
             ),
             "missing_waybill_weights": missing_weights,
+            "invalid_warehouse_weights": invalid_warehouse_weights,
             "uncounted_documents": uncounted_documents,
             "invalid_sales": invalid_sales,
         }

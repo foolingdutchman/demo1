@@ -103,6 +103,9 @@ test("order page locks an existing quote and converts the supplier price", async
 			id: 5, created_at: "2026-11-23 01:02:03", batch_number: "<script>",
 			quotation_date: "2026-11-23", source_quotation_id: 4, quantity_tons: 100, package_unit: "BALES",
 			supplier_price_usd_per_ton: 1150, supplier_quote_basis: "FOB",
+			progress: { shipment_percent: 125, documents_percent: 50, warehouse_percent: 75.5,
+				sales_percent: null, missing_waybill_weights: 0, uncounted_documents: 0,
+				invalid_warehouse_weights: 1, invalid_sales: 0 },
 			benchmark_source: "manual", pricing_inputs: { quantity_tons: "100", buyer_bid_vat_inclusive: "false" },
 			pricing_result: { max_target_cif_usd_per_ton: 1200, break_even_cif_usd_per_ton: 1300,
 				supplier_evaluation: { cif_usd_per_ton: 1200, profit_cny_per_ton: 400 } },
@@ -132,6 +135,9 @@ test("order page locks an existing quote and converts the supplier price", async
 		const card = list.children[0];
 		assert.match(card.children[0].textContent, /order.number5.*<script>/);
 		assert.match(card.children[0].textContent, /order\.package_unit: BALES/);
+		assert.match(card.children[0].textContent, /order\.progress_warehouse: 75\.5%/);
+		assert.match(card.children[0].textContent, /order\.progress_sales: —/);
+		assert.match(card.children[0].textContent, /order\.progress_invalid_warehouse_weights/);
 		assert.equal(card.children[0].href, "order_detail.html?id=5");
 		await card.children[1].events.click();
 		assert.equal(requests.length, 1);

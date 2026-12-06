@@ -3,6 +3,7 @@ from html import escape
 from io import BytesIO
 from pathlib import Path
 import re
+import sale_manager
 
 from reportlab.platypus import KeepTogether, SimpleDocTemplate, Spacer, Table, TableStyle
 
@@ -176,6 +177,12 @@ def build_sale_contract_context(sale, order, profile=None):
     cny_total = cny_per_kg * quantity_kg
     seller_name = _text(sale.get("seller_name"))
     seller_address = _text(sale.get("seller_address"))
+    try:
+        price_term, price_term_chinese = sale_manager.format_price_term(
+            sale.get("price_term"), sale.get("delivery_place"), sale.get("delivery_place_zh")
+        )
+    except ValueError as error:
+        raise SaleContractGenerationError("Invalid sale price term") from error
     return {
         "contract_no": (
             f"SC-{_contract_abbreviation(product_type)}-"
@@ -234,6 +241,8 @@ def build_sale_contract_context(sale, order, profile=None):
         "total_price": _money(cny_total),
         "total_price_chinese": _money_chinese(cny_total),
         "delivery_date": _text(sale.get("delivery_date")),
+        "price_term": _text(price_term),
+        "price_term_chinese": _text(price_term_chinese),
     }
 
 

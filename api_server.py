@@ -21,6 +21,7 @@ import contract_maker.import_packinglist as import_packinglist
 import contract_maker.domestic_sale_contract as domestic_sale_contract
 import order_manager
 import order_progress
+import goods_transfer
 import outcall_api
 import docs_analysis.pdf_analysis as pdf_analysis
 import contract_maker.purchase_contract as purchase_contract
@@ -482,6 +483,11 @@ class ApiHandler(BaseHTTPRequestHandler):
                 order_progress.get_order_progress(user_id, order_id)
                 if order_id is not None and orders else None
             )
+            if order_id is None:
+                for order in orders:
+                    order["progress"] = order_progress.get_order_progress(user_id, order["id"])
+                    if order["progress"] is None:
+                        raise db_manager.DatabaseError("Order disappeared while reading progress")
         except (db_manager.DatabaseError, json.JSONDecodeError):
             logging.exception("Could not read orders")
             self._send_error_json(500, "database_error", self._t("request.database_read_error"))
@@ -613,6 +619,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_error_json(
                 400, "insufficient_waybill_stock", self._t("sale.insufficient_stock")
             )
+        except sale_manager.SaleDeliveredError:
+            self._send_error_json(400, "sale_already_delivered", self._t("sale.delivered_edit_invalid"))
         except sale_manager.SaleAllocationError:
             self._send_error_json(400, "invalid_sale_waybills", self._t("sale.waybill_invalid"))
         except ValueError:
@@ -722,6 +730,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             sales = sale_manager.list_sales(user_id, order_id)
             waybills = db_manager.list_waybills(user_id, order_id)
+            transfers = db_manager.list_goods_transfers(user_id, order_id)
             self._queue_pending_document_analysis(
                 user_id, order_id, related_documents, self._locale()
             )
@@ -734,6 +743,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             "related_documents": related_documents,
             "sales": sales,
             "waybills": waybills,
+            "goods_transfers": transfers,
             "has_intermediary": bool(orders[0].get("intermediary_id")),
         })
 
@@ -1051,6 +1061,39 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_error_json(500, "database_error", self._t("request.database_write_error"))
             return
         self._send_json({"ok": True}, 201)
+
+    def _handle_create_goods_transfer(self, user_id, order_id, number):
+        fields = self._read_json(array_fields=("containers",))
+        if fields is None:
+            return
+        try:
+            document_id = goods_transfer.create_transfer(user_id, order_id, number, fields)
+        except goods_transfer.TransferError as error:
+            messages = {
+                "Waybill, warehouse receipt or sale allocation not found": "transfer.invalid_sale",
+                "Container not found or already transferred": "transfer.already_outbound",
+                "Part of this receipt was already transferred": "transfer.partial_outbound",
+                "Warehouse receipt has no containers": "transfer.invalid_receipt",
+                "Invalid warehouse receipt": "transfer.invalid_receipt",
+                "Invalid warehouse container numbers": "transfer.invalid_receipt",
+                "Warehouse weight or unit is missing": "transfer.invalid_receipt",
+                "Invalid weight": "transfer.invalid_receipt",
+                "Invalid warehouse package count": "transfer.invalid_receipt",
+                "Gross weight is less than net weight": "transfer.invalid_receipt",
+                "Transfer text is too long to fit the notice": "transfer.text_invalid",
+                "Transfer text cannot contain control characters": "transfer.text_invalid",
+            }
+            self._send_error_json(400, "invalid_transfer", self._t(messages.get(str(error), "transfer.invalid")))
+            return
+        except goods_transfer.TransferTemplateError:
+            logging.exception("Could not render goods transfer notice for order %s", order_id)
+            self._send_error_json(500, "transfer_template_failed", self._t("transfer.failed"))
+            return
+        except (db_manager.DatabaseError, json.JSONDecodeError):
+            logging.exception("Could not save goods transfer for order %s", order_id)
+            self._send_error_json(500, "transfer_save_failed", self._t("transfer.failed"))
+            return
+        self._send_json({"document_id": document_id}, 201)
 
     def _handle_delete_related_document(self, user_id, order_id, document_id):
         try:
@@ -1601,6 +1644,16 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlsplit(self.path)
+        transfer_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)/goods-transfers", parsed.path
+        )
+        if transfer_match is not None and int(transfer_match.group(1)) < 2 ** 63:
+            user = self._require_user()
+            if user is not None:
+                self._handle_create_goods_transfer(
+                    user[0], int(transfer_match.group(1)), unquote(transfer_match.group(2)),
+                )
+            return
         sales_order_id = self._sales_order_id(parsed.path)
         if sales_order_id is not None:
             user = self._require_user()

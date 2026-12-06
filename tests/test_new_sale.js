@@ -7,6 +7,7 @@ const vm = require("node:vm");
 const app = fs.readFileSync(path.join(__dirname, "..", "frontend", "app.js"), "utf8");
 const sale = fs.readFileSync(path.join(__dirname, "..", "frontend", "new_sale.js"), "utf8");
 const page = fs.readFileSync(path.join(__dirname, "..", "frontend", "new_sale.html"), "utf8");
+const messages = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "locales", "messages.json"), "utf8"));
 
 function element() {
 	return {
@@ -19,10 +20,17 @@ function element() {
 }
 
 test("sales page creates buyers and saves multiple sales for the order", async () => {
+	for (const locale of ["zh-CN", "en"]) {
+		for (const term of ["bonded", "cleared"]) {
+			assert.match(messages[locale][`sale.term_exw_${term}_zh`], /^仓库交货（EXW）/);
+		}
+	}
 	for (const unit of ["USD/MT", "CNY/MT", "USC/LB", "CNY/LB", "USD/KG", "CNY/KG"]) {
 		assert.ok(page.includes(`value="${unit}"`));
 	}
 	assert.ok(page.indexOf("sale.current_information") < page.indexOf("sale.generate_contract"));
+	assert.match(page, /id="sale-delivery-place" value="QINGDAO"/);
+	assert.match(page, /id="sale-delivery-place-zh" value="青岛"/);
 	const elements = new Map();
 	const body = element();
 	const document = {
@@ -46,7 +54,13 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 			}); }
 		},
 		App: {
-			t(key) { return key; },
+			t(key, values = {}) {
+				if (!key.startsWith("sale.term_")) return key;
+				return Object.entries(values).reduce(
+					(text, [name, value]) => text.replaceAll(`{${name}}`, value),
+					messages["zh-CN"][key],
+				);
+			},
 			setNotice(message) { notice = message; },
 			async download(url) { downloads.push(url); return "sales-contract.pdf"; },
 			async api(url, options = {}) {
@@ -92,6 +106,7 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 			buyer_id: 4, buyer_name: "Buyer", currency: "USD", price_currency: "USD",
 			price_unit: "LB", unit_price: "0.123456", quantity: "1000", quantity_unit: "LB",
 			delivery_date: "2027-01-10", total_amount: "123.46",
+			price_term: "EXW_CLEARED", delivery_place: "SHANGHAI", delivery_place_zh: "上海",
 			waybills: [{ bl_number: "BL-1", quantity: "1000", quantity_unit: "LB" }],
 		};
 		let payload;
@@ -120,11 +135,16 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 		assert.equal(elements.get("sale-unit").value, "USC/LB");
 		assert.equal(elements.get("sale-price").value, "12.3456");
 		assert.equal(elements.get("sale-seller").value, "default");
+		assert.equal(elements.get("sale-price-term").value, "EXW_CLEARED");
+		assert.equal(elements.get("sale-delivery-place").value, "SHANGHAI");
+		assert.equal(elements.get("sale-delivery-place-zh").value, "上海");
 		assert.equal(elements.get("sale-waybills").children[0].children[0].children[0].checked, true);
 		await elements.get("sale-form").events.submit({ preventDefault() {} });
 		assert.equal(payload.currency, "USD");
 		assert.equal(payload.price_currency, "USC");
 		assert.equal(payload.unit_price, "12.3456");
+		assert.equal(payload.price_term, "EXW_CLEARED");
+		assert.equal(payload.delivery_place_zh, "上海");
 		assert.deepEqual(payload.waybills, record.waybills);
 	});
 	vm.runInContext(app, context);
@@ -147,6 +167,11 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	assert.match(document.getElementById("sale-seller-details").textContent, /Seller Address/);
 	assert.match(document.getElementById("sale-buyer-details").textContent, /Address/);
 	document.getElementById("sale-unit").value = "USD/KG";
+	document.getElementById("sale-price-term").value = "EXW_BONDED";
+	document.getElementById("sale-delivery-place").value = "QINGDAO";
+	document.getElementById("sale-delivery-place-zh").value = "青岛";
+	elements.get("sale-form").events.input();
+	assert.match(elements.get("sale-current-info").textContent, /EXW QINGDAO BONDED WAREHOUSE.*青岛保税仓库/);
 	document.getElementById("sale-price").value = "1.25";
 	document.getElementById("sale-quantity").value = "200";
 	document.getElementById("sale-quantity-unit").value = "MT";
@@ -182,6 +207,9 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	assert.equal(payload.buyer_id, "4");
 	assert.equal(payload.seller_id, "9");
 	assert.equal(payload.price_unit, "KG");
+	assert.equal(payload.price_term, "EXW_BONDED");
+	assert.equal(payload.delivery_place, "QINGDAO");
+	assert.equal(payload.delivery_place_zh, "青岛");
 	assert.equal(payload.currency, "USD");
 	assert.equal(payload.quantity, "200");
 	assert.equal(payload.quantity_unit, "MT");
@@ -196,6 +224,12 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	assert.equal(elements.get("sale-generate-contract").disabled, false);
 	await elements.get("sale-generate-contract").events.click();
 	assert.equal(downloads.at(-1), "/api/orders/5/sales/1/contract");
+	elements.get("sale-delivery-place").value = "SHANGHAI";
+	elements.get("sale-form").reportValidity = () => false;
+	await elements.get("sale-generate-contract").events.click();
+	assert.equal(downloads.length, 1);
+	elements.get("sale-delivery-place").value = "QINGDAO";
+	delete elements.get("sale-form").reportValidity;
 	document.getElementById("sale-price").value = "1.50";
 	document.getElementById("sale-unit").value = "USC/LB";
 	document.getElementById("sale-quantity").value = "100";

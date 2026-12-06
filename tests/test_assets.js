@@ -29,6 +29,9 @@ test("waybill list table keeps cells on one line and scrolls horizontally", () =
 });
 
 test("assets page renders every user order and waybill", async () => {
+	const progress = { shipment_percent: 10, documents_percent: 20, warehouse_percent: 30,
+		sales_percent: 40, missing_waybill_weights: 0, uncounted_documents: 0,
+		invalid_warehouse_weights: 0, invalid_sales: 0 };
 	const elements = new Map([
 		["assets-orders-list", element()],
 		["assets-waybills-list", element()],
@@ -57,11 +60,11 @@ test("assets page renders every user order and waybill", async () => {
 						{ id: 2, created_at: "2026-11-02", batch_number: "B2",
 							product: "棉花", origin: "苏丹",
 							quantity_tons: 20, package_unit: "BALES", supplier_price_usd_per_ton: 1100,
-							supplier_quote_basis: "CIF" },
+							supplier_quote_basis: "CIF", progress },
 						{ id: 1, created_at: "2026-11-01", batch_number: "B1",
 							product: "棉花", origin: "新疆",
 							quantity_tons: 10, package_unit: "CARTONS", supplier_price_usd_per_ton: 1000,
-							supplier_quote_basis: "FOB" },
+							supplier_quote_basis: "FOB", progress },
 					],
 				};
 				if (url === "/api/waybills") return {
@@ -138,7 +141,9 @@ test("assets page renders every user order and waybill", async () => {
 	assert.equal(ordersTable.children[0].children[0].children[6].textContent, "order.package_unit");
 	assert.equal(ordersTable.children[1].children[0].children[6].textContent, "BALES");
 	assert.equal(ordersTable.children[1].children[1].children[6].textContent, "CARTONS");
-	assert.equal(ordersTable.children[1].children[0].children[8].children[0].href, "order_detail.html?id=2");
+	assert.equal(ordersTable.children[0].children[0].children[8].textContent, "order.progress");
+	assert.match(ordersTable.children[1].children[0].children[8].textContent, /order\.progress_warehouse: 30%/);
+	assert.equal(ordersTable.children[1].children[0].children[9].children[0].href, "order_detail.html?id=2");
 	assert.equal(waybillsTable.children[1].children[0].children[5].textContent, "21000");
 	assert.equal(waybillsTable.children[1].children[0].children[10].children[0].href, "order_docs.html?id=2");
 });

@@ -28,6 +28,21 @@ WEIGHT_UNIT_ALIASES = {
     "LB": "LB",
     "LBS": "LB",
 }
+PRICE_TERMS = {
+    "CIF": ("CIF {place}", "成本、保险费加运费（CIF）{place}"),
+    "EXW_BONDED": ("EXW {place} BONDED WAREHOUSE", "仓库交货（EXW）{place}保税仓库"),
+    "EXW_CLEARED": ("EXW {place} AFTER CLEARANCE", "仓库交货（EXW）{place}（清关后）"),
+}
+PRICE_TERM_FIELDS = ("price_term", "delivery_place", "delivery_place_zh")
+
+
+def format_price_term(term, place, place_zh):
+    if term is None and place is None and place_zh is None:
+        return None, None
+    if term not in PRICE_TERMS or not place or not place_zh:
+        raise ValueError("Invalid sale price term")
+    english, chinese = PRICE_TERMS[term]
+    return english.format(place=place), chinese.format(place=place_zh)
 
 
 class OrderNotFound(ValueError):
@@ -39,6 +54,10 @@ class SaleAllocationError(ValueError):
 
 
 class SaleInventoryError(SaleAllocationError):
+    pass
+
+
+class SaleDeliveredError(SaleAllocationError):
     pass
 
 
@@ -147,7 +166,8 @@ def list_sales(user_id, order_id=None):
         rows = connection.execute(
             f"""SELECT id, order_id, buyer_id, seller_id, buyer_name, buyer_address, seller_name, seller_address,
                       product, currency, price_unit, unit_price, quantity, quantity_unit,
-                      price_currency, total_amount, delivery_date, created_at
+                      price_currency, total_amount, delivery_date, created_at,
+                      price_term, delivery_place, delivery_place_zh
                       , (SELECT short_name FROM suppliers WHERE suppliers.id = buyer_id) AS buyer_short_name
                FROM sales WHERE {where} ORDER BY id DESC""",
             parameters,
@@ -159,6 +179,12 @@ def list_sales(user_id, order_id=None):
                ORDER BY sw.rowid""",
             parameters,
         ).fetchall()
+        transfers = connection.execute(
+            f"""SELECT g.sale_id, g.BL_NUMBER, g.net_weight_kg
+                FROM goods_transfers g JOIN sales s ON s.id = g.sale_id
+                WHERE s.user_id = ? {"AND s.order_id = ?" if order_id is not None else ""}""",
+            parameters,
+        ).fetchall()
     by_sale = {}
     for allocation in allocations:
         by_sale.setdefault(allocation[0], []).append({
@@ -166,18 +192,30 @@ def list_sales(user_id, order_id=None):
             "quantity": allocation[2],
             "quantity_unit": allocation[3],
         })
+    delivered = {}
+    for sale_id, number, weight in transfers:
+        by_waybill = delivered.setdefault(sale_id, {})
+        by_waybill[number] = by_waybill.get(number, Decimal(0)) + Decimal(weight)
     sales = []
     for row in rows:
         sale = dict(row)
         if sale["quantity_unit"] is None:
             sale["quantity_unit"] = sale["price_unit"]
         sale["price_currency"] = sale["price_currency"] or sale["currency"]
+        sale["price_term_en"], sale["price_term_zh"] = format_price_term(
+            *(sale[field] for field in PRICE_TERM_FIELDS)
+        )
         if sale["total_amount"] is None:
             sale["total_amount"] = _sale_total(
                 sale["unit_price"], sale["price_unit"], sale["quantity"], sale["quantity_unit"],
                 sale["price_currency"],
             )
         sale["waybills"] = by_sale.get(sale["id"], [])
+        by_waybill = delivered.get(sale["id"], {})
+        sale["delivered_by_waybill_kg"] = {
+            number: format(weight, "f") for number, weight in by_waybill.items()
+        }
+        sale["delivered_weight_kg"] = format(sum(by_waybill.values(), Decimal(0)), "f")
         sales.append(sale)
     return sales
 
@@ -187,8 +225,24 @@ def save_sale(user_id, order_id, fields, sale_id=None):
         "buyer_id", "seller_id", "currency", "price_unit", "unit_price",
         "quantity", "delivery_date", "waybills",
     }
-    if not required <= fields.keys() or fields.keys() - required - {"quantity_unit", "price_currency"}:
+    if not required <= fields.keys() or fields.keys() - required - {
+        "quantity_unit", "price_currency", *PRICE_TERM_FIELDS,
+    }:
         raise ValueError("Invalid sale fields")
+    supplied_terms = fields.keys() & set(PRICE_TERM_FIELDS)
+    if supplied_terms and supplied_terms != set(PRICE_TERM_FIELDS):
+        raise ValueError("Incomplete sale price term")
+    if supplied_terms:
+        term, place, place_zh = (fields[key].strip() for key in PRICE_TERM_FIELDS)
+        if any(
+            len(value) > 200 or any(char in "{}\r\n" or ord(char) < 32 for char in value)
+            for value in (place, place_zh)
+        ):
+            raise ValueError("Invalid delivery place")
+        format_price_term(term, place, place_zh)
+        term_values = (term, place, place_zh)
+    else:
+        term_values = None
     buyer_id = _positive_id(fields["buyer_id"])
     seller_id = fields["seller_id"]
     if seller_id != "default":
@@ -256,6 +310,15 @@ def save_sale(user_id, order_id, fields, sale_id=None):
             ).fetchone()
             if previous is None:
                 return None
+            delivered_rows = connection.execute(
+                "SELECT DISTINCT BL_NUMBER FROM goods_transfers WHERE sale_id = ?",
+                (sale_id,),
+            ).fetchall()
+            if delivered_rows:
+                if previous["buyer_id"] != buyer_id or previous["seller_id"] != str(seller_id):
+                    raise SaleDeliveredError("Cannot change parties of a delivered sale")
+                if any(row["BL_NUMBER"] not in numbers for row in delivered_rows):
+                    raise SaleDeliveredError("Cannot remove a waybill with deliveries")
         for number in numbers:
             waybill = connection.execute(
                 "SELECT BL_NET_WEIGHT, WEIGHT_UNIT FROM waybills WHERE BL_NUMBER = ? AND order_id = ?",
@@ -316,14 +379,21 @@ def save_sale(user_id, order_id, fields, sale_id=None):
             fields["price_unit"], unit_price, quantity, quantity_unit,
             total_amount, fields["delivery_date"], price_currency, str(seller_id),
         )
+        if term_values is None:
+            term_values = (
+                tuple(previous[key] for key in PRICE_TERM_FIELDS)
+                if previous is not None else (None, None, None)
+            )
+        values += term_values
         if previous is None:
             cursor = connection.execute(
                 """INSERT INTO sales
                (order_id, user_id, buyer_id, seller_name, seller_address,
                 seller_foreign_bank_account, seller_cny_bank_account, buyer_name,
                 buyer_address, product, currency, price_unit, unit_price, quantity,
-                quantity_unit, total_amount, delivery_date, price_currency, seller_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                quantity_unit, total_amount, delivery_date, price_currency, seller_id,
+                price_term, delivery_place, delivery_place_zh)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (order_id, user_id, *values),
             )
             sale_id = cursor.lastrowid
@@ -333,7 +403,8 @@ def save_sale(user_id, order_id, fields, sale_id=None):
                    seller_foreign_bank_account = ?, seller_cny_bank_account = ?, buyer_name = ?,
                    buyer_address = ?, product = ?, currency = ?, price_unit = ?, unit_price = ?,
                    quantity = ?, quantity_unit = ?, total_amount = ?, delivery_date = ?,
-                   price_currency = ?, seller_id = ? WHERE id = ? AND order_id = ? AND user_id = ?""",
+                   price_currency = ?, seller_id = ?, price_term = ?, delivery_place = ?,
+                   delivery_place_zh = ? WHERE id = ? AND order_id = ? AND user_id = ?""",
                 (*values, sale_id, order_id, user_id),
             )
             connection.execute("DELETE FROM sale_waybills WHERE sale_id = ?", (sale_id,))
@@ -359,6 +430,7 @@ def delete_sale(user_id, order_id, sale_id):
         ).fetchone()
         if not exists:
             return 0
+        db_manager.delete_goods_transfers(connection, user_id, order_id, sale_id=sale_id)
         connection.execute("DELETE FROM sale_waybills WHERE sale_id = ?", (sale_id,))
         connection.execute(
             "DELETE FROM sales WHERE id = ? AND order_id = ? AND user_id = ?",

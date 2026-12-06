@@ -29,13 +29,15 @@ const WAYBILL_METADATA_FIELDS = [
 	["origin", "market.cotton_column.origin"],
 ];
 
-function appendWarehouseReceipt(container, receipt) {
+function appendWarehouseReceipt(container, receipt, waybill, orderId, onSaved, next) {
 	if (!receipt || !Array.isArray(receipt.containers) || !receipt.containers.length) return;
 	const section = document.createElement("section");
 	section.className = "warehouse-receipt";
 	const heading = document.createElement("h3");
 	heading.textContent = App.t("warehouse_receipt.title");
 	section.append(heading);
+	const transferActions = document.createElement("div");
+	section.append(transferActions);
 	const summary = document.createElement("div");
 	summary.className = "warehouse-receipt-summary";
 	const totals = [
@@ -86,6 +88,7 @@ function appendWarehouseReceipt(container, receipt) {
 	}
 	table.append(thead, tbody);
 	section.append(table);
+	setupTransferSelection(transferActions, table, waybill, orderId, onSaved, next);
 	container.append(section);
 }
 
@@ -201,7 +204,9 @@ async function initOrderDocumentsPage() {
 			remove.className = "delete";
 			remove.textContent = App.t("order.document.delete");
 			remove.addEventListener("click", async () => {
-				if (!await App.confirm(App.t("order.document.confirm_delete", {
+				const confirmKey = file.category === "goods_transfer_notice"
+					? "transfer.confirm_delete" : "order.document.confirm_delete";
+				if (!await App.confirm(App.t(confirmKey, {
 					filename: file.filename,
 				}))) return;
 				remove.disabled = true;
@@ -210,6 +215,9 @@ async function initOrderDocumentsPage() {
 						method: "DELETE",
 					});
 					await load();
+					if (file.category === "goods_transfer_notice") {
+						await loadSalesList(document.getElementById("order-sales-list"), `/api/orders/${id}/sales`, next);
+					}
 				} catch (error) {
 					handleUnauthorized(error, next);
 					remove.disabled = false;
@@ -322,7 +330,6 @@ async function initOrderDocumentsPage() {
 						warning.textContent = App.t(`waybill.${file.analysis.waybill_error}`);
 						item.append(warning);
 					}
-					appendWarehouseReceipt(item, file.analysis?.warehouse_receipt);
 					appendRelatedFileActions(item, file);
 				} else {
 					const filename = document.createElement("div");
@@ -612,7 +619,7 @@ async function initOrderDocumentsPage() {
 				table.append(thead, tbody);
 				renderRow();
 				wrapper.append(caption, table);
-				appendWarehouseReceipt(wrapper, waybill.warehouse_receipt);
+				appendWarehouseReceipt(wrapper, waybill.warehouse_receipt, waybill, id, refreshTransferData, next);
 				section.append(wrapper);
 			}
 			list.append(section);
@@ -786,11 +793,17 @@ async function initOrderDocumentsPage() {
 			data.waybills || [],
 			data.sales || [],
 		);
+		renderTransferRecords(document.getElementById("order-transfer-list"), data.goods_transfers || [], id, next, refreshTransferData);
 		if ((data.related_documents || []).some(
 			(file) => file.analysis_status === "pending",
 		)) {
 			startPolling();
 		}
+	}
+
+	async function refreshTransferData() {
+		await load();
+		await loadSalesList(document.getElementById("order-sales-list"), `/api/orders/${id}/sales`, next, true);
 	}
 
 	render([]);

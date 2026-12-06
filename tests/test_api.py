@@ -19,6 +19,7 @@ from unittest.mock import patch
 import docs_analysis.ai_analysis as ai_analysis
 import api_server
 import db_manager
+import goods_transfer
 import docs_analysis.excel_analysis as excel_analysis
 import docs_analysis.image_analysis as image_analysis
 import order_manager
@@ -26,6 +27,9 @@ import docs_analysis.pdf_analysis as pdf_analysis
 import pandas as pd
 from openpyxl import Workbook
 from pypdf import PdfReader
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.units import mm
+from reportlab.pdfbase import pdfmetrics
 from tests.test_coo_integration import certificate_result
 
 
@@ -1294,10 +1298,31 @@ class ApiIntegrationTests(unittest.TestCase):
             "currency": "USD", "price_currency": "USC", "price_unit": "LB",
             "unit_price": "75", "quantity": "10", "quantity_unit": "MT",
             "delivery_date": "2027-01-10",
+            "price_term": "EXW_BONDED", "delivery_place": "SHANGHAI",
+            "delivery_place_zh": "上海",
             "waybills": [{"bl_number": "BL-1", "quantity": "10", "quantity_unit": "MT"}],
         }
+        for changes in (
+            {"price_term": "BAD"}, {"delivery_place": " "},
+            {"delivery_place_zh": "{bad}"}, {"delivery_place": "A\nB"},
+        ):
+            self.assertEqual(self.request(
+                "/api/orders/1/sales", "POST", body({**sale, **changes}), headers
+            ).code, 400)
+        incomplete = {key: value for key, value in sale.items() if key != "delivery_place_zh"}
+        self.assertEqual(self.request("/api/orders/1/sales", "POST", body(incomplete), headers).code, 400)
         saved = self.request("/api/orders/1/sales", "POST", body(sale), headers)
         sale_id = json.loads(saved.read())["sale"]["id"]
+        listed = json.loads(self.request("/api/orders/1/sales").read())["sales"][0]
+        self.assertEqual(listed["price_term_en"], "EXW SHANGHAI BONDED WAREHOUSE")
+        self.assertEqual(listed["price_term_zh"], "仓库交货（EXW）上海保税仓库")
+        legacy_patch = {key: value for key, value in sale.items()
+                        if key not in {"price_term", "delivery_place", "delivery_place_zh"}}
+        self.assertEqual(self.request(
+            f"/api/orders/1/sales/{sale_id}", "PATCH", body(legacy_patch), headers
+        ).code, 200)
+        listed = json.loads(self.request("/api/sales").read())["sales"][0]
+        self.assertEqual(listed["price_term_en"], "EXW SHANGHAI BONDED WAREHOUSE")
         response = self.request(f"/api/orders/1/sales/{sale_id}/contract")
 
         self.assertEqual(response.code, 200)
@@ -1309,6 +1334,16 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertIn("SUDANESE COTTON SALES CONTRACT", text)
         self.assertIn("卖方公司", text)
         self.assertIn("BL-1", text)
+        self.assertIn("EXW SHANGHAI BONDED WAREHOUSE", text)
+        self.assertIn("仓库交货（EXW）上海保税仓库", text)
+        changed = {**sale, "price_term": "CIF", "delivery_place": "QINGDAO",
+                   "delivery_place_zh": "青岛"}
+        self.assertEqual(self.request(
+            f"/api/orders/1/sales/{sale_id}", "PATCH", body(changed), headers
+        ).code, 200)
+        listed = json.loads(self.request("/api/orders/1/sales").read())["sales"][0]
+        self.assertEqual(listed["price_term_en"], "CIF QINGDAO")
+        self.assertEqual(listed["price_term_zh"], "成本、保险费加运费（CIF）青岛")
 
     def test_sales_weight_conversion_and_legacy_sales(self):
         headers = {"Content-Type": "application/json"}
@@ -1560,9 +1595,10 @@ class ApiIntegrationTests(unittest.TestCase):
             db_manager.initialize_sales(connection)
             self.assertEqual(
                 connection.execute(
-                    "SELECT price_unit, quantity, quantity_unit, total_amount, price_currency, seller_id FROM sales"
+                    "SELECT price_unit, quantity, quantity_unit, total_amount, price_currency, seller_id, "
+                    "price_term, delivery_place, delivery_place_zh FROM sales"
                 ).fetchone(),
-                ("LB", "10", None, None, None, None),
+                ("LB", "10", None, None, None, None, None, None, None),
             )
 
     def test_auth_manager_preserves_login_and_logout_api_behavior(self):
@@ -1788,7 +1824,29 @@ Gross/Net Weight: 120000/98500 KGS
 
         self.assertEqual(progress()["documents_percent"], 0)
         self.assertEqual(progress()["shipment_percent"], 0)
+        self.assertEqual(progress()["warehouse_percent"], 0)
         self.assertEqual(progress()["sales_percent"], 0)
+
+        def warehouse(weight, unit):
+            return db_manager.create_order_related_document(
+                1, 1, "warehouse.xlsx", "application/vnd.ms-excel", b"excel",
+                {"category": "warehouse_manifest", "warehouse_receipt": {
+                    "total_net_weight": weight, "weight_unit": unit,
+                }},
+            )["id"]
+
+        first_manifest = warehouse("1,000", "KG")
+        warehouse("0.5", "MT")
+        invalid_manifest = warehouse("10", "unknown")
+        result = progress()
+        self.assertEqual(result["warehouse_percent"], 75)
+        self.assertEqual(result["invalid_warehouse_weights"], 1)
+        listed = json.loads(self.request("/api/orders").read())["orders"]
+        self.assertEqual(listed[0]["progress"], result)
+        self.assertEqual(db_manager.delete_order_related_document(1, 1, first_manifest), 1)
+        self.assertEqual(progress()["warehouse_percent"], 25)
+        self.assertEqual(db_manager.delete_order_related_document(1, 1, invalid_manifest), 1)
+        self.assertEqual(progress()["invalid_warehouse_weights"], 0)
 
         def analyze(text):
             doc = db_manager.create_order_related_document(1, 1, "doc.pdf", "application/pdf", b"pdf")
@@ -1848,6 +1906,7 @@ Gross/Net Weight: 120000/98500 KGS
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             connection.execute("UPDATE orders SET quantity_tons = 0 WHERE id = 1")
         self.assertIsNone(progress()["shipment_percent"])
+        self.assertIsNone(progress()["warehouse_percent"])
         self.assertIsNone(progress()["sales_percent"])
         self.assertEqual(self.request("/api/logout", "POST").code, 200)
         headers = {"Content-Type": "application/json"}
@@ -2075,6 +2134,285 @@ Gross/Net Weight: 120000/98500 KGS
             json.loads(response.read())["waybills"][0]["warehouse_receipt"],
             waybill["warehouse_receipt"],
         )
+        self.assertEqual(json.loads(self.request("/api/orders/1").read())["progress"]["warehouse_percent"], 5000)
+        with patch.object(api_server.threading, "Thread", ImmediateThread):
+            second = self.request(
+                "/api/orders/1/documents/related_documents", "POST", body,
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+        self.assertEqual(second.code, 201)
+        self.assertEqual(len(db_manager.list_waybills(1, 1)), 1)
+        self.assertEqual(json.loads(self.request("/api/orders/1").read())["progress"]["warehouse_percent"], 10000)
+        self.assertEqual(db_manager.delete_order_related_document(1, 1, document["id"]), 1)
+        self.assertEqual(json.loads(self.request("/api/orders/1").read())["progress"]["warehouse_percent"], 5000)
+
+    def test_goods_transfer_tracks_delivery_and_rolls_back_on_delete(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value, ensure_ascii=False).encode()
+        self.assertEqual(self.register().code, 201)
+        profile = {
+            "company_name": "Seller", "company_name_zh": "卖方公司",
+            "company_address": "Address", "foreign_bank_account": "", "cny_bank_account": "",
+        }
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body(profile), headers).code, 200)
+        buyer = self.request("/api/suppliers", "POST", body({
+            "short_name": "BUY", "company_name": "买方公司",
+            "company_address": "Address", "bank_account": "",
+        }), headers)
+        buyer_id = str(json.loads(buyer.read())["supplier"]["id"])
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders (user_id, product, source_quotation_product, benchmark_source,
+                   quantity_tons, supplier_price_usd_per_ton, supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, 'Cotton', 'cotton', 'manual', 1, 1000, 'CIF', '{}', '{}')"""
+            )
+        receipt = {
+            "weight_unit": "KG", "total_net_weight": "500", "total_gross_weight": "520",
+            "total_package_count": "20", "weighing_place": "青岛仓库",
+            "containers": [
+                {"container_number": "AAA1", "gross_weight": "312", "net_weight": "300", "package_count": "12"},
+                {"container_number": "BBB2", "gross_weight": "208", "net_weight": "200", "package_count": "8"},
+            ],
+        }
+        doc = db_manager.create_order_related_document(1, 1, "manifest.xlsx", "application/vnd.ms-excel", b"x")
+        db_manager.update_order_related_analysis(doc["id"], 1, 1, {
+            "category": "warehouse_manifest", "fields": {"BL_NUMBER": "BL-1"},
+            "waybill": {"BL_NUMBER": "BL-1", "BL_NET_WEIGHT": "500", "WEIGHT_UNIT": "KG"},
+            "warehouse_receipt": receipt,
+        })
+        sale = {
+            "buyer_id": buyer_id, "seller_id": "default", "currency": "CNY",
+            "price_unit": "KG", "unit_price": "1", "quantity": "400", "quantity_unit": "KG",
+            "delivery_date": "2027-01-10",
+            "waybills": [{"bl_number": "BL-1", "quantity": "400", "quantity_unit": "KG"}],
+        }
+        response = self.request("/api/orders/1/sales", "POST", body(sale), headers)
+        self.assertEqual(response.code, 201)
+        sale_id = json.loads(response.read())["sale"]["id"]
+        second_sale = {**sale, "quantity": "100", "waybills": [
+            {"bl_number": "BL-1", "quantity": "100", "quantity_unit": "KG"}]}
+        response = self.request("/api/orders/1/sales", "POST", body(second_sale), headers)
+        self.assertEqual(response.code, 201)
+        other_sale_id = json.loads(response.read())["sale"]["id"]
+        path = "/api/orders/1/waybills/BL-1/goods-transfers"
+        request = {"sale_id": str(sale_id), "container_number": "", "custodian": "青岛仓库", "date": "2026-12-06"}
+        with self.assertRaises(goods_transfer.TransferError):
+            goods_transfer.create_transfer(2, 1, "BL-1", request)
+        response = self.request(path, "POST", body(request), headers)
+        self.assertEqual(response.code, 201)
+        full_over_sale = json.loads(response.read())["document_id"]
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(next(item for item in details["sales"] if item["id"] == sale_id)["delivered_weight_kg"], "500")
+        self.assertEqual(self.request(path, "POST", body(request), headers).code, 400)
+        self.assertEqual(self.request(path, "POST", body({
+            **request, "sale_id": str(other_sale_id), "container_number": "AAA1",
+        }), headers).code, 400)
+        self.assertEqual(self.request(f"/api/orders/1/sales/{sale_id}", "PATCH", body(sale), headers).code, 200)
+        self.assertEqual(self.request(f"/api/orders/1/related-documents/{full_over_sale}", "DELETE").code, 200)
+        self.assertEqual(self.request(f"/api/orders/1/sales/{other_sale_id}", "DELETE").code, 200)
+        request["container_number"] = "AAA1"
+        self.assertEqual(self.request(path, "POST", body({**request, "custodian": "仓" * 200}), headers).code, 400)
+        with patch.object(goods_transfer, "TEMPLATE", Path(self.temp_dir.name) / "missing.xlsx"):
+            self.assertEqual(self.request(path, "POST", body(request), headers).code, 500)
+        self.assertEqual(db_manager.list_waybills(1, 1)[0]["outbound_containers"], [])
+        response = self.request(path, "POST", body(request), headers)
+        self.assertEqual(response.code, 201)
+        transfer_doc = json.loads(response.read())["document_id"]
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(details["waybills"][0]["outbound_containers"], ["AAA1"])
+        self.assertEqual(details["sales"][0]["delivered_weight_kg"], "300")
+        pdf = self.request(f"/api/orders/1/related-documents/{transfer_doc}/content")
+        text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf.read())).pages)
+        for expected in ("货物转让通知", "青岛仓库", "买方公司", "卖方公司", "AAA1", "2026-12-13"):
+            self.assertIn(expected, text)
+        other_doc = db_manager.create_order_related_document(1, 1, "new.xlsx", "application/vnd.ms-excel", b"x")
+        updated_receipt = {**receipt, "total_net_weight": "501"}
+        db_manager.update_order_related_analysis(other_doc["id"], 1, 1, {
+            "category": "warehouse_manifest", "fields": {"BL_NUMBER": "BL-1"},
+            "waybill": {"BL_NUMBER": "BL-1"}, "warehouse_receipt": updated_receipt,
+        })
+        self.assertEqual(db_manager.list_waybills(1, 1)[0]["warehouse_receipt"], receipt)
+        documents = db_manager.list_order_related_documents(1, 1)
+        self.assertEqual(next(d for d in documents if d["id"] == other_doc["id"])["analysis"]["waybill_error"],
+                         "warehouse_transfer_locked")
+        self.assertEqual(self.request(path, "POST", body(request), headers).code, 400)
+        self.assertEqual(self.request(path, "POST", body({**request, "container_number": ""}), headers).code, 400)
+        reduced = {**sale, "quantity": "200", "waybills": [
+            {"bl_number": "BL-1", "quantity": "200", "quantity_unit": "KG"}]}
+        self.assertEqual(self.request(f"/api/orders/1/sales/{sale_id}", "PATCH", body(reduced), headers).code, 200)
+        response = self.request(path, "POST", body({**request, "container_number": "BBB2"}), headers)
+        self.assertEqual(response.code, 201)
+        second_transfer = json.loads(response.read())["document_id"]
+        self.assertEqual(self.request(path, "POST", body({**request, "container_number": "BBB2"}), headers).code, 400)
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(details["sales"][0]["delivered_weight_kg"], "500")
+        self.assertEqual(self.request(f"/api/orders/1/related-documents/{second_transfer}", "DELETE").code, 200)
+        self.assertEqual(self.request(
+            f"/api/orders/1/related-documents/{transfer_doc}", "DELETE"
+        ).code, 200)
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(details["waybills"][0]["outbound_containers"], [])
+        self.assertEqual(details["sales"][0]["delivered_weight_kg"], "0")
+        sale["quantity"] = "500"
+        sale["waybills"][0]["quantity"] = "500"
+        self.assertEqual(self.request(f"/api/orders/1/sales/{sale_id}", "PATCH", body(sale), headers).code, 200)
+        response = self.request(path, "POST", body({**request, "container_number": ""}), headers)
+        self.assertEqual(response.code, 201)
+        full_document = json.loads(response.read())["document_id"]
+        pdf = self.request(f"/api/orders/1/related-documents/{full_document}/content")
+        text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf.read())).pages)
+        for expected in ("单号", "BL-1", "500", "520"):
+            self.assertIn(expected, text)
+        self.assertEqual(set(db_manager.list_waybills(1, 1)[0]["outbound_containers"]), {"AAA1", "BBB2"})
+        self.assertEqual(self.request(f"/api/orders/1/related-documents/{full_document}", "DELETE").code, 200)
+
+        def create_same_container():
+            try:
+                return goods_transfer.create_transfer(1, 1, "BL-1", request)
+            except goods_transfer.TransferError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: create_same_container(), range(2)))
+        self.assertEqual(sum(result is not None for result in results), 1)
+        full_document = next(result for result in results if result is not None)
+        self.assertEqual(self.request(f"/api/orders/1/sales/{sale_id}", "DELETE").code, 200)
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(details["waybills"][0]["outbound_containers"], [])
+        self.assertFalse(any(item["id"] == full_document for item in details["related_documents"]))
+
+    def test_warehouse_weighing_place_variants(self):
+        for row in (["计重地点", "青岛仓库"], ["计重地点：青岛仓库"]):
+            with self.subTest(row=row):
+                self.assertEqual(excel_analysis._find_weighing_place([("sheet", pd.DataFrame([row]))]), "青岛仓库")
+
+    def test_goods_transfer_pdf_keeps_all_content_within_printable_margins(self):
+        rows = [{"number": f"CONTAINER{i:07}", "gross_weight": "123456.78",
+                 "net_weight": "123000.12", "packages": "1000"} for i in range(5)]
+        values = {
+            "date": "2026-12-06", "storage_end": "2026-12-13",
+            "custodian": "青岛保税仓储有限公司", "buyer": "青岛受让方贸易有限公司",
+            "seller": "青岛转让方贸易有限公司", "bl_number": "LONG-BILL-123456789",
+            "product": "棉花", "full": False, "rows": rows,
+        }
+        margin = 15 * mm
+        for selected in (rows[:1], rows):
+            with self.subTest(containers=len(selected)):
+                pdf = PdfReader(io.BytesIO(goods_transfer._render_pdf({**values, "rows": selected})))
+                self.assertEqual(len(pdf.pages), 1 if len(selected) == 1 else 2)
+                for page in pdf.pages:
+                    self.assertAlmostEqual(float(page.mediabox.width), A4[0], places=3)
+                    self.assertAlmostEqual(float(page.mediabox.height), A4[1], places=3)
+
+                    def check_text(text, cm, tm, font, size):
+                        text = text.strip()
+                        if not text:
+                            return
+                        x, y = tm[4], tm[5]
+                        width = pdfmetrics.stringWidth(text, goods_transfer.DOCUMENT_FONT, size)
+                        self.assertGreaterEqual(x, margin)
+                        self.assertLessEqual(x + width, A4[0] - margin)
+                        self.assertGreaterEqual(y - size * 0.25, margin)
+                        self.assertLessEqual(y + size, A4[1] - margin)
+
+                    def check_line(operator, operands, cm, tm):
+                        if operator in (b"m", b"l"):
+                            x, y = map(float, operands)
+                            self.assertGreaterEqual(x - 0.5, margin)
+                            self.assertLessEqual(x + 0.5, A4[0] - margin)
+                            self.assertGreaterEqual(y - 0.5, margin)
+                            self.assertLessEqual(y + 0.5, A4[1] - margin)
+
+                    page.extract_text(visitor_text=check_text, visitor_operand_before=check_line)
+                text = "\n".join(page.extract_text() for page in pdf.pages)
+                for row in selected:
+                    self.assertIn(row["number"], text)
+                self.assertIn(values["custodian"], text)
+                self.assertIn(values["buyer"], text)
+                self.assertIn(values["seller"], text)
+
+    def test_selected_containers_create_one_paginated_notice_and_record(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value, ensure_ascii=False).encode()
+        self.assertEqual(self.register().code, 201)
+        self.request("/api/user-profile", "PATCH", body({
+            "company_name": "Seller", "company_name_zh": "卖方",
+            "company_address": "Address", "foreign_bank_account": "", "cny_bank_account": "",
+        }), headers)
+        buyer = self.request("/api/suppliers", "POST", body({
+            "short_name": "BUY", "company_name": "买方", "company_address": "Address", "bank_account": "",
+        }), headers)
+        buyer_id = str(json.loads(buyer.read())["supplier"]["id"])
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders (user_id, product, source_quotation_product, benchmark_source,
+                   quantity_tons, supplier_price_usd_per_ton, supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, 'Cotton', 'cotton', 'manual', 1, 1000, 'CIF', '{}', '{}')"""
+            )
+        containers = [{"container_number": f"BOX{i}", "gross_weight": str(110 + i),
+                       "net_weight": str(100 + i), "package_count": str(10 + i)} for i in range(6)]
+        receipt = {"weight_unit": "KG", "total_net_weight": "615", "total_gross_weight": "675",
+                   "total_package_count": "75", "containers": containers}
+        doc = db_manager.create_order_related_document(1, 1, "manifest.xlsx", "application/vnd.ms-excel", b"x")
+        db_manager.update_order_related_analysis(doc["id"], 1, 1, {
+            "category": "warehouse_manifest", "fields": {"BL_NUMBER": "BL-1"},
+            "waybill": {"BL_NUMBER": "BL-1", "BL_NET_WEIGHT": "615", "WEIGHT_UNIT": "KG"},
+            "warehouse_receipt": receipt,
+        })
+        sale = {"buyer_id": buyer_id, "seller_id": "default", "currency": "CNY",
+                "price_unit": "KG", "unit_price": "1", "quantity": "510", "quantity_unit": "KG",
+                "delivery_date": "2027-01-10",
+                "waybills": [{"bl_number": "BL-1", "quantity": "510", "quantity_unit": "KG"}]}
+        sale_id = json.loads(self.request("/api/orders/1/sales", "POST", body(sale), headers).read())["sale"]["id"]
+        path = "/api/orders/1/waybills/BL-1/goods-transfers"
+        request = {"sale_id": str(sale_id), "custodian": "青岛仓库", "date": "2026-12-06",
+                   "containers": [{"container_number": f"BOX{i}"} for i in range(5)]}
+        self.assertEqual(self.request(path, "POST", body({**request, "containers": []}), headers).code, 400)
+        self.assertEqual(self.request(path, "POST", body({
+            **request, "containers": request["containers"] + [request["containers"][0]]
+        }), headers).code, 400)
+        response = self.request(path, "POST", body(request), headers)
+        self.assertEqual(response.code, 201)
+        document_id = json.loads(response.read())["document_id"]
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(len(details["goods_transfers"]), 1)
+        record = details["goods_transfers"][0]
+        self.assertEqual(record["document_id"], document_id)
+        self.assertEqual(record["containers"], [f"BOX{i}" for i in range(5)])
+        self.assertEqual(record["net_weight_kg"], "510")
+        self.assertEqual(details["sales"][0]["delivered_weight_kg"], "510")
+        pdf = PdfReader(io.BytesIO(self.request(f"/api/orders/1/related-documents/{document_id}/content").read()))
+        self.assertEqual(len(pdf.pages), 2)
+        text = " ".join(page.extract_text() or "" for page in pdf.pages)
+        for i in range(5):
+            self.assertIn(f"BOX{i}\n{110 + i}\n{100 + i}\n{10 + i}", text)
+        self.assertNotIn("BOX5", text)
+        self.assertEqual(self.request(path, "POST", body(request), headers).code, 400)
+        response = self.request(path, "POST", body({
+            **request, "containers": [{"container_number": "BOX5"}]
+        }), headers)
+        self.assertEqual(response.code, 201)
+        second_transfer = json.loads(response.read())["document_id"]
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(details["sales"][0]["delivered_weight_kg"], "615")
+        self.assertEqual(self.request(f"/api/orders/1/related-documents/{second_transfer}", "DELETE").code, 200)
+        self.assertEqual(self.request(f"/api/orders/1/related-documents/{document_id}", "DELETE").code, 200)
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(details["goods_transfers"], [])
+        self.assertEqual(details["waybills"][0]["outbound_containers"], [])
+        self.assertEqual(details["sales"][0]["delivered_weight_kg"], "0")
+        self.assertEqual(self.request(f"/api/orders/1/sales/{sale_id}", "PATCH", body(sale), headers).code, 200)
+        request["containers"].append({"container_number": "BOX5"})
+        response = self.request(path, "POST", body(request), headers)
+        self.assertEqual(response.code, 201)
+        full_id = json.loads(response.read())["document_id"]
+        pdf = PdfReader(io.BytesIO(self.request(f"/api/orders/1/related-documents/{full_id}/content").read()))
+        self.assertEqual(len(pdf.pages), 1)
+        text = pdf.pages[0].extract_text()
+        for expected in ("单号", "BL-1", "615", "675"):
+            self.assertIn(expected, text)
+        self.assertNotIn("BOX0", text)
+        self.assertEqual(len(json.loads(self.request("/api/orders/1/documents").read())["goods_transfers"][0]["containers"]), 6)
 
     def test_excel_customs_manifest_uses_cross_sheet_pair_layout(self):
         workbook = Workbook()

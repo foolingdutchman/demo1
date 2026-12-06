@@ -54,6 +54,32 @@ class DomesticSaleContractTests(unittest.TestCase):
         self.assertIn("75", text)
         self.assertNotIn("芝麻购销合同", text)
 
+    def test_price_terms_render_in_both_templates_with_selected_places(self):
+        examples = (
+            ("CIF", "CIF SHANGHAI", "成本、保险费加运费（CIF）上海"),
+            ("EXW_BONDED", "EXW SHANGHAI BONDED WAREHOUSE", "仓库交货（EXW）上海保税仓库"),
+            ("EXW_CLEARED", "EXW SHANGHAI AFTER CLEARANCE", "仓库交货（EXW）上海（清关后）"),
+        )
+        for term, english, chinese in examples:
+            for product in ("cotton", "sesame"):
+                with self.subTest(term=term, product=product):
+                    sale = self.sale(
+                        product=product, currency="CNY", price_currency="CNY",
+                        price_unit="MT", unit_price="15000", price_term=term,
+                        delivery_place="SHANGHAI", delivery_place_zh="上海",
+                    )
+                    text = domestic_sale_contract.render_sale_contract_text(
+                        sale, self.order(source_quotation_product=product),
+                    )
+                    self.assertIn(english, text)
+                    self.assertIn(chinese, text)
+                    if product == "cotton":
+                        self.assertNotIn("QINGDAO", text)
+
+    def test_legacy_sale_does_not_invent_a_price_term(self):
+        text = domestic_sale_contract.render_sale_contract_text(self.sale(), self.order())
+        self.assertIn("PRICE TERM:\t—", text)
+
     def test_other_product_uses_domestic_sales_template(self):
         text = domestic_sale_contract.render_sale_contract_text(
             self.sale(

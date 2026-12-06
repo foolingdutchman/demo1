@@ -28,8 +28,8 @@ This contract is made by and between the Seller and the Buyer, whereby the Selle
 价格:	{unit_price_cny}	元/磅          单价 {unit_price_usd} USC/LB,  汇率 {exchange_rate}
 5.	VALUE:	CNY	   {value_cny}
 总金额：	人民币 {value_cny}
-6.	IN COTERMS:	EXW QINGDAO BONED WAREHOUSE, CHINA
-价格条款：	中国青岛港保税仓库交货。
+6.	PRICE TERM:	{price_term}
+价格条款：	{price_term_chinese}
 7.	 DELIVERY:	The seller shall transfer the goods to the buyer within 2 working days after the contract is signed.
 交货期：	卖方于合同签订后2个工作日内货转给买方。
 8.	PAYMENT：	The buyer shall pay the full amount within 5 working days after receive the right of goods.

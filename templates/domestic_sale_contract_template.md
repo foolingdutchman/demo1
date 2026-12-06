@@ -15,7 +15,7 @@
     {?product==PEANUT_MEAL: {crop_year} Crop, Protein: {protein}%， Oil Content: {oil_content}%， Moisture: {moisture}%, FFA: {ffa}%, Alfatoxin: {alfatoxin}%.}
 2.	单价：青岛仓库装车后含9%增值税单价，人民币{price}元/吨（人民币每吨{price_chinese}）。
 3.	总价：人民币{total_price}元（人民币{total_price_chinese}）。
-4. 提货地点：青岛港卖方指定仓库，由买方自提。
+4. 价格条款：{price_term_chinese}（{price_term}），由买方自提。
 5. 提货日期：{delivery_date}前，买方应提走所采购货物，超过约定提货期限，则货物所产生的仓储费、保管费等费用由买方承担，并需支付清卖方剩余全部货款。
 6. 付款方式：货物装车、过称出实际重量后买方支付清全部货款。
 7. 收款账户名称（卖方）：{seller_name_chinese}

@@ -42,6 +42,7 @@
 		.warehouse-receipt-summary { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-bottom: 8px; color: #46546a; font-size: 13px; }
 		.warehouse-receipt table { width: max-content; min-width: 100%; border-collapse: collapse; }
 		.warehouse-receipt th, .warehouse-receipt td { padding: 8px; border: 1px solid #dfe8e5; white-space: nowrap; text-align: left; }
+		.warehouse-receipt input[type="checkbox"] { width: auto; min-height: 0; }
 		.field { margin: 0; overflow-wrap: anywhere; }
 		dt, label { color: #46546a; font-size: 13px; }
 		dd { margin: 4px 0 0; }
@@ -76,6 +77,7 @@
 			<div class="actions" id="order-detail-actions" hidden>
 				<button type="button" id="order-documents" data-i18n="order.documents"></button>
 				<button type="button" id="order-edit" data-i18n="order.edit"></button>
+				<button type="button" id="order-new-sale" data-i18n="sale.title"></button>
 				<button type="button" class="delete" id="order-delete" data-i18n="order.delete"></button>
 			</div>
 			<form id="order-edit-form" hidden>
@@ -91,6 +93,10 @@
 				<div id="order-waybill-table" aria-live="polite"></div>
 			</section>
 			<section>
+				<h2 data-i18n="transfer.records"></h2>
+				<div class="table-scroll" id="order-transfer-list" aria-live="polite"></div>
+			</section>
+			<section>
 				<h2 data-i18n="sale.existing"></h2>
 				<div id="order-sales-table" aria-live="polite"></div>
 			</section>
@@ -99,8 +105,8 @@
 	</main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="order.js?v=20261202-1"></script>
-	<script src="order_detail.js?v=20261203-sales"></script>
-	<script src="app.js?v=20261124-2006"></script>
+	<script src="order.js?v=20261206-progress"></script>
+	<script src="order_detail.js?v=20261206-transfer-delete"></script>
+	<script src="app.js?v=20261206-transfer-delete"></script>
 </body>
 </html>

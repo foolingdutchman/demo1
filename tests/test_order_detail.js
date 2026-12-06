@@ -9,8 +9,8 @@ const app = fs.readFileSync(path.join(frontend, "app.js"), "utf8");
 const order = fs.readFileSync(path.join(frontend, "order.js"), "utf8");
 const detail = fs.readFileSync(path.join(frontend, "order_detail.js"), "utf8");
 const progress = {
-	shipment_percent: 125, documents_percent: 33.3333, sales_percent: 50,
-	missing_waybill_weights: 1, uncounted_documents: 1, invalid_sales: 0,
+	shipment_percent: 125, documents_percent: 33.3333, warehouse_percent: 75.5, sales_percent: 50,
+	missing_waybill_weights: 1, uncounted_documents: 1, invalid_warehouse_weights: 0, invalid_sales: 0,
 };
 
 test("order detail renders snapshots, edits fields and confirms deletion", async () => {
@@ -58,7 +58,10 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	const calls = [];
 	const waybills = [
 		{ BL_NUMBER: "<script>", BL_NET_WEIGHT: 0, WEIGHT_UNIT: "KG", ARRIVAL_DATE: "2026-12-01" },
-		{ BL_NUMBER: "BL-2", product: "cotton", origin: "Sudan", BL_NET_WEIGHT: 5, WEIGHT_UNIT: "MT" },
+		{ BL_NUMBER: "BL-2", product: "cotton", origin: "Sudan", BL_NET_WEIGHT: 5, WEIGHT_UNIT: "MT",
+			outbound_containers: ["AAA"], warehouse_receipt: { containers: [
+				{ container_number: "AAA" }, { container_number: "BBB" },
+			] } },
 	];
 	const sales = [
 		{ id: 8, seller_name: "Seller", buyer_name: "<img onerror=alert(1)>", currency: "USD",
@@ -68,12 +71,15 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 		{ id: 9, seller_name: "Other", currency: "CNY", price_unit: "MT", quantity: 0, quantity_unit: "MT" },
 	];
 	let notice = "";
+	const downloads = [];
+	let hasTransfer = true;
 	const context = vm.createContext({
 		document, window, location: { search: "?id=5" }, URLSearchParams, Intl,
 		App: {
 			async confirm() { return confirmed; },
 			t(key, values = {}) { return key + (values.id || ""); },
 			setNotice(message) { notice = message; },
+			async download(url) { downloads.push(url); },
 			async api(url, options = {}) {
 				if (url === "/api/suppliers") {
 					return { suppliers: [
@@ -82,7 +88,16 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 					] };
 				}
 				calls.push({ url, options });
-				if (url === "/api/orders/5/documents") return { waybills };
+				if (url === "/api/orders/5/related-documents/42" && options.method === "DELETE") {
+					hasTransfer = false;
+					waybills[1].outbound_containers = [];
+					sales[0].delivered_weight_kg = "0";
+					return { ok: true };
+				}
+				if (url === "/api/orders/5/documents") return { waybills, goods_transfers: hasTransfer ? [{
+					created_at: "2026-12-06", BL_NUMBER: "BL-2", containers: ["AAA"],
+					sale_id: 8, buyer_name: "Buyer", net_weight_kg: "100", document_id: 42, filename: "notice.pdf",
+				}] : [] };
 				if (url === "/api/orders/5/sales") return { sales };
 				assert.equal(url, "/api/orders/5");
 				if (options.method === "PATCH") {
@@ -110,6 +125,16 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(waybillRows[0].children[3].textContent, "0");
 	assert.equal(waybillRows[0].children[5].textContent, "KG");
 	assert.equal(waybillRows[1].children[0].textContent, "BL-2");
+	const receipt = elements.get("order-waybill-table").children[1];
+	assert.equal(receipt.children[1].children[0].disabled, false);
+	const receiptRows = receipt.children[3].children[1].children;
+	receipt.children[1].children[0].events.click();
+	assert.equal(receiptRows[0].children.at(-1).children[0].disabled, true);
+	assert.equal(receiptRows[1].children.at(-1).children[0].disabled, false);
+	const transferRow = elements.get("order-transfer-list").children[0].children[1].children[0];
+	assert.equal(transferRow.children[2].textContent, "AAA");
+	await transferRow.children[6].children[0].events.click();
+	assert.deepEqual(downloads, ["/api/orders/5/related-documents/42/content"]);
 	const saleRows = elements.get("order-sales-table").children[0].children[0].children[1].children;
 	assert.equal(saleRows.length, 2);
 	assert.equal(saleRows[0].children[3].textContent, "<img onerror=alert(1)>");
@@ -125,7 +150,9 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.match(rings[0].children[0].style.background, /100%/);
 	assert.equal(rings[0].children[0].attributes["aria-label"], "order.progress_shipment: 125%");
 	assert.equal(rings[1].children[0].children[0].textContent, "33.3%");
-	assert.equal(rings[2].children[0].children[0].textContent, "50%");
+	assert.equal(rings[2].children[0].children[0].textContent, "75.5%");
+	assert.equal(rings[2].children[0].attributes["aria-label"], "order.progress_warehouse: 75.5%");
+	assert.equal(rings[3].children[0].children[0].textContent, "50%");
 	assert.equal(progressView.children[2].textContent, "order.progress_missing_weights");
 	assert.equal(progressView.children[3].textContent, "order.progress_uncounted_documents");
 	const content = elements.get("order-detail-content");
@@ -153,6 +180,8 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.match(content.children[7].children[1].textContent, /"fx_cny_per_usd": 6.7/);
 	elements.get("order-documents").events.click();
 	assert.equal(window.location.href, "order_docs.html?id=5");
+	elements.get("order-new-sale").events.click();
+	assert.equal(window.location.href, "new_sale.html?id=5");
 	elements.get("order-edit").events.click();
 	const groups = elements.get("order-edit-fields").children;
 	const quoteInputs = groups[1].children;
@@ -171,6 +200,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	find(quoteInputs, "market.cotton_column.batch_number").value = "edited";
 	find(pricingInputs, "order.price_required").value = "50";
 	loadedProgress.shipment_percent = null;
+	loadedProgress.warehouse_percent = null;
 	loadedProgress.sales_percent = null;
 	waybills.push({ BL_NUMBER: "BL-3" });
 	sales.push({ id: 10 });
@@ -199,6 +229,16 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(calls.filter((call) => call.options.method === "DELETE").length, 1);
 	assert.equal(window.location.href, "order.html");
 	assert.equal(notice, "");
+	const currentTransfer = elements.get("order-transfer-list").children[0].children[1].children[0];
+	const previousSalesLoads = calls.filter((call) => call.url === "/api/orders/5/sales").length;
+	await currentTransfer.children[6].children[1].events.click();
+	assert.equal(calls.at(-3).url, "/api/orders/5/related-documents/42");
+	assert.equal(calls.at(-3).options.method, "DELETE");
+	assert.equal(calls.filter((call) => call.url === "/api/orders/5/sales").length, previousSalesLoads + 1);
+	assert.equal(elements.get("order-transfer-list").textContent, "transfer.empty");
+	assert.equal(elements.get("order-waybill-table").children[1].children[1].children[0].disabled, false);
+	assert.equal(elements.get("order-sales-table").children[0].children[0].children[1].children[0].children[12].textContent, "0");
+	assert.equal(notice, "transfer.deleted");
 });
 
 test("purchase estimates can be edited, confirmed and saved without losing quotation fields", async () => {

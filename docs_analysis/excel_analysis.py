@@ -296,6 +296,21 @@ def _find_bl_number(data):
     return None
 
 
+def _find_weighing_place(sheets):
+    for _, data in sheets:
+        for row in data.iloc[:30].itertuples(index=False, name=None):
+            for index, cell in enumerate(row):
+                text = _warehouse_text(cell)
+                match = re.fullmatch(r"计重地点\s*[:：]\s*(.+)", text)
+                if match:
+                    return match.group(1).strip()
+                if re.fullmatch(r"计重地点\s*[:：]?", text) and index + 1 < len(row):
+                    value = _warehouse_text(row[index + 1])
+                    if value:
+                        return value
+    return None
+
+
 def _decimal_sum(values):
     total = Decimal(0)
     found = False
@@ -491,6 +506,7 @@ def analyze_warehouse_manifest(file_bytes):
             ]
             standard_layout = _extract_standard_warehouse_layout(sheets)
             if standard_layout is not None:
+                standard_layout["weighing_place"] = _find_weighing_place(sheets)
                 return standard_layout
             candidates = []
             for sheet_name, data in sheets:
@@ -582,6 +598,7 @@ def analyze_warehouse_manifest(file_bytes):
                 "sheet_name": sheet_name,
                 "bl_number": bl_number,
                 "weight_unit": unit,
+                "weighing_place": _find_weighing_place(sheets),
                 "total_gross_weight": total.get("gross_weight"),
                 "total_tare_weight": total.get("tare_weight"),
                 "total_net_weight": total.get("net_weight"),

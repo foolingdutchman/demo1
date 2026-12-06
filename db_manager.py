@@ -96,6 +96,7 @@ def initialize_database():
         initialize_suppliers(connection)
         initialize_order_related_documents(connection)
         initialize_waybills(connection)
+        initialize_goods_transfers(connection)
         backfill_origin_certificate_waybills(connection)
 
 
@@ -110,6 +111,29 @@ def initialize_product_price_tables(connection):
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )"""
         )
+
+
+def initialize_goods_transfers(connection):
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS goods_transfers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            document_id INTEGER NOT NULL UNIQUE,
+            order_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            sale_id INTEGER NOT NULL,
+            BL_NUMBER TEXT NOT NULL,
+            net_weight_kg TEXT NOT NULL
+        )"""
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS goods_transfer_containers (
+            transfer_id INTEGER NOT NULL,
+            order_id INTEGER NOT NULL,
+            BL_NUMBER TEXT NOT NULL,
+            container_number TEXT NOT NULL,
+            UNIQUE(order_id, BL_NUMBER, container_number)
+        )"""
+    )
 
 
 def get_daily_product_price(product, fetched_date):
@@ -253,7 +277,10 @@ def initialize_sales(connection):
     sales_columns = {
         row[1] for row in connection.execute("PRAGMA table_info(sales)")
     }
-    for column in ("quantity_unit", "total_amount", "price_currency", "seller_id"):
+    for column in (
+        "quantity_unit", "total_amount", "price_currency", "seller_id",
+        "price_term", "delivery_place", "delivery_place_zh",
+    ):
         if column not in sales_columns:
             connection.execute(f"ALTER TABLE sales ADD COLUMN {column} TEXT")
     connection.execute(
@@ -1088,10 +1115,16 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
         analysis["waybill_error"] = "missing_bl_number"
         return
     existing = connection.execute(
-        "SELECT order_id FROM waybills WHERE BL_NUMBER = ?", (number,)
+        "SELECT order_id, WAREHOUSE_RECEIPT_JSON FROM waybills WHERE BL_NUMBER = ?", (number,)
     ).fetchone()
     if existing and existing[0] != order_id:
         analysis["waybill_error"] = "bl_number_conflict"
+        return
+    if category == "warehouse_manifest" and existing and existing[1] and connection.execute(
+        "SELECT 1 FROM goods_transfers WHERE order_id = ? AND BL_NUMBER = ? LIMIT 1",
+        (order_id, number),
+    ).fetchone() and json.loads(existing[1]) != analysis.get("warehouse_receipt"):
+        analysis["waybill_error"] = "warehouse_transfer_locked"
         return
     linked = connection.execute(
         "SELECT BL_NUMBER FROM waybill_documents WHERE related_document_id = ?",
@@ -1252,6 +1285,14 @@ def update_waybill(user_id, order_id, number, fields):
                 "UPDATE sale_waybills SET BL_NUMBER = ? WHERE BL_NUMBER = ?",
                 (new_number, number),
             )
+            connection.execute(
+                "UPDATE goods_transfers SET BL_NUMBER = ? WHERE BL_NUMBER = ? AND order_id = ?",
+                (new_number, number, order_id),
+            )
+            connection.execute(
+                "UPDATE goods_transfer_containers SET BL_NUMBER = ? WHERE BL_NUMBER = ? AND order_id = ?",
+                (new_number, number, order_id),
+            )
         return get_waybill(connection, new_number)
 
 
@@ -1278,6 +1319,12 @@ def get_waybill(connection, number):
     ))
     raw_receipt = result.pop("WAREHOUSE_RECEIPT_JSON")
     result["warehouse_receipt"] = json.loads(raw_receipt) if raw_receipt else None
+    result["outbound_containers"] = [
+        item[0] for item in connection.execute(
+            "SELECT container_number FROM goods_transfer_containers WHERE order_id = ? AND BL_NUMBER = ?",
+            (result["order_id"], number),
+        )
+    ]
     result["related_document_ids"] = [
         item[0] for item in connection.execute(
             "SELECT related_document_id FROM waybill_documents WHERE BL_NUMBER = ? ORDER BY related_document_id",
@@ -1320,7 +1367,8 @@ def order_progress_data(user_id, order_id):
             (order_id,),
         ).fetchall()
         documents = connection.execute(
-            """SELECT d.category, d.analysis_status, d.recognized_text, wd.BL_NUMBER
+            """SELECT d.category, d.analysis_status, d.recognized_text, wd.BL_NUMBER,
+                      d.analysis_json
                FROM order_related_documents d
                LEFT JOIN waybill_documents wd ON wd.related_document_id = d.id
                WHERE d.order_id = ? AND d.user_id = ?""",
@@ -1496,8 +1544,60 @@ def update_order_related_review(
         return cursor.rowcount
 
 
+def list_goods_transfers(user_id, order_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            """SELECT g.id, g.document_id, g.sale_id, g.BL_NUMBER, g.net_weight_kg,
+                      d.filename, d.created_at, s.buyer_name
+               FROM goods_transfers g
+               JOIN order_related_documents d ON d.id = g.document_id
+               JOIN sales s ON s.id = g.sale_id
+               WHERE g.user_id = ? AND g.order_id = ?
+               ORDER BY g.id DESC""",
+            (user_id, order_id),
+        ).fetchall()
+        containers = connection.execute(
+            """SELECT c.transfer_id, c.container_number
+               FROM goods_transfer_containers c JOIN goods_transfers g ON g.id = c.transfer_id
+               WHERE g.user_id = ? AND g.order_id = ? ORDER BY c.rowid""",
+            (user_id, order_id),
+        ).fetchall()
+        by_transfer = {}
+        for item in containers:
+            by_transfer.setdefault(item["transfer_id"], []).append(item["container_number"])
+        return [{**dict(row), "containers": by_transfer.get(row["id"], [])} for row in rows]
+
+
+def delete_goods_transfers(connection, user_id, order_id, sale_id=None, document_id=None):
+    conditions = ["user_id = ?", "order_id = ?"]
+    params = [user_id, order_id]
+    if sale_id is not None:
+        conditions.append("sale_id = ?")
+        params.append(sale_id)
+    if document_id is not None:
+        conditions.append("document_id = ?")
+        params.append(document_id)
+    rows = connection.execute(
+        f"SELECT id, document_id FROM goods_transfers WHERE {' AND '.join(conditions)}",
+        params,
+    ).fetchall()
+    for transfer_id, related_id in rows:
+        connection.execute("DELETE FROM goods_transfer_containers WHERE transfer_id = ?", (transfer_id,))
+        connection.execute("DELETE FROM goods_transfers WHERE id = ?", (transfer_id,))
+        connection.execute("DELETE FROM waybill_documents WHERE related_document_id = ?", (related_id,))
+        connection.execute(
+            "DELETE FROM order_related_documents WHERE id = ? AND user_id = ? AND order_id = ?",
+            (related_id, user_id, order_id),
+        )
+    return len(rows)
+
+
 def delete_order_related_document(user_id, order_id, document_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if delete_goods_transfers(connection, user_id, order_id, document_id=document_id):
+            return 1
         connection.execute(
             """DELETE FROM waybill_documents WHERE related_document_id IN (
                    SELECT id FROM order_related_documents
@@ -1748,6 +1848,7 @@ def delete_order(user_id, order_id):
             "DELETE FROM orders WHERE id = ? AND user_id = ?", (order_id, user_id)
         )
         if cursor.rowcount:
+            delete_goods_transfers(connection, user_id, order_id)
             connection.execute(
                 """DELETE FROM sale_waybills WHERE sale_id IN (
                        SELECT id FROM sales WHERE order_id = ? AND user_id = ?

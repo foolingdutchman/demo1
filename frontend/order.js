@@ -59,6 +59,7 @@ async function initOrdersPage() {
 						order.product_type || order.source_quotation_product,
 					),
 				))} ${(order.product_type || order.source_quotation_product) === "cotton" ? "USC/lb" : "USD/Mt"} ${order.supplier_quote_basis}`,
+				formatOrderProgress(order.progress),
 			].filter(Boolean).join(" · ");
 			const button = document.createElement("button");
 			button.type = "button";

@@ -22,6 +22,7 @@ async function initNewSalePage() {
 	const list = document.getElementById("sale-list");
 	const waybillList = document.getElementById("sale-waybills");
 	const currentInfo = document.getElementById("sale-current-info");
+	const priceTerm = document.getElementById("sale-price-term");
 	let suppliers = [];
 	let profiles = [];
 	let waybillInputs = [];
@@ -42,6 +43,19 @@ async function initNewSalePage() {
 		option.textContent = label;
 		option.disabled = disabled;
 		select.append(option);
+	}
+	const termKeys = {
+		CIF: "cif", EXW_BONDED: "exw_bonded", EXW_CLEARED: "exw_cleared",
+	};
+	addOption(priceTerm, "", App.t("sale.select_price_term"));
+	for (const [value, key] of Object.entries(termKeys)) {
+		addOption(priceTerm, value, `${App.t(`sale.term_${key}_en`, { place: "…" })} / ${App.t(`sale.term_${key}_zh`, { place: "…" })}`);
+	}
+
+	function describePriceTerm(term, place, placeZh) {
+		const key = termKeys[term];
+		if (!key || !place || !placeZh) return "";
+		return `${App.t(`sale.term_${key}_en`, { place })} / ${App.t(`sale.term_${key}_zh`, { place: placeZh })}`;
 	}
 
 	function weightInteger(value, unit) {
@@ -182,6 +196,8 @@ async function initNewSalePage() {
 				`#${sale.id}`, sale.seller_name, sale.seller_address,
 				sale.buyer_name, sale.buyer_address, sale.product,
 				`${sale.unit_price} ${sale.price_currency || sale.currency}/${sale.price_unit}`,
+				sale.price_term_en && sale.price_term_zh
+					? `${sale.price_term_en} / ${sale.price_term_zh}` : "",
 				`${sale.quantity} ${sale.quantity_unit}`,
 				(sale.waybills || []).map((item) =>
 					`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", "),
@@ -227,6 +243,9 @@ async function initNewSalePage() {
 			price_currency: priceCurrency,
 			price_unit: priceUnit,
 			unit_price: document.getElementById("sale-price").value,
+			price_term: priceTerm.value,
+			delivery_place: document.getElementById("sale-delivery-place").value,
+			delivery_place_zh: document.getElementById("sale-delivery-place-zh").value,
 			quantity: document.getElementById("sale-quantity").value,
 			quantity_unit: document.getElementById("sale-quantity-unit").value,
 			delivery_date: document.getElementById("sale-delivery").value,
@@ -238,17 +257,24 @@ async function initNewSalePage() {
 		};
 	}
 
-	function renderCurrentInfo() {
-		const fields = currentFields();
-		if (
-			currentSaleId !== null && editingSale
+	function isSavedSaleUnchanged(fields) {
+		return currentSaleId !== null && editingSale
 			&& !fields.unit_price && !fields.quantity
 			&& !fields.delivery_date && !fields.waybills.length
-		) {
+			&& fields.price_term === editingSale.price_term
+			&& fields.delivery_place.trim() === editingSale.delivery_place
+			&& fields.delivery_place_zh.trim() === editingSale.delivery_place_zh;
+	}
+
+	function renderCurrentInfo() {
+		const fields = currentFields();
+		if (isSavedSaleUnchanged(fields)) {
 			currentInfo.textContent = [
 				`${App.t("sale.seller")}: ${[editingSale.seller_name, editingSale.seller_address].filter(Boolean).join(" · ")}`,
 				`${App.t("sale.buyer")}: ${[editingSale.buyer_name, editingSale.buyer_address].filter(Boolean).join(" · ")}`,
 				`${App.t("sale.price")}: ${editingSale.unit_price} ${(editingSale.price_currency || editingSale.currency)}/${editingSale.price_unit}`,
+				editingSale.price_term_en && editingSale.price_term_zh
+					? `${App.t("sale.price_term")}: ${editingSale.price_term_en} / ${editingSale.price_term_zh}` : "",
 				`${App.t("sale.quantity")}: ${editingSale.quantity} ${editingSale.quantity_unit}`,
 				`${App.t("sale.waybills")}: ${(editingSale.waybills || []).map((item) =>
 					`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", ")}`,
@@ -268,6 +294,8 @@ async function initNewSalePage() {
 			selectedSeller ? `${App.t("sale.seller")}: ${[selectedSeller.company_name, selectedSeller.company_address].filter(Boolean).join(" · ")}` : "",
 			selectedBuyer ? `${App.t("sale.buyer")}: ${[selectedBuyer.company_name, selectedBuyer.company_address].filter(Boolean).join(" · ")}` : "",
 			fields.unit_price ? `${App.t("sale.price")}: ${fields.unit_price} ${fields.price_currency}/${fields.price_unit}` : "",
+			describePriceTerm(fields.price_term, fields.delivery_place, fields.delivery_place_zh)
+				? `${App.t("sale.price_term")}: ${describePriceTerm(fields.price_term, fields.delivery_place, fields.delivery_place_zh)}` : "",
 			fields.quantity ? `${App.t("sale.quantity")}: ${fields.quantity} ${fields.quantity_unit}` : "",
 			fields.waybills.length ? `${App.t("sale.waybills")}: ${fields.waybills.map((item) =>
 				`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", ")}` : "",
@@ -301,6 +329,9 @@ async function initNewSalePage() {
 			price = BigInt(whole + cents.slice(0, 2)).toString() + (remainder ? `.${remainder}` : "");
 		}
 		document.getElementById("sale-price").value = price;
+		priceTerm.value = editingSale.price_term || "";
+		document.getElementById("sale-delivery-place").value = editingSale.delivery_place || "";
+		document.getElementById("sale-delivery-place-zh").value = editingSale.delivery_place_zh || "";
 		document.getElementById("sale-quantity").value = editingSale.quantity;
 		document.getElementById("sale-quantity-unit").value = editingSale.quantity_unit;
 		document.getElementById("sale-delivery").value = editingSale.delivery_date;
@@ -315,6 +346,7 @@ async function initNewSalePage() {
 			item.unit.value = allocation.quantity_unit;
 		}
 		if (!editingSale.seller_id) App.setNotice(App.t("sale.legacy_seller"));
+		else if (!editingSale.price_term) App.setNotice(App.t("sale.legacy_price_term"));
 		showParties();
 		renderCurrentInfo();
 	}
@@ -428,9 +460,7 @@ async function initNewSalePage() {
 
 	generateContract.addEventListener("click", async () => {
 		const fields = currentFields();
-		if (saleId === null && currentSaleId !== null
-			&& !fields.unit_price && !fields.quantity && !fields.delivery_date
-			&& !fields.waybills.length) {
+		if (saleId === null && isSavedSaleUnchanged(fields)) {
 			generateContract.disabled = true;
 			try {
 				await App.download(`/api/orders/${id}/sales/${currentSaleId}/contract`);

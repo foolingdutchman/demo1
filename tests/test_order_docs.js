@@ -11,13 +11,141 @@ const page = fs.readFileSync(path.join(frontend, "order_docs.html"), "utf8");
 
 function element() {
 	return {
-		children: [], events: {}, textContent: "", className: "", href: "", hidden: false,
+		children: [], events: {}, dataset: {}, textContent: "", className: "", href: "", hidden: false,
 		append(...items) { this.children.push(...items); },
 		replaceChildren(...items) { this.children = items; },
 		addEventListener(name, callback) { this.events[name] = callback; },
 		setAttribute() {},
+		focus() {},
+		remove() { this.removed = true; },
 	};
 }
+
+test("warehouse transfer selection submits available containers and refreshes", async () => {
+	const document = { body: element(), addEventListener() {}, createElement: element };
+	const calls = [];
+	let refreshes = 0;
+	let notice = "";
+	const context = vm.createContext({
+		document, window: { document, location: {} },
+		App: {
+			t(key) { return key; },
+			setNotice(message) { notice = message; },
+			async api(url, options = {}) {
+				calls.push({ url, options });
+				if (!options.method) return { sales: [
+					{ id: 8, buyer_name: "Buyer", waybills: [{ bl_number: "BL/1", quantity: "10", quantity_unit: "MT" }] },
+					{ id: 9, waybills: [{ bl_number: "OTHER" }] },
+				] };
+				return { document_id: 1 };
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext(docs, context);
+	const waybill = {
+		BL_NUMBER: "BL/1", outbound_containers: ["AAA"],
+		warehouse_receipt: { weighing_place: "Warehouse", containers: [
+			{ container_number: "AAA" }, { container_number: "BBB" }, { container_number: "CCC" },
+		] },
+	};
+	const wrapper = element();
+	context.wrapper = wrapper;
+	context.waybill = waybill;
+	context.refresh = async () => { refreshes++; };
+	vm.runInContext("appendWarehouseReceipt(wrapper, waybill.warehouse_receipt, waybill, 5, refresh, 'next')", context);
+	const section = wrapper.children[0];
+	const [start, button] = section.children[1].children;
+	const headerCell = section.children[3].children[0].children[0].children.at(-1);
+	const rows = section.children[3].children[1].children;
+	assert.equal(headerCell.hidden, true);
+	assert.equal(rows[0].children.at(-1).hidden, true);
+	start.events.click();
+	assert.equal(headerCell.hidden, false);
+	assert.equal(rows[1].children.at(-1).hidden, false);
+	assert.equal(rows[0].children.at(-1).children[0].disabled, true);
+	assert.equal(button.disabled, true);
+	rows[1].children.at(-1).children[0].checked = true;
+	rows[1].children.at(-1).children[0].events.change();
+	assert.equal(headerCell.children[0].indeterminate, true);
+	headerCell.children[0].checked = true;
+	headerCell.children[0].events.change();
+	assert.equal(rows[0].children.at(-1).children[0].checked, undefined);
+	assert.equal(rows[2].children.at(-1).children[0].checked, true);
+	await button.events.click();
+	assert.equal(button.disabled, true);
+	const overlay = document.body.children[0];
+	const form = overlay.children[0].children[2];
+	const select = form.children[0].children[1];
+	assert.equal(select.children.length, 2);
+	select.value = "8";
+	assert.equal(form.children[1].children[1].value, "Warehouse");
+	form.children[2].children[1].value = "2026-12-06";
+	await form.events.submit({ preventDefault() {} });
+	assert.equal(overlay.removed, true);
+	assert.equal(calls[1].url, "/api/orders/5/waybills/BL%2F1/goods-transfers");
+	assert.deepEqual(JSON.parse(calls[1].options.body), {
+		sale_id: "8", containers: [{ container_number: "BBB" }, { container_number: "CCC" }],
+		custodian: "Warehouse", date: "2026-12-06",
+	});
+	assert.equal(refreshes, 1);
+	assert.equal(notice, "transfer.saved");
+
+	waybill.outbound_containers = [];
+	const wrapper2 = element();
+	context.wrapper2 = wrapper2;
+	vm.runInContext("appendWarehouseReceipt(wrapper2, waybill.warehouse_receipt, waybill, 5, async () => { throw new Error('offline'); }, 'next')", context);
+	const wholeSection = wrapper2.children[0];
+	const [wholeStart, wholeButton] = wholeSection.children[1].children;
+	wholeStart.events.click();
+	const all = wholeSection.children[3].children[0].children[0].children.at(-1).children[0];
+	all.checked = true;
+	all.events.change();
+	assert.equal(wholeSection.children[3].children[1].children.every((row) => row.children.at(-1).children[0].checked), true);
+	await wholeButton.events.click();
+	const wholeOverlay = document.body.children.at(-1);
+	const wholeForm = wholeOverlay.children[0].children[2];
+	wholeForm.children[0].children[1].value = "8";
+	await wholeForm.events.submit({ preventDefault() {} });
+	assert.deepEqual(JSON.parse(calls.at(-1).options.body).containers,
+		[{ container_number: "AAA" }, { container_number: "BBB" }, { container_number: "CCC" }]);
+	assert.equal(wholeOverlay.removed, true);
+	assert.match(notice, /transfer\.saved transfer\.refresh_failed offline/);
+});
+
+test("transfer record deletion reports request and refresh failures distinctly", async () => {
+	const document = { addEventListener() {}, createElement: element };
+	const container = element();
+	const record = {
+		created_at: "2026-12-06", BL_NUMBER: "BL-1", containers: ["BOX"],
+		sale_id: 8, buyer_name: "Buyer", net_weight_kg: "100", document_id: 77, filename: "notice.pdf",
+	};
+	let failDelete = true;
+	let notice = "";
+	let refreshes = 0;
+	const context = vm.createContext({
+		document, container, record, window: { document, location: {} },
+		App: {
+			t(key) { return key; },
+			async confirm() { return true; },
+			setNotice(message) { notice = message; },
+			async api() { if (failDelete) throw new Error("delete failed"); },
+		},
+		refresh() { refreshes++; throw new Error("offline"); },
+	});
+	vm.runInContext(app, context);
+	vm.runInContext("renderTransferRecords(container, [record], 5, 'next', refresh)", context);
+	const remove = container.children[0].children[1].children[0].children[6].children[1];
+	await remove.events.click();
+	assert.equal(notice, "delete failed");
+	assert.equal(remove.disabled, false);
+	assert.equal(refreshes, 0);
+	failDelete = false;
+	await remove.events.click();
+	assert.equal(remove.disabled, true);
+	assert.equal(refreshes, 1);
+	assert.equal(notice, "transfer.deleted transfer.refresh_failed offline");
+});
 
 test("waybill detail table scrolls horizontally instead of wrapping fields", () => {
 	assert.match(
@@ -29,7 +157,90 @@ test("waybill detail table scrolls horizontally instead of wrapping fields", () 
 		page,
 		/\.waybill-table th, \.waybill-table td \{[^}]*white-space: nowrap;/,
 	);
-	assert.match(page, /order_docs\.js\?v=20261205-warehouse-excel/);
+	assert.match(page, /order_docs\.js\?v=20261206-transfer-delete/);
+});
+
+test("warehouse receipt details are hidden only in related documents", async () => {
+	const elements = new Map();
+	const document = {
+		body: element(), documentElement: { lang: "zh-CN" }, addEventListener() {},
+		createElement: element,
+		getElementById(id) {
+			if (!elements.has(id)) elements.set(id, element());
+			return elements.get(id);
+		},
+	};
+	const downloads = [];
+	const deletions = [];
+	let confirmed = false;
+	let confirmMessage = "";
+	let hasTransfer = true;
+	let salesLoads = 0;
+	const receipt = {
+		total_net_weight: "50000", weight_unit: "KG",
+		containers: [{ container_number: "CONTAINER-1", net_weight: "50000" }],
+	};
+	const context = vm.createContext({
+		document, window: { document, location: { href: "" } },
+		location: { search: "?id=5" }, URLSearchParams,
+		App: {
+			t(key, values = {}) { return key + (values.filename ? `:${values.filename}` : ""); }, setNotice() {},
+			async confirm(message) { confirmMessage = message; return confirmed; },
+			async download(url) { downloads.push(url); },
+			async api(url, options = {}) {
+				if (options.method === "DELETE") {
+					deletions.push(url);
+					hasTransfer = false;
+					return { ok: true };
+				}
+				if (url === "/api/orders/5/sales") { salesLoads++; return { sales: [] }; }
+				return {
+					documents: [], sales: [], goods_transfers: hasTransfer ? [{
+						created_at: "2026-12-06", BL_NUMBER: "BL-1", containers: ["CONTAINER-1"],
+						sale_id: 8, buyer_name: "Buyer", net_weight_kg: "50000", document_id: 77, filename: "notice.pdf",
+					}] : [],
+					related_documents: [{
+						id: 42, filename: "warehouse.xlsx", analysis_status: "complete",
+						summary: "recognized", analysis: { category: "warehouse_manifest", warehouse_receipt: receipt },
+					}],
+					waybills: [{ BL_NUMBER: "BL-1", warehouse_receipt: receipt,
+						outbound_containers: hasTransfer ? ["CONTAINER-1"] : [] }],
+				};
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext(docs, context);
+	vm.runInContext("initAuthenticatedPage = async () => true", context);
+	await vm.runInContext("initOrderDocumentsPage()", context);
+	const list = elements.get("order-docs-list");
+	const item = list.children[1].children[1].children[0];
+	assert.equal(item.children[0].textContent, "warehouse.xlsx");
+	assert.match(item.children[1].textContent, /recognized/);
+	assert.equal(item.children.some((child) => child.className === "warehouse-receipt"), false);
+	const actions = item.children.at(-1);
+	assert.equal(actions.children.length, 2);
+	await actions.children[0].events.click();
+	assert.deepEqual(downloads, ["/api/orders/5/related-documents/42/content"]);
+	const transferRow = elements.get("order-transfer-list").children[0].children[1].children[0];
+	assert.equal(transferRow.children[2].textContent, "CONTAINER-1");
+	await transferRow.children[6].children[0].events.click();
+	assert.deepEqual(downloads, ["/api/orders/5/related-documents/42/content", "/api/orders/5/related-documents/77/content"]);
+	const waybill = list.children.at(-1).children[1];
+	assert.ok(waybill.children.some((child) => child.className === "warehouse-receipt"));
+	const remove = transferRow.children[6].children[1];
+	await remove.events.click();
+	assert.equal(confirmMessage, "transfer.confirm_delete:notice.pdf");
+	assert.deepEqual(deletions, []);
+	assert.equal(remove.disabled, false);
+	const priorSalesLoads = salesLoads;
+	confirmed = true;
+	await remove.events.click();
+	assert.deepEqual(deletions, ["/api/orders/5/related-documents/77"]);
+	assert.equal(elements.get("order-transfer-list").textContent, "transfer.empty");
+	assert.equal(salesLoads, priorSalesLoads + 1);
+	const refreshedReceipt = list.children.at(-1).children[1].children.find((child) => child.className === "warehouse-receipt");
+	assert.equal(refreshedReceipt.children[1].children[0].disabled, false);
 });
 
 test("related document upload accepts Excel workbooks", async () => {

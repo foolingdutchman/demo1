@@ -1256,7 +1256,272 @@ async function initAssetsPage() {
 		loadSalesList(document.getElementById("assets-sales-list"), "/api/sales", "assets.html")]);
 }
 
-async function loadSalesList(container, url, next) {
+function setupTransferSelection(section, table, waybill, orderId, onSaved, next) {
+	const entries = waybill.warehouse_receipt?.containers || [];
+	const outbound = waybill.outbound_containers || [];
+	const start = document.createElement("button");
+	start.type = "button";
+	start.textContent = App.t("transfer.create");
+	const headerCell = document.createElement("th");
+	headerCell.hidden = true;
+	const all = document.createElement("input");
+	all.type = "checkbox";
+	all.setAttribute("aria-label", App.t("transfer.select_all"));
+	const allLabel = document.createElement("span");
+	allLabel.textContent = App.t("transfer.select_all");
+	headerCell.append(all, allLabel);
+	table.children[0].children[0].append(headerCell);
+	const inputs = entries.map((entry, index) => {
+		const cell = document.createElement("td");
+		cell.hidden = true;
+		const input = document.createElement("input");
+		input.type = "checkbox";
+		input.disabled = outbound.includes(entry.container_number) || !entry.container_number;
+		input.setAttribute("aria-label", `${App.t("transfer.select_container")} ${entry.container_number || ""}`);
+		cell.append(input);
+		if (input.disabled && outbound.includes(entry.container_number)) {
+			const label = document.createElement("span");
+			label.textContent = App.t("transfer.outbound");
+			cell.append(label);
+		}
+		table.children[1].children[index].append(cell);
+		return { input, cell, number: entry.container_number };
+	});
+	const available = inputs.filter(({ input }) => !input.disabled);
+	start.disabled = !available.length;
+	const proceed = goodsTransferButton(orderId, waybill,
+		() => available.filter(({ input }) => input.checked).map(({ number }) => number), onSaved, next);
+	proceed.hidden = true;
+	proceed.disabled = true;
+	const cancel = document.createElement("button");
+	cancel.type = "button";
+	cancel.textContent = App.t("site.cancel");
+	cancel.hidden = true;
+	function update() {
+		const count = available.filter(({ input }) => input.checked).length;
+		all.checked = count === available.length && count > 0;
+		all.indeterminate = count > 0 && count < available.length;
+		proceed.disabled = count === 0;
+	}
+	all.addEventListener("change", () => {
+		for (const { input } of available) input.checked = all.checked;
+		update();
+	});
+	for (const { input } of available) input.addEventListener("change", update);
+	start.addEventListener("click", () => {
+		headerCell.hidden = false;
+		for (const { cell } of inputs) cell.hidden = false;
+		start.hidden = true;
+		proceed.hidden = false;
+		cancel.hidden = false;
+	});
+	cancel.addEventListener("click", () => {
+		headerCell.hidden = true;
+		for (const { input, cell } of inputs) { input.checked = false; cell.hidden = true; }
+		start.hidden = false;
+		proceed.hidden = true;
+		cancel.hidden = true;
+		update();
+	});
+	section.append(start, proceed, cancel);
+}
+
+function goodsTransferButton(orderId, waybill, getContainers, onSaved, next) {
+	const button = document.createElement("button");
+	button.type = "button";
+	button.textContent = App.t("transfer.continue");
+	button.addEventListener("click", async () => {
+		const containers = getContainers();
+		if (!containers.length) return;
+		button.disabled = true;
+		let opened = false;
+		try {
+			const data = await App.api(`/api/orders/${orderId}/sales`);
+			if (!Array.isArray(data.sales)) throw new Error(App.t("sale.list_invalid"));
+			const sales = data.sales.filter((sale) =>
+				(sale.waybills || []).some((item) => item.bl_number === waybill.BL_NUMBER));
+			if (!sales.length) {
+				App.setNotice(App.t("transfer.no_sales"));
+				return;
+			}
+			const overlay = document.createElement("div");
+			overlay.className = "app-dialog-overlay";
+			const dialog = document.createElement("div");
+			dialog.className = "app-dialog";
+			dialog.setAttribute("role", "dialog");
+			dialog.setAttribute("aria-modal", "true");
+			const title = document.createElement("h2");
+			title.textContent = App.t("transfer.title");
+			const description = document.createElement("p");
+			const full = containers.length === (waybill.warehouse_receipt?.containers || []).length;
+			description.textContent = [waybill.BL_NUMBER, App.t(full ? "transfer.full_selection" : "transfer.partial_selection"),
+				containers.join(", ")].join(" · ");
+			const form = document.createElement("form");
+			function field(key, input) {
+				const label = document.createElement("label");
+				label.className = "review-field";
+				const text = document.createElement("span");
+				text.textContent = App.t(key);
+				label.append(text, input);
+				form.append(label);
+			}
+			const select = document.createElement("select");
+			select.required = true;
+			const empty = document.createElement("option");
+			empty.value = "";
+			empty.textContent = App.t("transfer.select_sale");
+			select.append(empty);
+			for (const sale of sales) {
+				const allocation = sale.waybills.find((item) => item.bl_number === waybill.BL_NUMBER);
+				const option = document.createElement("option");
+				option.value = String(sale.id);
+				option.textContent = `#${sale.id} · ${sale.buyer_name} · ${allocation.quantity} ${allocation.quantity_unit} · ${App.t("sale.delivered_weight")}: ${sale.delivered_by_waybill_kg?.[waybill.BL_NUMBER] || "0"}`;
+				select.append(option);
+			}
+			field("transfer.select_sale", select);
+			const custodian = document.createElement("input");
+			custodian.required = true;
+			custodian.maxLength = 200;
+			custodian.value = waybill.warehouse_receipt?.weighing_place || "";
+			field("transfer.custodian", custodian);
+			const noticeDate = document.createElement("input");
+			noticeDate.type = "date";
+			noticeDate.required = true;
+			const today = new Date();
+			noticeDate.value = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+			field("transfer.date", noticeDate);
+			const errorMessage = document.createElement("p");
+			errorMessage.className = "notice";
+			errorMessage.setAttribute("role", "alert");
+			const actions = document.createElement("div");
+			actions.className = "app-dialog-actions";
+			const cancel = document.createElement("button");
+			cancel.type = "button";
+			cancel.className = "app-dialog-cancel";
+			cancel.textContent = App.t("site.cancel");
+			cancel.addEventListener("click", () => {
+				overlay.remove();
+				button.disabled = false;
+			});
+			const submit = document.createElement("button");
+			submit.type = "submit";
+			submit.className = "app-dialog-confirm";
+			submit.textContent = App.t("transfer.submit");
+			form.addEventListener("submit", async (event) => {
+				event.preventDefault();
+				submit.disabled = true;
+				cancel.disabled = true;
+				errorMessage.textContent = "";
+				try {
+					await App.api(`/api/orders/${orderId}/waybills/${encodeURIComponent(waybill.BL_NUMBER)}/goods-transfers`, {
+						method: "POST", headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({
+							sale_id: select.value, containers: containers.map((container_number) => ({ container_number })),
+							custodian: custodian.value, date: noticeDate.value,
+						}),
+					});
+				} catch (error) {
+					if (error.status === 401) handleUnauthorized(error, next);
+					else errorMessage.textContent = error.message;
+					submit.disabled = false;
+					cancel.disabled = false;
+					return;
+				}
+				overlay.remove();
+				try {
+					await onSaved();
+					App.setNotice(App.t("transfer.saved"));
+				} catch (error) {
+					if (error.status === 401) handleUnauthorized(error, next);
+					else App.setNotice(`${App.t("transfer.saved")} ${App.t("transfer.refresh_failed")} ${error.message}`);
+				}
+			});
+			actions.append(cancel, submit);
+			form.append(errorMessage, actions);
+			dialog.append(title, description, form);
+			overlay.append(dialog);
+			document.body.append(overlay);
+			opened = true;
+			select.focus();
+		} catch (error) {
+			handleUnauthorized(error, next);
+		} finally {
+			if (!opened) button.disabled = false;
+		}
+	});
+	return button;
+}
+
+function renderTransferRecords(container, records, orderId, next, onDeleted) {
+	container.replaceChildren();
+	if (!records.length) {
+		container.textContent = App.t("transfer.empty");
+		return;
+	}
+	container.textContent = "";
+	const table = document.createElement("table");
+	table.className = "order-table";
+	const thead = document.createElement("thead");
+	const heading = document.createElement("tr");
+	for (const key of ["transfer.created_at", "waybill.bl_number", "warehouse_receipt.container_number",
+		"sale.number", "sale.buyer", "sale.delivered_weight", "site.actions"]) {
+		const th = document.createElement("th");
+		th.textContent = App.t(key);
+		heading.append(th);
+	}
+	thead.append(heading);
+	const tbody = document.createElement("tbody");
+	for (const record of records) {
+		const tr = document.createElement("tr");
+		for (const value of [record.created_at, record.BL_NUMBER, record.containers.join(", "),
+			record.sale_id, record.buyer_name, record.net_weight_kg]) {
+			const td = document.createElement("td");
+			td.textContent = value ?? "—";
+			tr.append(td);
+		}
+		const td = document.createElement("td");
+		const download = document.createElement("button");
+		download.type = "button";
+		download.textContent = App.t("order.document.download");
+		download.addEventListener("click", async () => {
+			try {
+				await App.download(`/api/orders/${orderId}/related-documents/${record.document_id}/content`);
+			} catch (error) {
+				handleUnauthorized(error, next);
+			}
+		});
+		const remove = document.createElement("button");
+		remove.type = "button";
+		remove.className = "delete";
+		remove.textContent = App.t("order.document.delete");
+		remove.addEventListener("click", async () => {
+			remove.disabled = true;
+			let deleted = false;
+			try {
+				if (!await App.confirm(App.t("transfer.confirm_delete", { filename: record.filename }))) return;
+				await App.api(`/api/orders/${orderId}/related-documents/${record.document_id}`, { method: "DELETE" });
+				deleted = true;
+				await onDeleted();
+				App.setNotice(App.t("transfer.deleted"));
+			} catch (error) {
+				if (deleted && error.status !== 401) {
+					App.setNotice(`${App.t("transfer.deleted")} ${App.t("transfer.refresh_failed")} ${error.message}`);
+				} else {
+					handleUnauthorized(error, next);
+				}
+			} finally {
+				if (!deleted) remove.disabled = false;
+			}
+		});
+		td.append(download, remove);
+		tr.append(td);
+		tbody.append(tr);
+	}
+	table.append(thead, tbody);
+	container.append(table);
+}
+
+async function loadSalesList(container, url, next, throwOnError = false) {
 	try {
 		const data = await App.api(url);
 		if (!Array.isArray(data.sales)) throw new Error(App.t("sale.list_invalid"));
@@ -1265,7 +1530,7 @@ async function loadSalesList(container, url, next) {
 			App.t("order.number_heading"), App.t("sale.number"), App.t("sale.seller"),
 			App.t("sale.buyer"), App.t("market.cotton_column.product"), App.t("sale.price"),
 			App.t("sale.quantity"), App.t("sale.waybills"), App.t("sale.total_amount"),
-			App.t("sale.delivery"), App.t("site.actions"),
+			App.t("sale.delivery"), App.t("site.actions"), App.t("sale.delivered_weight"),
 		], data.sales, (sale) => {
 			const actions = document.createElement("div");
 			const edit = document.createElement("a");
@@ -1293,9 +1558,11 @@ async function loadSalesList(container, url, next) {
 				`${sale.quantity} ${sale.quantity_unit}`,
 				(sale.waybills || []).map((item) => `${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", "),
 				`${sale.total_amount} ${sale.currency}`, sale.delivery_date, actions,
+				sale.delivered_weight_kg ?? "0",
 			];
 		}, "waybill-list-table");
 	} catch (error) {
+		if (throwOnError) throw error;
 		handleUnauthorized(error, next);
 	}
 }
@@ -1337,6 +1604,43 @@ function appendAssetTable(container, labels, records, cells, tableClass = "") {
 	container.append(wrapper);
 }
 
+function orderProgressMetrics(progress) {
+	const metrics = [
+		["order.progress_shipment", progress?.shipment_percent],
+		["order.progress_documents", progress?.documents_percent],
+		["order.progress_warehouse", progress?.warehouse_percent],
+		["order.progress_sales", progress?.sales_percent],
+	];
+	if (!progress || metrics.some(([, value]) =>
+		value !== null && (!Number.isFinite(value) || value < 0)) ||
+		["missing_waybill_weights", "uncounted_documents", "invalid_warehouse_weights", "invalid_sales"].some(
+			(key) => !Number.isSafeInteger(progress[key]) || progress[key] < 0,
+		)) {
+		throw new Error(App.t("order.list_invalid"));
+	}
+	return metrics;
+}
+
+function orderProgressWarnings(progress) {
+	return [
+		[progress.missing_waybill_weights, "order.progress_missing_weights"],
+		[progress.uncounted_documents, "order.progress_uncounted_documents"],
+		[progress.invalid_warehouse_weights, "order.progress_invalid_warehouse_weights"],
+		[progress.invalid_sales, "order.progress_invalid_sales"],
+		[progress.shipment_percent === null || progress.warehouse_percent === null || progress.sales_percent === null,
+			"order.progress_invalid_quantity"],
+	].filter(([active]) => active).map(([, key]) => App.t(key));
+}
+
+function formatOrderProgress(progress) {
+	const formatter = new Intl.NumberFormat(document.documentElement.lang, { maximumFractionDigits: 1 });
+	return [
+		...orderProgressMetrics(progress).map(([label, value]) =>
+			`${App.t(label)}: ${value === null ? "—" : `${formatter.format(value)}%`}`),
+		...orderProgressWarnings(progress),
+	].join(" · ");
+}
+
 async function loadAssetOrders() {
 	const container = document.getElementById("assets-orders-list");
 	container.dataset.emptyKey = "order.list_empty";
@@ -1357,6 +1661,7 @@ async function loadAssetOrders() {
 				App.t("order.quantity"),
 				App.t("order.package_unit"),
 				App.t("order.price"),
+				App.t("order.progress"),
 				App.t("site.actions"),
 			],
 			data.orders,
@@ -1378,6 +1683,7 @@ async function loadAssetOrders() {
 							order.product_type || order.source_quotation_product,
 						),
 					))} ${(order.product_type || order.source_quotation_product) === "cotton" ? "USC/lb" : "USD/Mt"} ${order.supplier_quote_basis || ""}`,
+					formatOrderProgress(order.progress),
 					link,
 				];
 			},

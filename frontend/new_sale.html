@@ -59,6 +59,9 @@
 				<label><span data-i18n="sale.buyer"></span><select id="sale-buyer" required></select></label>
 				<label><span data-i18n="sale.price_unit"></span><select id="sale-unit" required><option value="USD/MT">USD/MT</option><option value="CNY/MT" selected>CNY/MT</option><option value="USC/LB">USC/LB</option><option value="CNY/LB">CNY/LB</option><option value="USD/KG">USD/KG</option><option value="CNY/KG">CNY/KG</option></select></label>
 				<label><span data-i18n="sale.price"></span><input id="sale-price" type="number" min="0.000001" step="0.000001" required></label>
+				<label><span data-i18n="sale.price_term"></span><select id="sale-price-term" required></select></label>
+				<label><span data-i18n="sale.delivery_place"></span><input id="sale-delivery-place" value="QINGDAO" maxlength="200" required></label>
+				<label><span data-i18n="sale.delivery_place_zh"></span><input id="sale-delivery-place-zh" value="青岛" maxlength="200" required></label>
 				<label><span data-i18n="sale.quantity"></span><input id="sale-quantity" type="number" min="0.000001" step="0.000001" required></label>
 				<label><span data-i18n="sale.quantity_unit"></span><select id="sale-quantity-unit" required><option value="MT">MT</option><option value="KG">KG</option><option value="LB">LB</option></select></label>
 				<label><span data-i18n="sale.delivery"></span><input id="sale-delivery" type="date" required></label>
@@ -82,7 +85,7 @@
 	</section><footer data-i18n="site.footer"></footer></main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="new_sale.js?v=20261204-available-stock"></script>
+	<script src="new_sale.js?v=20261206-sale-terms"></script>
 	<script src="app.js?v=20261203-sales"></script>
 </body>
 </html>

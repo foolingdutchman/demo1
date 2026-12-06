@@ -116,6 +116,8 @@ async function initOrderDetailPage() {
 			const heading = document.createElement("h3");
 			heading.textContent = `${row.BL_NUMBER} · ${App.t("warehouse_receipt.title")}`;
 			section.append(heading);
+			const transferActions = document.createElement("div");
+			section.append(transferActions);
 			const summary = document.createElement("div");
 			summary.className = "warehouse-receipt-summary";
 			const totals = [
@@ -162,23 +164,25 @@ async function initOrderDetailPage() {
 			}
 			table.append(thead, tbody);
 			section.append(table);
+			setupTransferSelection(transferActions, table, row, id, loadTables, next);
 			container.append(section);
 		}
 	}
-	async function loadTable(container, url, key, columns, emptyKey, invalidKey, afterRender = null) {
+	async function loadTable(container, url, key, columns, emptyKey, invalidKey, afterRender = null, throwOnError = false) {
 		container.replaceChildren();
 		container.textContent = App.t("order.table_loading");
 		try {
 			const data = await App.api(url);
 			if (!data || !Array.isArray(data[key])) throw new Error(App.t(invalidKey));
 			renderTable(container, data[key], columns, emptyKey);
-			if (afterRender) afterRender(container, data[key]);
+			if (afterRender) afterRender(container, data[key], data);
 		} catch (error) {
 			container.textContent = App.t("order.table_failed", { error: error.message });
+			if (throwOnError) throw error;
 			if (error.status === 401) handleUnauthorized(error, next);
 		}
 	}
-	function loadTables() {
+	function loadTables(throwOnError = false) {
 		const waybillColumns = [
 			["BL_NUMBER", "waybill.bl_number"], ["product", "market.cotton_column.product"],
 			["origin", "market.cotton_column.origin"], ["BL_NET_WEIGHT", "waybill.bl_net_weight"],
@@ -217,25 +221,18 @@ async function initOrderDetailPage() {
 			["order.created_at", (row) => row.created_at],
 			["sale.waybills", (row) => (row.waybills || []).map((item) =>
 				`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", ")],
+			["sale.delivered_weight", (row) => row.delivered_weight_kg ?? "0"],
 		];
 		return Promise.all([
-			loadTable(waybillTable, `/api/orders/${id}/documents`, "waybills", waybillColumns, "waybill.list_empty", "waybill.list_invalid", renderWarehouseReceipts),
-			loadTable(salesTable, `/api/orders/${id}/sales`, "sales", saleColumns, "sale.empty", "sale.list_invalid"),
+			loadTable(waybillTable, `/api/orders/${id}/documents`, "waybills", waybillColumns, "waybill.list_empty", "waybill.list_invalid", (container, rows, data) => {
+				renderWarehouseReceipts(container, rows);
+				renderTransferRecords(document.getElementById("order-transfer-list"), data.goods_transfers || [], id, next, () => loadTables(true));
+			}, throwOnError),
+			loadTable(salesTable, `/api/orders/${id}/sales`, "sales", saleColumns, "sale.empty", "sale.list_invalid", null, throwOnError),
 		]);
 	}
 	function renderProgress(progress) {
-		const metrics = [
-			["order.progress_shipment", progress?.shipment_percent],
-			["order.progress_documents", progress?.documents_percent],
-			["order.progress_sales", progress?.sales_percent],
-		];
-		if (!progress || metrics.some(([, value]) =>
-			value !== null && (!Number.isFinite(value) || value < 0)) ||
-			["missing_waybill_weights", "uncounted_documents", "invalid_sales"].some(
-				(key) => !Number.isSafeInteger(progress[key]) || progress[key] < 0,
-			)) {
-			throw new Error(App.t("order.list_invalid"));
-		}
+		const metrics = orderProgressMetrics(progress);
 		progressContainer.replaceChildren();
 		const heading = document.createElement("h2");
 		heading.textContent = App.t("order.progress");
@@ -262,17 +259,10 @@ async function initOrderDetailPage() {
 			rings.append(item);
 		}
 		progressContainer.append(heading, rings);
-		const warnings = [
-			[progress.missing_waybill_weights, "order.progress_missing_weights"],
-			[progress.uncounted_documents, "order.progress_uncounted_documents"],
-			[progress.invalid_sales, "order.progress_invalid_sales"],
-			[progress.shipment_percent === null || progress.sales_percent === null, "order.progress_invalid_quantity"],
-		];
-		for (const [active, key] of warnings) {
-			if (!active) continue;
+		for (const message of orderProgressWarnings(progress)) {
 			const warning = document.createElement("p");
 			warning.className = "progress-warnings";
-			warning.textContent = App.t(key);
+			warning.textContent = message;
 			progressContainer.append(warning);
 		}
 	}
@@ -590,6 +580,9 @@ async function initOrderDetailPage() {
 	edit.addEventListener("click", editOrder);
 	documents.addEventListener("click", () => {
 		window.location.href = `order_docs.html?id=${id}`;
+	});
+	document.getElementById("order-new-sale").addEventListener("click", () => {
+		window.location.href = `new_sale.html?id=${id}`;
 	});
 	cancel.addEventListener("click", () => {
 		form.hidden = true;
