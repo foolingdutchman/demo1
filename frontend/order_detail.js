@@ -5,6 +5,14 @@ const ORDER_BENCHMARK_SOURCES = [
 	["zce_cotton", "market.zce_cotton"],
 	["manual", "market.sudan_manual_benchmark"],
 ];
+const SALES_PROFIT_EDITABLE_FIELDS = new Set([
+	"fx_cny_per_usd", "ocean_freight_usd_per_ton", "insurance_usd_per_ton",
+	"other_cif_cost_usd_per_ton", "other_nonrecoverable_cost_cny_per_ton",
+	"other_recoverable_vat_cny_per_ton", "quota_cost_cny_per_ton",
+	"quota_recoverable_vat_cny_per_ton", "buyer_bid_vat_inclusive",
+	"domestic_sales_vat_percent", "duty_percent", "import_vat_percent",
+	"import_vat_recoverable_percent",
+]);
 
 async function initOrderDetailPage() {
 	const idText = new URLSearchParams(location.search).get("id") || "";
@@ -38,6 +46,7 @@ async function initOrderDetailPage() {
 	let supplierSelect;
 	let intermediarySelect;
 	let suppliers = [];
+	let salesProfitSaleParams;
 
 	function quotationConfig(product) {
 		const key = product === "cotton" ? "quotation_summary" : product;
@@ -164,7 +173,7 @@ async function initOrderDetailPage() {
 			}
 			table.append(thead, tbody);
 			section.append(table);
-			setupTransferSelection(transferActions, table, row, id, loadTables, next);
+			setupTransferSelection(transferActions, table, row, id, refreshAfterTransfer, next);
 			setupTransferSelection(transferActions, table, row, id, loadTables, next, "sale_invoice");
 			container.append(section);
 		}
@@ -179,9 +188,17 @@ async function initOrderDetailPage() {
 			if (afterRender) afterRender(container, data[key], data);
 		} catch (error) {
 			container.textContent = App.t("order.table_failed", { error: error.message });
+			if (key === "sales" && salesProfitSaleParams) {
+				salesProfitSaleParams.textContent = container.textContent;
+			}
 			if (throwOnError) throw error;
 			if (error.status === 401) handleUnauthorized(error, next);
 		}
+	}
+	async function refreshAfterTransfer() {
+		await loadTables(true);
+		const data = await App.api(`/api/orders/${id}`);
+		renderProgress(data.progress);
 	}
 	function loadTables(throwOnError = false) {
 		const waybillColumns = [
@@ -227,14 +244,25 @@ async function initOrderDetailPage() {
 		return Promise.all([
 			loadTable(waybillTable, `/api/orders/${id}/documents`, "waybills", waybillColumns, "waybill.list_empty", "waybill.list_invalid", (container, rows, data) => {
 				renderWarehouseReceipts(container, rows);
-				renderTransferRecords(document.getElementById("order-transfer-list"), data.goods_transfers || [], id, next, () => loadTables(true));
+				renderTransferRecords(document.getElementById("order-transfer-list"), data.goods_transfers || [], id, next, refreshAfterTransfer);
 				renderSaleInvoiceRecords(document.getElementById("order-invoice-list"), data.sale_invoices || [], id, next, () => loadTables(true));
 			}, throwOnError),
-			loadTable(salesTable, `/api/orders/${id}/sales`, "sales", saleColumns, "sale.empty", "sale.list_invalid", null, throwOnError),
+			loadTable(salesTable, `/api/orders/${id}/sales`, "sales", saleColumns, "sale.empty", "sale.list_invalid", (_container, rows) => {
+				if (salesProfitSaleParams) {
+					renderTable(salesProfitSaleParams, rows, [
+						["sale.number", (row) => row.id],
+						["sale.price_term", (row) => row.price_term],
+						["sale.price", (row) => displayParts(row.unit_price, [row.price_currency || row.currency, row.price_unit].filter(Boolean).join("/"))],
+						["sale.quantity", (row) => displayParts(row.quantity, row.quantity_unit || row.price_unit)],
+						["sale.waybills", (row) => (row.waybills || []).map((item) =>
+							`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", ")],
+					], "sale.empty");
+				}
+			}, throwOnError),
 		]);
 	}
 	function renderProgress(progress) {
-		const metrics = orderProgressMetrics(progress);
+		const metrics = orderProgressMetrics(progress, true);
 		progressContainer.replaceChildren();
 		const heading = document.createElement("h2");
 		heading.textContent = App.t("order.progress");
@@ -261,7 +289,7 @@ async function initOrderDetailPage() {
 			rings.append(item);
 		}
 		progressContainer.append(heading, rings);
-		for (const message of orderProgressWarnings(progress)) {
+		for (const message of orderProgressWarnings(progress, true)) {
 			const warning = document.createElement("p");
 			warning.className = "progress-warnings";
 			warning.textContent = message;
@@ -281,6 +309,7 @@ async function initOrderDetailPage() {
 			throw new Error(App.t("order.list_invalid"));
 		}
 		content.replaceChildren();
+		salesProfitSaleParams = null;
 		const heading = document.createElement("p");
 		heading.textContent = App.t("order.number", { id: order.id });
 		content.append(heading);
@@ -314,6 +343,102 @@ async function initOrderDetailPage() {
 			["market.sudan_quote_cif", `${formatter.format(result.supplier_evaluation.cif_usd_per_ton)} USD/t`],
 			["market.sudan_profit_per_ton_header", `${formatter.format(result.supplier_evaluation.profit_cny_per_ton)} CNY/t`],
 		]);
+		if (order.sales_profit) {
+			const profit = order.sales_profit;
+			if (profit.error) {
+				addFields(content, "order.sales_profit", [
+					["order.sales_profit_status", App.t(`order.sales_profit_error_${profit.error}`)],
+				]);
+			} else {
+				addFields(content, "order.sales_profit", [
+					...(profit.quantity_source ? [["order.sales_profit_quantity_source",
+						App.t(`order.sales_profit_source_${profit.quantity_source}`)]] : []),
+					["order.sales_profit_sold_quantity", `${formatter.format(profit.sold_quantity_tons)} MT`],
+					["order.sales_profit_sold", `${formatter.format(profit.sold_profit_cny)} CNY`],
+					["order.sales_profit_remaining_quantity", `${formatter.format(profit.remaining_quantity_tons)} MT`],
+					["order.sales_profit_remaining", `${formatter.format(profit.remaining_profit_cny)} CNY`],
+					["order.sales_profit_total", `${formatter.format(profit.total_profit_cny)} CNY`],
+					["order.sales_profit_latest_sale", profit.latest_sale_id],
+				]);
+			}
+			const settings = document.createElement("section");
+			const effective = { ...pricing, ...(order.sales_profit_inputs || {}) };
+			const editableFields = ORDER_PRICING_FIELDS.filter(([name]) => SALES_PROFIT_EDITABLE_FIELDS.has(name));
+			addFields(settings, "order.sales_profit_parameters", [
+				["order.sales_profit_purchase_price", `${order.supplier_price_usd_per_ton ?? pricing.supplier_quote_usd_per_ton ?? "—"} USD/t`],
+				["market.sudan_quote_basis_label", optionLabel(ORDER_SELECT_OPTIONS.basis, order.supplier_quote_basis ?? pricing.supplier_quote_basis)],
+				["order.purchase_quantity", `${order.quantity_tons ?? pricing.quantity_tons ?? "—"} MT`],
+				...editableFields.map(([name, label, type]) =>
+					[label, type ? optionLabel(ORDER_SELECT_OPTIONS[type], effective[name]) : effective[name]]),
+			]);
+			const hint = document.createElement("p");
+			hint.textContent = App.t("order.sales_profit_parameters_hint");
+			settings.append(hint);
+			const inputsContainer = document.createElement("div");
+			settings.append(inputsContainer);
+			function showProfitEditButton() {
+				inputsContainer.replaceChildren();
+				const button = document.createElement("button");
+				button.type = "button";
+				button.textContent = App.t("order.sales_profit_edit");
+				button.addEventListener("click", editProfitParameters);
+				inputsContainer.append(button);
+			}
+			function editProfitParameters() {
+				inputsContainer.replaceChildren();
+				const editForm = document.createElement("form");
+				const inputFields = document.createElement("div");
+				inputFields.className = "fields";
+				const inputs = new Map();
+				for (const [name, label, type] of editableFields) {
+					const options = type ? [["", "order.sales_profit_inherit"], ...ORDER_SELECT_OPTIONS[type]] : null;
+					const input = addInput(inputFields, label, effective[name] ?? "", type ? null : "number", options);
+					if (name.endsWith("_percent")) input.max = "100";
+					inputs.set(name, input);
+				}
+				const buttons = document.createElement("div");
+				buttons.className = "actions";
+				const save = document.createElement("button");
+				save.type = "submit";
+				save.textContent = App.t("order.sales_profit_save");
+				const cancelEdit = document.createElement("button");
+				cancelEdit.type = "button";
+				cancelEdit.className = "secondary";
+				cancelEdit.textContent = App.t("order.cancel_edit");
+				cancelEdit.addEventListener("click", showProfitEditButton);
+				buttons.append(save, cancelEdit);
+				editForm.append(inputFields, buttons);
+				inputsContainer.append(editForm);
+				editForm.addEventListener("submit", async (event) => {
+					event.preventDefault();
+					save.disabled = true;
+					cancelEdit.disabled = true;
+					for (const input of inputs.values()) input.disabled = true;
+					try {
+						const payload = Object.fromEntries([...inputs].map(([name, input]) => [name, input.value]));
+						App.setNotice("");
+						await App.api(`/api/orders/${id}/sales-profit-inputs`, {
+							method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+						});
+						await load();
+						status.textContent = App.t("order.sales_profit_saved");
+					} catch (error) {
+						handleUnauthorized(error, next);
+					} finally {
+						save.disabled = false;
+						cancelEdit.disabled = false;
+						for (const input of inputs.values()) input.disabled = false;
+					}
+				});
+			}
+			showProfitEditButton();
+			const saleHeading = document.createElement("h3");
+			saleHeading.textContent = App.t("order.sales_profit_sales_parameters");
+			salesProfitSaleParams = document.createElement("div");
+			salesProfitSaleParams.textContent = App.t("order.table_loading");
+			settings.append(saleHeading, salesProfitSaleParams);
+			content.append(settings);
+		}
 		const pricingDetails = document.createElement("details");
 		pricingDetails.className = "pricing-details";
 		const pricingSummary = document.createElement("summary");

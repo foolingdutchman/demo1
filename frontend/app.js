@@ -1684,16 +1684,19 @@ function appendAssetTable(container, labels, records, cells, tableClass = "") {
 	container.append(wrapper);
 }
 
-function orderProgressMetrics(progress) {
+function orderProgressMetrics(progress, includeOutbound = false) {
 	const metrics = [
 		["order.progress_shipment", progress?.shipment_percent],
 		["order.progress_documents", progress?.documents_percent],
 		["order.progress_warehouse", progress?.warehouse_percent],
 		["order.progress_sales", progress?.sales_percent],
 	];
+	if (includeOutbound) metrics.push(["order.progress_outbound", progress?.outbound_percent]);
+	const warningKeys = ["missing_waybill_weights", "uncounted_documents", "invalid_warehouse_weights", "invalid_sales"];
+	if (includeOutbound) warningKeys.push("invalid_outbound_receipts", "invalid_outbound_transfers");
 	if (!progress || metrics.some(([, value]) =>
 		value !== null && (!Number.isFinite(value) || value < 0)) ||
-		["missing_waybill_weights", "uncounted_documents", "invalid_warehouse_weights", "invalid_sales"].some(
+		warningKeys.some(
 			(key) => !Number.isSafeInteger(progress[key]) || progress[key] < 0,
 		)) {
 		throw new Error(App.t("order.list_invalid"));
@@ -1701,15 +1704,22 @@ function orderProgressMetrics(progress) {
 	return metrics;
 }
 
-function orderProgressWarnings(progress) {
-	return [
+function orderProgressWarnings(progress, includeOutbound = false) {
+	const warnings = [
 		[progress.missing_waybill_weights, "order.progress_missing_weights"],
 		[progress.uncounted_documents, "order.progress_uncounted_documents"],
 		[progress.invalid_warehouse_weights, "order.progress_invalid_warehouse_weights"],
 		[progress.invalid_sales, "order.progress_invalid_sales"],
 		[progress.shipment_percent === null || progress.warehouse_percent === null || progress.sales_percent === null,
 			"order.progress_invalid_quantity"],
-	].filter(([active]) => active).map(([, key]) => App.t(key));
+	];
+	if (includeOutbound) {
+		warnings.push(
+			[progress.invalid_outbound_receipts, "order.progress_invalid_outbound_receipts"],
+			[progress.invalid_outbound_transfers, "order.progress_invalid_outbound_transfers"],
+		);
+	}
+	return warnings.filter(([active]) => active).map(([, key]) => App.t(key));
 }
 
 function formatOrderProgress(progress) {

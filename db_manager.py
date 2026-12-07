@@ -245,6 +245,7 @@ def initialize_orders(connection):
         "package_unit": "TEXT NOT NULL DEFAULT 'BAGS'",
         "supplier_id": "INTEGER",
         "intermediary_id": "INTEGER",
+        "sales_profit_inputs": "TEXT NOT NULL DEFAULT '{}'",
     }.items():
         if column not in columns:
             connection.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
@@ -1016,7 +1017,7 @@ def list_orders(user_id, order_id=None):
         *quotation_columns,
         "quotation_date", "delivery_date", "source_filename", "source_sheet_name", "benchmark_source",
         "quantity_tons", "package_unit", "supplier_price_usd_per_ton", "supplier_quote_basis",
-        "supplier_id", "intermediary_id", "pricing_inputs", "pricing_result",
+        "supplier_id", "intermediary_id", "pricing_inputs", "pricing_result", "sales_profit_inputs",
     )
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
         where = "user_id = ?" if order_id is None else "user_id = ? AND id = ?"
@@ -1051,8 +1052,18 @@ def list_orders(user_id, order_id=None):
         order["product_type"] = order["source_quotation_product"]
         order["pricing_inputs"] = json.loads(order["pricing_inputs"])
         order["pricing_result"] = json.loads(order["pricing_result"])
+        order["sales_profit_inputs"] = json.loads(order["sales_profit_inputs"])
         orders.append(order)
     return orders
+
+
+def update_sales_profit_inputs(user_id, order_id, inputs):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        cursor = connection.execute(
+            "UPDATE orders SET sales_profit_inputs = ? WHERE id = ? AND user_id = ?",
+            (json.dumps(inputs, ensure_ascii=False, allow_nan=False), order_id, user_id),
+        )
+        return cursor.rowcount
 
 
 def list_order_documents(user_id, order_id):
@@ -1424,7 +1435,8 @@ def order_progress_data(user_id, order_id):
         if order is None:
             return None
         waybills = connection.execute(
-            "SELECT BL_NUMBER, BL_NET_WEIGHT, WEIGHT_UNIT FROM waybills WHERE order_id = ?",
+            "SELECT BL_NUMBER, BL_NET_WEIGHT, WEIGHT_UNIT, WAREHOUSE_RECEIPT_JSON "
+            "FROM waybills WHERE order_id = ?",
             (order_id,),
         ).fetchall()
         documents = connection.execute(
@@ -1439,7 +1451,11 @@ def order_progress_data(user_id, order_id):
             "SELECT quantity, COALESCE(quantity_unit, price_unit) FROM sales WHERE order_id = ? AND user_id = ?",
             (order_id, user_id),
         ).fetchall()
-    return order[0], waybills, documents, sales
+        transfers = connection.execute(
+            "SELECT net_weight_kg FROM goods_transfers WHERE order_id = ? AND user_id = ?",
+            (order_id, user_id),
+        ).fetchall()
+    return order[0], waybills, documents, sales, transfers
 
 
 def get_latest_waybill_pack_unit(user_id, order_id):

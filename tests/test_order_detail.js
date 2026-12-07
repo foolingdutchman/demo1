@@ -10,7 +10,8 @@ const order = fs.readFileSync(path.join(frontend, "order.js"), "utf8");
 const detail = fs.readFileSync(path.join(frontend, "order_detail.js"), "utf8");
 const progress = {
 	shipment_percent: 125, documents_percent: 33.3333, warehouse_percent: 75.5, sales_percent: 50,
-	missing_waybill_weights: 1, uncounted_documents: 1, invalid_warehouse_weights: 0, invalid_sales: 0,
+	outbound_percent: 62.5, missing_waybill_weights: 1, uncounted_documents: 1,
+	invalid_warehouse_weights: 0, invalid_sales: 0, invalid_outbound_receipts: 0, invalid_outbound_transfers: 0,
 };
 
 test("order detail renders snapshots, edits fields and confirms deletion", async () => {
@@ -47,12 +48,17 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 		intermediary_id: 4, intermediary_short_name: "BROKER",
 		benchmark_source: "manual", pricing_inputs: {
 			quantity_tons: "100", supplier_quote_usd_per_ton: "1102.31",
-			buyer_bid_vat_inclusive: "false",
+			buyer_bid_vat_inclusive: "false", fx_cny_per_usd: "6.7",
 		},
 		pricing_result: {
 			max_target_cif_usd_per_ton: 1200, break_even_cif_usd_per_ton: 1300,
 			supplier_evaluation: { cif_usd_per_ton: 1200, profit_cny_per_ton: 400 },
 			scenarios: { fx: [{ fx_cny_per_usd: 6.7 }] },
+		},
+		sales_profit: {
+			sold_quantity_tons: 25, remaining_quantity_tons: 75,
+			sold_profit_cny: 10000, remaining_profit_cny: 30000,
+			total_profit_cny: 40000, latest_sale_id: 9, quantity_source: "waybills",
 		},
 	};
 	const calls = [];
@@ -65,7 +71,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	];
 	const sales = [
 		{ id: 8, seller_name: "Seller", buyer_name: "<img onerror=alert(1)>", currency: "USD",
-			unit_price: "2.50", price_unit: "LB", quantity: "100", quantity_unit: "KG",
+			unit_price: "2.50", price_unit: "LB", quantity: "100", quantity_unit: "KG", price_term: "CIF",
 			total_amount: "551.16", delivery_date: "2026-12-20",
 			waybills: [{ bl_number: "BL-2", quantity: "100", quantity_unit: "KG" }] },
 		{ id: 9, seller_name: "Other", currency: "CNY", price_unit: "MT", quantity: 0, quantity_unit: "MT" },
@@ -73,6 +79,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	let notice = "";
 	const downloads = [];
 	let hasTransfer = true;
+	let failProfitSave = false;
 	const context = vm.createContext({
 		document, window, location: { search: "?id=5" }, URLSearchParams, Intl,
 		App: {
@@ -90,6 +97,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 				calls.push({ url, options });
 				if (url === "/api/orders/5/related-documents/42" && options.method === "DELETE") {
 					hasTransfer = false;
+					loadedProgress.outbound_percent = 0;
 					waybills[1].outbound_containers = [];
 					sales[0].delivered_weight_kg = "0";
 					return { ok: true };
@@ -99,6 +107,12 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 					sale_id: 8, buyer_name: "Buyer", net_weight_kg: "100", document_id: 42, filename: "notice.pdf",
 				}] : [] };
 				if (url === "/api/orders/5/sales") return { sales };
+				if (url === "/api/orders/5/sales-profit-inputs") {
+					if (failProfitSave) throw new Error("profit save failed");
+					saved.sales_profit_inputs = JSON.parse(options.body);
+					saved.sales_profit.total_profit_cny = 42000;
+					return { ok: true };
+				}
 				assert.equal(url, "/api/orders/5");
 				if (options.method === "PATCH") {
 					const payload = JSON.parse(options.body);
@@ -153,6 +167,8 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(rings[2].children[0].children[0].textContent, "75.5%");
 	assert.equal(rings[2].children[0].attributes["aria-label"], "order.progress_warehouse: 75.5%");
 	assert.equal(rings[3].children[0].children[0].textContent, "50%");
+	assert.equal(rings[4].children[0].children[0].textContent, "62.5%");
+	assert.equal(rings[4].children[0].attributes["aria-label"], "order.progress_outbound: 62.5%");
 	assert.equal(progressView.children[2].textContent, "order.progress_missing_weights");
 	assert.equal(progressView.children[3].textContent, "order.progress_uncounted_documents");
 	const content = elements.get("order-detail-content");
@@ -177,7 +193,40 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(find(extraFields, "order.package_unit").textContent, "BALES");
 	assert.equal(find(extraFields, "order.source_quotation").textContent, "4");
 	assert.ok(!extraFields.some((field) => field.children[0].textContent === "market.cotton_column.quotation_date"));
-	assert.match(content.children[7].children[1].textContent, /"fx_cny_per_usd": 6.7/);
+	const profitFields = content.children[7].children;
+	assert.equal(find(profitFields, "order.sales_profit_quantity_source").textContent,
+		"order.sales_profit_source_waybills");
+	assert.equal(find(profitFields, "order.sales_profit_sold").textContent, "10,000 CNY");
+	assert.equal(find(profitFields, "order.sales_profit_remaining").textContent, "30,000 CNY");
+	assert.equal(find(profitFields, "order.sales_profit_total").textContent, "40,000 CNY");
+	assert.equal(find(profitFields, "order.sales_profit_latest_sale").textContent, "9");
+	const settings = content.children[8];
+	assert.equal(find(settings.children[1].children, "market.sudan_fx_label").textContent, "6.7");
+	const saleParameters = settings.children[5].children[0].children[0].children[1].children;
+	assert.equal(saleParameters[0].children[1].textContent, "CIF");
+	assert.equal(saleParameters[0].children[2].textContent, "2.50 USD/LB");
+	const editProfit = settings.children[3];
+	editProfit.children[0].events.click();
+	const profitForm = editProfit.children[0];
+	assert.equal(profitForm.children[0].children.length, 13);
+	const profitFx = find(profitForm.children[0].children, "market.sudan_fx_label");
+	profitFx.value = "7.1";
+	failProfitSave = true;
+	await profitForm.events.submit({ preventDefault() {} });
+	assert.equal(notice, "profit save failed");
+	assert.equal(profitFx.value, "7.1");
+	assert.equal(profitForm.children[1].children[0].disabled, false);
+	failProfitSave = false;
+	await profitForm.events.submit({ preventDefault() {} });
+	const profitCall = calls.find((call) => call.url === "/api/orders/5/sales-profit-inputs");
+	const profitPayload = JSON.parse(profitCall.options.body);
+	assert.equal(profitPayload.fx_cny_per_usd, "7.1");
+	assert.equal(profitPayload.supplier_quote_usd_per_ton, undefined);
+	assert.equal(profitPayload.quantity_tons, undefined);
+	assert.equal(find(content.children[8].children[1].children, "market.sudan_fx_label").textContent, "7.1");
+	assert.equal(find(content.children[7].children, "order.sales_profit_total").textContent, "42,000 CNY");
+	assert.equal(elements.get("order-detail-status").textContent, "order.sales_profit_saved");
+	assert.match(content.children[10].children[1].textContent, /"fx_cny_per_usd": 6.7/);
 	elements.get("order-documents").events.click();
 	assert.equal(window.location.href, "order_docs.html?id=5");
 	elements.get("order-new-sale").events.click();
@@ -202,12 +251,18 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	loadedProgress.shipment_percent = null;
 	loadedProgress.warehouse_percent = null;
 	loadedProgress.sales_percent = null;
+	loadedProgress.outbound_percent = 125;
+	loadedProgress.invalid_outbound_receipts = 1;
+	loadedProgress.invalid_outbound_transfers = 1;
 	waybills.push({ BL_NUMBER: "BL-3" });
 	sales.push({ id: 10 });
+	saved.sales_profit = { error: "invalid_weight" };
 	await elements.get("order-edit-form").events.submit({ preventDefault() {} });
+	assert.equal(find(content.children[7].children, "order.sales_profit_status").textContent,
+		"order.sales_profit_error_invalid_weight");
 	assert.equal(elements.get("order-waybill-table").children[0].children[0].children[1].children.length, 3);
 	assert.equal(elements.get("order-sales-table").children[0].children[0].children[1].children.length, 3);
-	const payload = JSON.parse(calls.find((call) => call.options.method === "PATCH").options.body);
+	const payload = JSON.parse(calls.find((call) => call.url === "/api/orders/5" && call.options.method === "PATCH").options.body);
 	assert.equal(payload.delivery_date, "2026-12-10");
 	assert.equal(payload.package_unit, "CARTONS");
 	assert.equal(payload.product, "cotton");
@@ -219,6 +274,11 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(elements.get("order-edit-form").hidden, true);
 	assert.equal(progressView.children[1].children[0].children[0].children[0].textContent, "—");
 	assert.equal(progressView.children[4].textContent, "order.progress_invalid_quantity");
+	const outboundRing = progressView.children[1].children[4].children[0];
+	assert.equal(outboundRing.children[0].textContent, "125%");
+	assert.match(outboundRing.style.background, /100%/);
+	assert.equal(progressView.children[5].textContent, "order.progress_invalid_outbound_receipts");
+	assert.equal(progressView.children[6].textContent, "order.progress_invalid_outbound_transfers");
 	assert.equal(find(content.children[3].children[1].children, "market.cotton_column.batch_number").textContent, "edited");
 	assert.equal(find(content.children[3].children[1].children, "order.package_unit").textContent, "CARTONS");
 	const deleteButton = elements.get("order-delete");
@@ -232,12 +292,13 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	const currentTransfer = elements.get("order-transfer-list").children[0].children[1].children[0];
 	const previousSalesLoads = calls.filter((call) => call.url === "/api/orders/5/sales").length;
 	await currentTransfer.children[6].children[1].events.click();
-	assert.equal(calls.at(-3).url, "/api/orders/5/related-documents/42");
-	assert.equal(calls.at(-3).options.method, "DELETE");
+	assert.equal(calls.at(-4).url, "/api/orders/5/related-documents/42");
+	assert.equal(calls.at(-4).options.method, "DELETE");
 	assert.equal(calls.filter((call) => call.url === "/api/orders/5/sales").length, previousSalesLoads + 1);
 	assert.equal(elements.get("order-transfer-list").textContent, "transfer.empty");
 	assert.equal(elements.get("order-waybill-table").children[1].children[1].children[0].disabled, false);
 	assert.equal(elements.get("order-sales-table").children[0].children[0].children[1].children[0].children[12].textContent, "0");
+	assert.equal(progressView.children[1].children[4].children[0].children[0].textContent, "0%");
 	assert.equal(notice, "transfer.deleted");
 });
 

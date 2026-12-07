@@ -1,10 +1,13 @@
 from contextlib import closing
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+import json
+import math
 import re
 import sqlite3
 
 import db_manager
+import products_pricing
 
 
 PROFILE_FIELDS = (
@@ -28,12 +31,58 @@ WEIGHT_UNIT_ALIASES = {
     "LB": "LB",
     "LBS": "LB",
 }
+PROGRESS_WEIGHT_UNITS = {
+    "MT": "MT", "MTS": "MT", "TON": "MT", "TONS": "MT",
+    "KG": "KG", "KGS": "KG", "KILO": "KG", "KILOS": "KG",
+    "LB": "LB", "LBS": "LB",
+}
+PROFIT_WEIGHT_UNITS = {**WEIGHT_UNIT_ALIASES, **PROGRESS_WEIGHT_UNITS}
 PRICE_TERMS = {
     "CIF": ("CIF {place}", "成本、保险费加运费（CIF）{place}"),
     "EXW_BONDED": ("EXW {place} BONDED WAREHOUSE", "仓库交货（EXW）{place}保税仓库"),
     "EXW_CLEARED": ("EXW {place} AFTER CLEARANCE", "仓库交货（EXW）{place}（清关后）"),
 }
 PRICE_TERM_FIELDS = ("price_term", "delivery_place", "delivery_place_zh")
+SALES_PROFIT_INPUT_FIELDS = {
+    "fx_cny_per_usd", "ocean_freight_usd_per_ton", "insurance_usd_per_ton",
+    "other_cif_cost_usd_per_ton", "other_nonrecoverable_cost_cny_per_ton",
+    "other_recoverable_vat_cny_per_ton", "quota_cost_cny_per_ton",
+    "quota_recoverable_vat_cny_per_ton", "buyer_bid_vat_inclusive",
+    "domestic_sales_vat_percent", "duty_percent", "import_vat_percent",
+    "import_vat_recoverable_percent",
+}
+SALES_PROFIT_PERCENT_FIELDS = {
+    "domestic_sales_vat_percent", "duty_percent", "import_vat_percent",
+    "import_vat_recoverable_percent",
+}
+
+
+def save_sales_profit_inputs(user_id, order_id, fields):
+    if fields.keys() - SALES_PROFIT_INPUT_FIELDS:
+        raise ValueError("Invalid sales profit input")
+    values = {}
+    for key, raw in fields.items():
+        value = raw.strip()
+        if not value:
+            continue
+        if key == "buyer_bid_vat_inclusive":
+            if value not in {"true", "false"}:
+                raise ValueError("Invalid sales VAT setting")
+        else:
+            if len(value) > 64:
+                raise ValueError("Invalid sales profit input")
+            try:
+                number = float(value)
+            except ValueError as error:
+                raise ValueError("Invalid sales profit input") from error
+            if (
+                not math.isfinite(number) or number < 0
+                or (key == "fx_cny_per_usd" and number == 0)
+                or (key in SALES_PROFIT_PERCENT_FIELDS and number > 100)
+            ):
+                raise ValueError("Invalid sales profit input")
+        values[key] = value
+    return db_manager.update_sales_profit_inputs(user_id, order_id, values)
 
 
 def format_price_term(term, place, place_zh):
@@ -152,6 +201,200 @@ def _sale_total(unit_price, price_unit, quantity, quantity_unit, price_currency=
         if price_currency == "USC":
             amount /= Decimal(100)
         return format(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f")
+
+
+def _weight_kg(value, unit, weight_units=PROFIT_WEIGHT_UNITS):
+    raw = str(value if value is not None else "").strip()
+    normalized_unit = weight_units.get(str(unit or "").strip().upper())
+    if not normalized_unit or len(raw) > 64 or not re.fullmatch(
+        r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?", raw
+    ):
+        return None
+    return Decimal(raw.replace(",", "")) * WEIGHT_IN_KG[normalized_unit]
+
+
+def calculate_order_sales_profit(order, sales, waybills=(), allocations=()):
+    if not sales:
+        return None
+    if any(sale.get("price_term") not in PRICE_TERMS for sale in sales):
+        return {"error": "missing_term"}
+
+    pricing = {**order["pricing_inputs"], **order.get("sales_profit_inputs", {})}
+
+    def number(value):
+        try:
+            result = Decimal(str(value))
+        except (InvalidOperation, ValueError):
+            raise ValueError("Invalid pricing number") from None
+        if not result.is_finite():
+            raise ValueError("Invalid pricing number")
+        return result
+
+    try:
+        fx = number(pricing.get("fx_cny_per_usd"))
+        if fx <= 0:
+            raise ValueError("Invalid exchange rate")
+    except ValueError:
+        return {"error": "missing_fx"}
+
+    try:
+        quantity = number(order["quantity_tons"])
+        purchase_price = number(order["supplier_price_usd_per_ton"])
+        basis = order["supplier_quote_basis"]
+        if quantity <= 0 or purchase_price <= 0 or basis not in {"CIF", "FOB"}:
+            raise ValueError("Invalid order pricing")
+        freight = number(pricing["ocean_freight_usd_per_ton"]) if basis == "FOB" else Decimal(0)
+        if freight < 0:
+            raise ValueError("Invalid ocean freight")
+        purchase_cost = (purchase_price + freight) * fx
+
+        def evaluate(sale):
+            quantity_unit = sale.get("quantity_unit") or sale["price_unit"]
+            price_currency = sale.get("price_currency") or sale["currency"]
+            if sale["currency"] not in {"USD", "CNY"} or price_currency not in {
+                sale["currency"], "USC"
+            } or (price_currency == "USC" and (
+                sale["currency"] != "USD" or sale["price_unit"] != "LB"
+            )):
+                raise ValueError("Invalid sale currency")
+            weight = number(sale["quantity"]) * WEIGHT_IN_KG[quantity_unit] / Decimal(1000)
+            unit_price = number(sale["unit_price"]) * Decimal(1000) / WEIGHT_IN_KG[sale["price_unit"]]
+            if weight <= 0 or unit_price <= 0:
+                raise ValueError("Invalid sale quantity or price")
+            if price_currency == "USC":
+                unit_price /= Decimal(100)
+            if sale["currency"] == "USD":
+                unit_price *= fx
+            if sale["price_term"] == "EXW_CLEARED":
+                fields = dict(pricing)
+                fields["direct_buyer_bid_cny_per_ton"] = str(unit_price)
+                if not fields.get("domestic_benchmark_cny_per_ton"):
+                    fields["domestic_benchmark_cny_per_ton"] = str(unit_price)
+                result = products_pricing.calculate_sudan_cotton_pricing(fields)
+                profit = number(result["supplier_evaluation"]["profit_cny_per_ton"])
+            else:
+                other_cost = (
+                    number(pricing["other_nonrecoverable_cost_cny_per_ton"])
+                    if sale["price_term"] == "EXW_BONDED" else Decimal(0)
+                )
+                if other_cost < 0:
+                    raise ValueError("Invalid nonrecoverable cost")
+                profit = unit_price - purchase_cost - other_cost
+            return weight, profit
+
+        with localcontext() as context:
+            context.prec = 100
+            calculated = [evaluate(sale) for sale in sales]
+            if waybills:
+                bill_weights = {}
+                for bill in waybills:
+                    bill_weight = _weight_kg(bill["BL_NET_WEIGHT"], bill["WEIGHT_UNIT"])
+                    raw_receipt = bill["WAREHOUSE_RECEIPT_JSON"]
+                    if raw_receipt:
+                        try:
+                            receipt = json.loads(raw_receipt)
+                            actual = _weight_kg(receipt["total_net_weight"], receipt["weight_unit"])
+                        except (ValueError, KeyError, TypeError):
+                            return {"error": "invalid_weight"}
+                    else:
+                        actual = bill_weight
+                    if actual is None or actual <= 0:
+                        return {"error": "invalid_weight"}
+                    base = bill_weight if bill_weight is not None and bill_weight > 0 else actual
+                    bill_weights[bill["BL_NUMBER"]] = (actual, base)
+
+                sale_index = {sale["id"]: index for index, sale in enumerate(sales)}
+                allocated_by_bill = {number: [] for number in bill_weights}
+                allocated_by_sale = {sale["id"]: Decimal(0) for sale in sales}
+                for allocation in allocations:
+                    sale_id, number = allocation["sale_id"], allocation["BL_NUMBER"]
+                    weight = _weight_kg(allocation["quantity"], allocation["quantity_unit"])
+                    if sale_id not in sale_index or number not in bill_weights or weight is None or weight <= 0:
+                        return {"error": "invalid_allocations"}
+                    allocated_by_bill[number].append((sale_id, weight))
+                    allocated_by_sale[sale_id] += weight
+                if any(
+                    allocated_by_sale[sale["id"]] != calculated[index][0] * Decimal(1000)
+                    for index, sale in enumerate(sales)
+                ):
+                    return {"error": "invalid_allocations"}
+
+                sold_by_sale = {sale["id"]: Decimal(0) for sale in sales}
+                remaining = Decimal(0)
+                for number, (actual, base) in bill_weights.items():
+                    bill_allocations = allocated_by_bill[number]
+                    allocated = sum((weight for _, weight in bill_allocations), Decimal(0))
+                    denominator = max(base, allocated)
+                    for sale_id, weight in bill_allocations:
+                        sold_by_sale[sale_id] += actual * weight / denominator / Decimal(1000)
+                    remaining += actual * (denominator - allocated) / denominator / Decimal(1000)
+                sold = sum(sold_by_sale.values(), Decimal(0))
+                realized = sum(
+                    (sold_by_sale[sale["id"]] * calculated[index][1]
+                     for index, sale in enumerate(sales)), Decimal(0)
+                )
+            else:
+                sold = sum((weight for weight, _ in calculated), Decimal(0))
+                realized = sum((weight * profit for weight, profit in calculated), Decimal(0))
+                remaining = max(quantity - sold, Decimal(0))
+            latest_index = max(range(len(sales)), key=lambda index: sales[index]["id"])
+            projected = remaining * calculated[latest_index][1]
+            result = {
+                "sold_quantity_tons": float(sold),
+                "remaining_quantity_tons": float(remaining),
+                "sold_profit_cny": float(realized),
+                "remaining_profit_cny": float(projected),
+                "total_profit_cny": float(realized + projected),
+                "latest_sale_id": sales[latest_index]["id"],
+                "quantity_source": "waybills" if waybills else "order",
+            }
+            if not all(math.isfinite(value) for key, value in result.items() if key != "quantity_source"):
+                raise ValueError("Invalid profit")
+            return result
+    except (KeyError, TypeError, ValueError, InvalidOperation, OverflowError):
+        return {"error": "invalid_pricing"}
+
+
+def add_order_sales_profits(user_id, orders):
+    if not orders:
+        return
+    with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN")
+        where = "user_id = ?" if len(orders) != 1 else "user_id = ? AND order_id = ?"
+        params = (user_id,) if len(orders) != 1 else (user_id, orders[0]["id"])
+        rows = connection.execute(
+            f"""SELECT id, order_id, price_term, currency, price_currency, price_unit,
+                      unit_price, quantity, quantity_unit
+               FROM sales WHERE {where}""",
+            params,
+        ).fetchall()
+        waybills = connection.execute(
+            f"""SELECT w.order_id, w.BL_NUMBER, w.BL_NET_WEIGHT, w.WEIGHT_UNIT, w.WAREHOUSE_RECEIPT_JSON
+                FROM waybills w JOIN orders o ON o.id = w.order_id
+                WHERE {"o.user_id = ?" if len(orders) != 1 else "o.user_id = ? AND w.order_id = ?"}""",
+            params,
+        ).fetchall()
+        allocations = connection.execute(
+            f"""SELECT s.order_id, sw.sale_id, sw.BL_NUMBER, sw.quantity, sw.quantity_unit
+                FROM sale_waybills sw JOIN sales s ON s.id = sw.sale_id
+                WHERE {"s.user_id = ?" if len(orders) != 1 else "s.user_id = ? AND s.order_id = ?"}""",
+            params,
+        ).fetchall()
+    sales_by_order = {}
+    for row in rows:
+        sales_by_order.setdefault(row["order_id"], []).append(dict(row))
+    bills_by_order = {}
+    for row in waybills:
+        bills_by_order.setdefault(row["order_id"], []).append(dict(row))
+    allocations_by_order = {}
+    for row in allocations:
+        allocations_by_order.setdefault(row["order_id"], []).append(dict(row))
+    for order in orders:
+        order["sales_profit"] = calculate_order_sales_profit(
+            order, sales_by_order.get(order["id"], []),
+            bills_by_order.get(order["id"], []), allocations_by_order.get(order["id"], []),
+        )
 
 
 def list_sales(user_id, order_id=None):

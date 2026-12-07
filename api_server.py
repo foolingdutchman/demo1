@@ -484,6 +484,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                 order_progress.get_order_progress(user_id, order_id)
                 if order_id is not None and orders else None
             )
+            sale_manager.add_order_sales_profits(user_id, orders)
             if order_id is None:
                 for order in orders:
                     order["progress"] = order_progress.get_order_progress(user_id, order["id"])
@@ -537,6 +538,24 @@ class ApiHandler(BaseHTTPRequestHandler):
                 updated["purchase_contract_deleted"]
             ),
         })
+
+    def _handle_update_sales_profit_inputs(self, user_id, order_id):
+        fields = self._read_json()
+        if fields is None:
+            return
+        try:
+            updated = sale_manager.save_sales_profit_inputs(user_id, order_id, fields)
+        except ValueError:
+            self._send_error_json(400, "invalid_sales_profit_inputs", self._t("order.sales_profit_inputs_invalid"))
+            return
+        except db_manager.DatabaseError:
+            logging.exception("Could not update sales profit inputs for order %s", order_id)
+            self._send_error_json(500, "database_error", self._t("order.save_failed"))
+            return
+        if not updated:
+            self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+            return
+        self._send_json({"ok": True})
 
     def _handle_delete_order(self, user_id, order_id):
         try:
@@ -1815,6 +1834,12 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         parsed = urlsplit(self.path)
+        profit_match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,18})/sales-profit-inputs", parsed.path)
+        if profit_match is not None and int(profit_match.group(1)) < 2 ** 63:
+            user = self._require_user()
+            if user is not None:
+                self._handle_update_sales_profit_inputs(user[0], int(profit_match.group(1)))
+            return
         supplier_match = re.fullmatch(r"/api/suppliers/([1-9][0-9]{0,18})", parsed.path)
         if supplier_match is not None and int(supplier_match.group(1)) < 2 ** 63:
             user = self._require_user()
