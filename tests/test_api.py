@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.cookiejar import CookieJar
 from http.server import HTTPServer
+from email.message import EmailMessage
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -24,6 +25,8 @@ import sale_invoice
 import docs_analysis.excel_analysis as excel_analysis
 import docs_analysis.image_analysis as image_analysis
 import order_manager
+import mail_manager
+from mail_server import mail_server
 import docs_analysis.pdf_analysis as pdf_analysis
 import pandas as pd
 from openpyxl import Workbook, load_workbook
@@ -123,6 +126,7 @@ class ApiIntegrationTests(unittest.TestCase):
                         ).fetchone(),
                         (name, None, None),
                     )
+                self.assertIsNone(connection.execute("SELECT mail_address FROM users").fetchone()[0])
 
     def test_quotation_date_column_is_created_and_migrated(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
@@ -1821,6 +1825,113 @@ class ApiIntegrationTests(unittest.TestCase):
             ).code,
             200,
         )
+
+    def test_user_mail_address_is_editable_and_isolated(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+
+        def patch_profile(values):
+            with closing(self.request("/api/user-profile", "PATCH", body(values), headers)) as response:
+                return response.code
+
+        def verify_status(values):
+            with closing(self.request("/api/mail-verification", "POST", body(values), headers)) as response:
+                return response.code
+
+        self.assertEqual(patch_profile({"mail_address": "a@example.com"}), 401)
+        self.assertEqual(self.register().code, 201)
+        self.assertIsNone(json.loads(self.request("/api/user-profile").read())["profile"]["mail_address"])
+        company = {
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "", "cny_bank_account": "",
+        }
+        self.assertEqual(patch_profile(company), 200)
+        self.assertEqual(patch_profile({"mail_address": "user@example.com"}), 400)
+        with patch.object(mail_manager, "send_verification_code") as send:
+            response = self.request("/api/mail-verification", "POST", body({"mail_address": "  user@example.com  "}), headers)
+            self.assertEqual(response.code, 200)
+            address, code = send.call_args.args
+            self.assertEqual(address, "user@example.com")
+            pending = json.loads(self.request("/api/user-profile").read())["profile"]
+            self.assertIsNone(pending["mail_address"])
+            self.assertEqual(pending["pending_mail_address"], "user@example.com")
+            with closing(self.request("/api/mail-verification/confirm", "POST", body({"code": "wrong"}), headers)) as response:
+                self.assertEqual(response.code, 400)
+            self.assertEqual(self.request("/api/mail-verification/confirm", "POST", body({"code": code}), headers).code, 200)
+        saved = json.loads(self.request("/api/user-profile").read())["profile"]
+        self.assertEqual(saved["mail_address"], "user@example.com")
+        self.assertTrue(saved["mail_address_verified"])
+        self.assertEqual(saved["company_name"], "Seller")
+        self.assertEqual(patch_profile(company), 200)
+        self.assertEqual(json.loads(self.request("/api/user-profile").read())["profile"]["mail_address"], "user@example.com")
+        for invalid in ("not-an-address", "a@b@c", "a@b c", "a" * 253 + "@b"):
+            self.assertEqual(verify_status({"mail_address": invalid}), 400)
+        self.assertEqual(patch_profile({"mail_address": "x@example.com", "company_name": "Partial"}), 400)
+        self.assertEqual(json.loads(self.request("/api/user-profile").read())["profile"]["mail_address"], "user@example.com")
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        other = {"mode": "register", "username": "mail_other", "password": "SecretPass123", "confirm_password": "SecretPass123"}
+        self.assertEqual(self.request("/api/auth", "POST", body(other), headers).code, 201)
+        self.assertIsNone(json.loads(self.request("/api/user-profile").read())["profile"]["mail_address"])
+        with patch.object(mail_manager, "send_verification_code") as send:
+            self.assertEqual(self.request("/api/mail-verification", "POST", body({"mail_address": "other@example.com"}), headers).code, 200)
+            self.assertEqual(self.request("/api/mail-verification/confirm", "POST", body({"code": send.call_args.args[1]}), headers).code, 200)
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        login = {"mode": "login", "username": "api_test_user", "password": "SecretPass123"}
+        self.assertEqual(self.request("/api/auth", "POST", body(login), headers).code, 200)
+        self.assertEqual(json.loads(self.request("/api/user-profile").read())["profile"]["mail_address"], "user@example.com")
+        self.assertEqual(patch_profile({"mail_address": ""}), 200)
+        self.assertIsNone(json.loads(self.request("/api/user-profile").read())["profile"]["mail_address"])
+
+    def test_mail_access_requires_verified_matching_sender(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+
+        def status(path, method="GET", data=None):
+            with closing(self.request(path, method, body(data) if data is not None else None, headers)) as response:
+                return response.code
+
+        message = EmailMessage()
+        message["From"] = "Example Sender <sender@EXAMPLE.com>"
+        message["Subject"] = "A message"
+        message.set_content("private body")
+        message.add_attachment(b"private attachment", maintype="text", subtype="plain", filename="file.txt")
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                "INSERT INTO users (username, password_salt, password_hash, mail_address, mail_address_verified) VALUES ('temporary_sender', X'01', X'02', 'sender@example.com', 1)"
+            )
+        mail_server.save_message(db_manager.DATABASE_PATH, "inbox@example.com", "1", "1", message.as_bytes())
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("DELETE FROM users WHERE username = 'temporary_sender'")
+            connection.execute("UPDATE received_emails SET sender_address = NULL")
+            db_manager.initialize_mail_tables(connection)
+            connection.execute("UPDATE received_emails SET sender_address = 'sender@EXAMPLE.com'")
+            db_manager.initialize_mail_tables(connection)
+            email_id = connection.execute("SELECT id FROM received_emails").fetchone()[0]
+            attachment_id = connection.execute("SELECT id FROM received_email_attachments").fetchone()[0]
+        self.assertEqual(status("/api/mail"), 401)
+        self.assertEqual(self.register().code, 201)
+        self.assertEqual(json.loads(self.request("/api/mail").read())["emails"], [])
+        self.assertEqual(status(f"/api/mail/{email_id}"), 404)
+        with patch.object(mail_manager, "send_verification_code") as send:
+            self.assertEqual(self.request("/api/mail-verification", "POST", body({"mail_address": "sender@example.com"}), headers).code, 200)
+            self.assertEqual(self.request("/api/mail-verification/confirm", "POST", body({"code": send.call_args.args[1]}), headers).code, 200)
+        emails = json.loads(self.request("/api/mail").read())["emails"]
+        self.assertEqual([item["id"] for item in emails], [email_id])
+        self.assertEqual(emails[0]["attachment_count"], 1)
+        detail = json.loads(self.request(f"/api/mail/{email_id}").read())["email"]
+        self.assertIn("private body", detail["body"])
+        self.assertEqual(detail["attachments"][0]["id"], attachment_id)
+        self.assertEqual(self.request(f"/api/mail/{email_id}/attachments/{attachment_id}").read(), b"private attachment")
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        other = {"mode": "register", "username": "other_mail_user", "password": "SecretPass123", "confirm_password": "SecretPass123"}
+        self.assertEqual(self.request("/api/auth", "POST", body(other), headers).code, 201)
+        self.assertEqual(json.loads(self.request("/api/mail").read())["emails"], [])
+        self.assertEqual(status(f"/api/mail/{email_id}"), 404)
+        self.assertEqual(status(f"/api/mail/{email_id}/attachments/{attachment_id}"), 404)
+        with patch.object(mail_manager, "send_verification_code") as send, patch.object(mail_manager, "SEND_COOLDOWN", 0):
+            self.assertEqual(self.request("/api/mail-verification", "POST", body({"mail_address": "SENDER@example.com"}), headers).code, 200)
+            self.assertEqual(status("/api/mail-verification/confirm", "POST", {"code": send.call_args.args[1]}), 409)
+        self.assertEqual(json.loads(self.request("/api/mail").read())["emails"], [])
 
     def test_pdf_shipping_document_classification(self):
         analysis = pdf_analysis.analyze_shipping_document_text(

@@ -1,4 +1,6 @@
 from contextlib import closing
+from email import policy
+from email.parser import HeaderParser
 from pathlib import Path
 import json
 import logging
@@ -32,6 +34,8 @@ def initialize_database():
                 username TEXT NOT NULL UNIQUE COLLATE NOCASE,
                 password_salt BLOB NOT NULL,
                 password_hash BLOB NOT NULL,
+                mail_address TEXT,
+                mail_address_verified INTEGER NOT NULL DEFAULT 0,
                 company_name TEXT,
                 company_address TEXT,
                 company_name_zh TEXT,
@@ -44,6 +48,7 @@ def initialize_database():
             row[1] for row in connection.execute("PRAGMA table_info(users)")
         }
         for column in (
+            "mail_address",
             "company_name",
             "company_address",
             "company_name_zh",
@@ -53,6 +58,23 @@ def initialize_database():
         ):
             if column not in user_columns:
                 connection.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+        if "mail_address_verified" not in user_columns:
+            connection.execute(
+                "ALTER TABLE users ADD COLUMN mail_address_verified INTEGER NOT NULL DEFAULT 0"
+            )
+        connection.execute(
+            """UPDATE users SET mail_address =
+               substr(mail_address, 1, instr(mail_address, '@')) ||
+               lower(substr(mail_address, instr(mail_address, '@') + 1))
+               WHERE mail_address_verified = 1 AND instr(mail_address, '@') > 0
+                 AND substr(mail_address, instr(mail_address, '@') + 1) !=
+                     lower(substr(mail_address, instr(mail_address, '@') + 1)) COLLATE BINARY"""
+        )
+        connection.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS verified_user_mail_address
+               ON users(mail_address COLLATE NOCASE) WHERE mail_address_verified = 1"""
+        )
+        initialize_mail_tables(connection)
         connection.execute(
             """CREATE TABLE IF NOT EXISTS sessions (
                 token_hash TEXT PRIMARY KEY,
@@ -99,6 +121,89 @@ def initialize_database():
         initialize_goods_transfers(connection)
         initialize_sale_invoices(connection)
         backfill_origin_certificate_waybills(connection)
+
+
+def sender_address(sender):
+    if "\r" in sender or "\n" in sender:
+        return ""
+    message = HeaderParser(policy=policy.default).parsestr(f"From: {sender}\n\n")
+    headers = message.get_all("From", [])
+    if len(headers) != 1 or headers[0].defects or len(headers[0].addresses) != 1:
+        return ""
+    address = headers[0].addresses[0]
+    return f"{address.username}@{address.domain.lower()}" if address.username and address.domain else ""
+
+
+def initialize_mail_tables(connection):
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS received_emails (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mailbox TEXT NOT NULL,
+            uid_validity TEXT NOT NULL,
+            uid TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            sender_address TEXT,
+            subject TEXT NOT NULL,
+            sent_at TEXT NOT NULL,
+            body_text TEXT,
+            body_html TEXT,
+            received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(mailbox, uid_validity, uid)
+        )"""
+    )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(received_emails)")}
+    if "sender_address" not in columns:
+        connection.execute("ALTER TABLE received_emails ADD COLUMN sender_address TEXT")
+    for email_id, sender in connection.execute(
+        "SELECT id, sender FROM received_emails WHERE sender_address IS NULL"
+    ).fetchall():
+        connection.execute(
+            "UPDATE received_emails SET sender_address = ? WHERE id = ?",
+            (sender_address(sender), email_id),
+        )
+    connection.execute(
+        """UPDATE received_emails SET sender_address =
+           substr(sender_address, 1, instr(sender_address, '@')) ||
+           lower(substr(sender_address, instr(sender_address, '@') + 1))
+           WHERE instr(sender_address, '@') > 0
+             AND substr(sender_address, instr(sender_address, '@') + 1) !=
+                 lower(substr(sender_address, instr(sender_address, '@') + 1)) COLLATE BINARY"""
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS received_email_sender ON received_emails(sender_address)"
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS received_email_attachments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email_id INTEGER NOT NULL REFERENCES received_emails(id),
+            filename TEXT,
+            content_type TEXT NOT NULL,
+            content BLOB NOT NULL
+        )"""
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS mail_verification_codes (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id),
+            address TEXT NOT NULL,
+            salt BLOB NOT NULL,
+            code_hash BLOB NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0
+        )"""
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS mail_verification_rate_limits (
+            address TEXT PRIMARY KEY COLLATE NOCASE,
+            last_sent_at INTEGER NOT NULL
+        )"""
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS mail_verification_user_rate_limits (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id),
+            last_sent_at INTEGER NOT NULL
+        )"""
+    )
 
 
 def initialize_product_price_tables(connection):
@@ -756,16 +861,23 @@ def create_user(username, salt, password_hash):
 def get_user_profile(user_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
         row = connection.execute(
-            """SELECT username, company_name, company_address, company_name_zh, company_address_zh,
+            """SELECT username, mail_address, mail_address_verified, company_name, company_address, company_name_zh, company_address_zh,
                       foreign_bank_account, cny_bank_account
                FROM users WHERE id = ?""",
             (user_id,),
         ).fetchone()
+        pending = connection.execute(
+            """SELECT address FROM mail_verification_codes
+               WHERE user_id = ? AND expires_at > CAST(strftime('%s', 'now') AS INTEGER)""",
+            (user_id,),
+        ).fetchone()
     if row is None:
         return None
-    return dict(zip(
+    result = dict(zip(
         (
             "username",
+            "mail_address",
+            "mail_address_verified",
             "company_name",
             "company_address",
             "company_name_zh",
@@ -775,6 +887,9 @@ def get_user_profile(user_id):
         ),
         row,
     ))
+    result["mail_address_verified"] = bool(result["mail_address_verified"])
+    result["pending_mail_address"] = pending[0] if pending else None
+    return result
 
 
 def update_user_profile(user_id, fields):
@@ -784,16 +899,22 @@ def update_user_profile(user_id, fields):
         "foreign_bank_account",
         "cny_bank_account",
     )
-    optional = ("company_name_zh", "company_address_zh")
-    if not set(required) <= fields.keys() or fields.keys() - set(required + optional):
+    optional = ("company_name_zh", "company_address_zh", "mail_address")
+    if (
+        not (set(required) <= fields.keys() or fields.keys() == {"mail_address"})
+        or fields.keys() - set(required + optional)
+    ):
         raise ValueError("Invalid profile fields")
-    columns = required + tuple(column for column in optional if column in fields)
+    columns = tuple(column for column in required + optional if column in fields)
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         cursor = connection.execute(
-            f"UPDATE users SET {', '.join(f'{column} = ?' for column in columns)} "
+            f"UPDATE users SET {', '.join(f'{column} = ?' for column in columns)}"
+            f"{', mail_address_verified = 0' if 'mail_address' in fields else ''} "
             "WHERE id = ?",
             (*(fields[column] for column in columns), user_id),
         )
+        if "mail_address" in fields:
+            connection.execute("DELETE FROM mail_verification_codes WHERE user_id = ?", (user_id,))
         return cursor.rowcount
 
 

@@ -53,6 +53,10 @@ test("profile navigation manages account, companies, suppliers and sales custome
 		},
 	};
 	const calls = [];
+	let profile = {
+		username: "tester", mail_address: "old@example.com",
+		company_name: "Default Company", company_address: "Default Address",
+	};
 	let companies = [
 		{
 			id: "default", company_name: "Default Company",
@@ -96,11 +100,7 @@ test("profile navigation manages account, companies, suppliers and sales custome
 					return { authenticated: true, user: { username: "tester" } };
 				}
 				if (path === "/api/user-profile" && !options.method) {
-					return { profile: {
-						username: "tester",
-						company_name: "Default Company",
-						company_address: "Default Address",
-					} };
+					return { profile };
 				}
 				if (path === "/api/company-profiles" && !options.method) {
 					return { profiles: companies };
@@ -109,9 +109,20 @@ test("profile navigation manages account, companies, suppliers and sales custome
 				if (path === "/api/sales") return {
 					sales: [{ id: 2, buyer_id: 5, seller_id: "default" }],
 				};
+				if (path === "/api/mail-verification" && options.method === "POST") {
+					profile = { ...profile, pending_mail_address: JSON.parse(options.body).mail_address };
+					return { ok: true };
+				}
+				if (path === "/api/mail-verification/confirm" && options.method === "POST") {
+					profile = { ...profile, mail_address: profile.pending_mail_address,
+						mail_address_verified: true, pending_mail_address: null };
+					return { ok: true };
+				}
 				if (path === "/api/user-password" && options.method === "PATCH") return { ok: true };
 				if (path === "/api/user-profile" && options.method === "PATCH") {
-					companies[0] = { ...companies[0], ...JSON.parse(options.body) };
+					const values = JSON.parse(options.body);
+					profile = { ...profile, ...values };
+					if (values.company_name !== undefined) companies[0] = { ...companies[0], ...values };
 					return { ok: true };
 				}
 				if (path.startsWith("/api/company-profiles/") && options.method === "PATCH") {
@@ -134,11 +145,30 @@ test("profile navigation manages account, companies, suppliers and sales custome
 	await vm.runInContext("initUserInfoPage()", context);
 
 	const panel = elements.get("profile-panel");
+	assert.equal(panel.children[1].className, "fields account-fields");
+	assert.match(page, /\.account-fields\s*\{\s*grid-template-columns:\s*1fr;/);
 	assert.equal(panel.children[1].children[0].children[1].value, "tester");
 	panel.children[2].children[0].events.click();
 	assert.equal(panel.children.at(-1).className, "editor");
 	await panel.children.at(-1).events.submit({ preventDefault() {} });
 	assert.equal(calls.some((call) => call.path === "/api/user-password"), true);
+	assert.equal(panel.children[1].children[1].children[1].value, "old@example.com");
+	panel.children[2].children[1].events.click();
+	const mailEditor = panel.children.at(-1);
+	assert.equal(mailEditor.children[0].children[1].type, "email");
+	mailEditor.children[0].children[1].value = "new@example.com";
+	await mailEditor.events.submit({ preventDefault() {} });
+	assert.equal(panel.children[1].children[1].children[1].value, "old@example.com");
+	const verificationEditor = panel.children.at(-1);
+	verificationEditor.children[1].children[1].value = "12345678";
+	await verificationEditor.events.submit({ preventDefault() {} });
+	assert.equal(panel.children[1].children[1].children[1].value, "new@example.com");
+	assert.deepEqual(
+		JSON.parse(calls.find((call) => call.path === "/api/mail-verification").options.body),
+		{ mail_address: "new@example.com" },
+	);
+	assert.deepEqual(JSON.parse(calls.find((call) => call.path === "/api/mail-verification/confirm").options.body),
+		{ code: "12345678" });
 
 	tabs[1].events.click();
 	assert.equal(panel.children[1].children.length, 2);
@@ -148,7 +178,7 @@ test("profile navigation manages account, companies, suppliers and sales custome
 	await companyEditor.events.submit({ preventDefault() {} });
 	assert.equal(
 		JSON.parse(calls.find((call) => call.path === "/api/user-profile"
-			&& call.options.method === "PATCH").options.body).company_name,
+			&& call.options.method === "PATCH" && JSON.parse(call.options.body).company_name).options.body).company_name,
 		"Default Edited",
 	);
 

@@ -1252,8 +1252,85 @@ async function initLoginPage() {
 async function initAssetsPage() {
 	if (!await initAuthenticatedPage("assets.html")) return;
 	initMarketBoard();
+	document.getElementById("assets-mail-refresh").addEventListener("click", loadAssetMail);
 	await Promise.all([loadAssetOrders(), loadAssetWaybills(),
-		loadSalesList(document.getElementById("assets-sales-list"), "/api/sales", "assets.html")]);
+		loadSalesList(document.getElementById("assets-sales-list"), "/api/sales", "assets.html"),
+		loadAssetMail()]);
+}
+
+async function loadAssetMail() {
+	const container = document.getElementById("assets-mail-list");
+	const detail = document.getElementById("assets-mail-detail");
+	try {
+		const data = await App.api("/api/mail");
+		if (!Array.isArray(data.emails)) throw new Error(App.t("mail.list_invalid"));
+		detail.hidden = true;
+		detail.replaceChildren();
+		container.dataset.emptyKey = "mail.empty";
+		appendAssetTable(container, [
+			App.t("mail.sender"), App.t("mail.subject"), App.t("mail.date"),
+			App.t("mail.attachment_names"), App.t("site.actions"),
+		], data.emails, (email) => {
+			const view = document.createElement("button");
+			view.type = "button";
+			view.textContent = App.t("mail.view");
+			view.addEventListener("click", () => showAssetMail(email.id));
+			const attachments = document.createElement("div");
+			attachments.className = "mail-attachments";
+			for (const attachment of email.attachments || []) {
+				const download = document.createElement("button");
+				download.type = "button";
+				download.textContent = attachment.filename || App.t("mail.attachment");
+				download.addEventListener("click", async () => {
+					try {
+						await App.download(`/api/mail/${encodeURIComponent(email.id)}/attachments/${encodeURIComponent(attachment.id)}`);
+					} catch (error) {
+						handleUnauthorized(error, "assets.html");
+					}
+				});
+				attachments.append(download);
+			}
+			return [email.sender, email.subject, email.sent_at || email.received_at,
+				attachments, view];
+		});
+	} catch (error) {
+		handleUnauthorized(error, "assets.html");
+	}
+}
+
+async function showAssetMail(id) {
+	const detail = document.getElementById("assets-mail-detail");
+	try {
+		const { email } = await App.api(`/api/mail/${encodeURIComponent(id)}`);
+		if (!email || !Array.isArray(email.attachments)) throw new Error(App.t("mail.list_invalid"));
+		detail.replaceChildren();
+		const title = document.createElement("h3");
+		title.textContent = email.subject || App.t("mail.no_subject");
+		const sender = document.createElement("p");
+		sender.textContent = `${App.t("mail.sender")}: ${email.sender}`;
+		const body = document.createElement("p");
+		body.className = "mail-body";
+		body.textContent = email.body || App.t("mail.no_body");
+		const attachments = document.createElement("div");
+		attachments.className = "mail-attachments";
+		for (const attachment of email.attachments) {
+			const download = document.createElement("button");
+			download.type = "button";
+			download.textContent = attachment.filename || App.t("mail.attachment");
+			download.addEventListener("click", async () => {
+				try {
+					await App.download(`/api/mail/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachment.id)}`);
+				} catch (error) {
+					handleUnauthorized(error, "assets.html");
+				}
+			});
+			attachments.append(download);
+		}
+		detail.append(title, sender, body, attachments);
+		detail.hidden = false;
+	} catch (error) {
+		handleUnauthorized(error, "assets.html");
+	}
 }
 
 function setupTransferSelection(section, table, waybill, orderId, onSaved, next, mode = "transfer") {

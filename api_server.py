@@ -22,6 +22,9 @@ import contract_maker.domestic_sale_contract as domestic_sale_contract
 import order_manager
 import order_progress
 import goods_transfer
+import local_environment
+import mail_manager
+import mail_server.mail_server as mail_server
 import outcall_api
 import docs_analysis.pdf_analysis as pdf_analysis
 import contract_maker.purchase_contract as purchase_contract
@@ -49,28 +52,7 @@ LOCAL_ENV_PATH = Path(__file__).with_name(".env")
 
 
 def load_local_environment():
-    if not LOCAL_ENV_PATH.is_file():
-        return
-
-    for line_number, line in enumerate(
-        LOCAL_ENV_PATH.read_text(encoding="utf-8").splitlines(), start=1
-    ):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            raise ValueError(f"Invalid .env entry on line {line_number}")
-
-        name, value = line.split("=", 1)
-        name = name.strip()
-        value = value.strip()
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            raise ValueError(f"Invalid .env variable name on line {line_number}")
-        if value[:1] in {"'", '"'} or value[-1:] in {"'", '"'}:
-            if len(value) < 2 or value[0] != value[-1]:
-                raise ValueError(f"Invalid .env value on line {line_number}")
-            value = value[1:-1]
-        os.environ.setdefault(name, value)
+    local_environment.load_local_environment(LOCAL_ENV_PATH)
 
 
 load_local_environment()
@@ -697,15 +679,23 @@ class ApiHandler(BaseHTTPRequestHandler):
             "foreign_bank_account",
             "cny_bank_account",
         }
-        optional = {"company_name_zh", "company_address_zh"}
-        if not expected <= fields.keys() or fields.keys() - expected - optional or any(
-            len(value) > 2000 for value in fields.values()
+        optional = {"company_name_zh", "company_address_zh", "mail_address"}
+        if (
+            not (expected <= fields.keys() or fields.keys() == {"mail_address"})
+            or fields.keys() - expected - optional
+            or any(len(value) > 2000 for value in fields.values())
         ):
             self._send_error_json(
                 400, "invalid_profile", self._t("profile.invalid")
             )
             return
         values = {key: value.strip() or None for key, value in fields.items()}
+        mail_address = values.get("mail_address")
+        if mail_address:
+            self._send_error_json(
+                400, "mail_verification_required", self._t("mail.verification_required")
+            )
+            return
         try:
             updated = db_manager.update_user_profile(user_id, values)
         except (ValueError, db_manager.DatabaseError):
@@ -718,6 +708,50 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, "user_not_found", self._t("profile.not_found"))
             return
         self._send_json({"ok": True})
+
+    def _handle_mail_verification(self, user_id, confirm):
+        fields = self._read_json()
+        if fields is None:
+            return
+        field = "code" if confirm else "mail_address"
+        if fields.keys() != {field}:
+            self._send_error_json(400, "invalid_mail_request", self._t("profile.invalid"))
+            return
+        try:
+            if confirm:
+                mail_manager.confirm_verification(user_id, fields[field])
+            else:
+                mail_manager.request_verification(user_id, fields[field])
+        except mail_manager.MailError as error:
+            self._send_error_json(error.status, error.code, self._t(error.message_key))
+            return
+        except db_manager.DatabaseError:
+            logging.exception("Could not process email verification")
+            self._send_error_json(500, "database_error", self._t("profile.save_failed"))
+            return
+        self._send_json({"ok": True})
+
+    def _handle_mail(self, user_id, email_id=None, attachment_id=None):
+        try:
+            if email_id is None:
+                self._send_json({"emails": mail_manager.list_emails(user_id)})
+                return
+            if attachment_id is None:
+                email = mail_manager.get_email(user_id, email_id)
+                if email is not None:
+                    self._send_json({"email": email})
+                    return
+            else:
+                attachment = mail_manager.get_attachment(user_id, email_id, attachment_id)
+                if attachment is not None:
+                    filename = re.sub(r"[^A-Za-z0-9._-]+", "_", attachment[0] or "").strip(".")[:120] or "attachment"
+                    self._send_file(attachment[1], "application/octet-stream", filename)
+                    return
+        except db_manager.DatabaseError:
+            logging.exception("Could not read email")
+            self._send_error_json(500, "database_error", self._t("request.database_read_error"))
+            return
+        self._send_error_json(404, "mail_not_found", self._t("mail.not_found"))
 
     def _handle_change_password(self, user_id, username):
         fields = self._read_json()
@@ -1563,6 +1597,25 @@ class ApiHandler(BaseHTTPRequestHandler):
             if user is not None:
                 self._handle_user_profile(user[0])
             return
+        if parsed.path == "/api/mail":
+            user = self._require_user()
+            if user is not None:
+                self._handle_mail(user[0])
+            return
+        mail_match = re.fullmatch(
+            r"/api/mail/([1-9][0-9]{0,18})(?:/attachments/([1-9][0-9]{0,18}))?",
+            parsed.path,
+        )
+        if mail_match is not None and all(
+            value is None or int(value) < 2 ** 63 for value in mail_match.groups()
+        ):
+            user = self._require_user()
+            if user is not None:
+                self._handle_mail(
+                    user[0], int(mail_match.group(1)),
+                    int(mail_match.group(2)) if mail_match.group(2) else None,
+                )
+            return
         related_document_match = self._related_document_match(parsed.path)
         if related_document_match is not None:
             user = self._require_user()
@@ -1726,6 +1779,11 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlsplit(self.path)
+        if parsed.path in {"/api/mail-verification", "/api/mail-verification/confirm"}:
+            user = self._require_user()
+            if user is not None:
+                self._handle_mail_verification(user[0], parsed.path.endswith("/confirm"))
+            return
         invoice_match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)/sale-invoices", parsed.path
         )
@@ -1987,16 +2045,38 @@ def main():
     address = (SERVER_HOST, SERVER_PORT)
     server = HTTPServer(address, ApiHandler)
     console_locale = get_locale(os.environ.get("LANG", ""))
-    if pending:
-        threading.Thread(
-            target=resume_pending_document_analysis,
-            args=(pending, console_locale), daemon=True,
-        ).start()
-    print(translate(console_locale, "server.started", url=f"http://{address[0]}:{address[1]}"))
+    mail_stop = None
+    mail_worker = None
     try:
+        if pending:
+            threading.Thread(
+                target=resume_pending_document_analysis,
+                args=(pending, console_locale), daemon=True,
+            ).start()
+        mail_address = os.environ.get("MAIL_ADDRESS", "").strip()
+        mail_password = os.environ.get("MAIL_PASSWORD", "").strip()
+        if mail_address and mail_password:
+            mail_stop = threading.Event()
+            mail_worker = threading.Thread(
+                target=mail_server.run_polling,
+                args=(mail_address, mail_password, db_manager.DATABASE_PATH, mail_stop),
+                name="mail-poller",
+                daemon=True,
+            )
+            mail_worker.start()
+        else:
+            logging.warning("Mail polling disabled: MAIL_ADDRESS and MAIL_PASSWORD must be configured")
+        print(translate(console_locale, "server.started", url=f"http://{address[0]}:{address[1]}"))
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n" + translate(console_locale, "server.stopped"))
+    finally:
+        if mail_stop is not None and mail_worker is not None:
+            mail_stop.set()
+            if mail_worker.ident is not None:
+                mail_worker.join(timeout=1)
+                if mail_worker.is_alive():
+                    logging.warning("Mail polling is still finishing during API shutdown")
         server.server_close()
 
 

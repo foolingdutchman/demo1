@@ -97,13 +97,112 @@ async function initUserInfoPage() {
 		header.append(element("h2", "", App.t("profile.account")));
 		panel.append(header);
 		const username = field("auth.username", "username", profile.username, { readonly: true });
-		const details = element("div", "fields");
-		details.append(username.label);
+		const mailAddress = field("profile.mail_address", "mail_address", profile.mail_address, { readonly: true });
+		if (profile.mail_address) {
+			mailAddress.label.append(element("span", "meta", App.t(
+				profile.mail_address_verified ? "mail.verified" : "mail.unverified",
+			)));
+		}
+		const details = element("div", "fields account-fields");
+		details.append(username.label, mailAddress.label);
 		const editPassword = button(App.t("profile.change_password"));
 		editPassword.addEventListener("click", renderPasswordEditor);
+		const editMail = button(App.t("profile.edit_mail_address"), "secondary");
+		editMail.addEventListener("click", renderMailEditor);
 		const actions = element("div", "actions");
-		actions.append(editPassword);
+		actions.append(editPassword, editMail);
+		if (profile.pending_mail_address) {
+			const verify = button(App.t("mail.verify"), "secondary");
+			verify.addEventListener("click", renderMailVerification);
+			actions.append(verify);
+		}
+		if (profile.mail_address) {
+			const unbind = button(App.t("mail.unbind"), "secondary");
+			unbind.addEventListener("click", async () => {
+				if (!await App.confirm(App.t("mail.confirm_unbind"))) return;
+				unbind.disabled = true;
+				try {
+					await App.api("/api/user-profile", {
+						method: "PATCH",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({ mail_address: "" }),
+					});
+					await loadProfile();
+					resetNotice(App.t("profile.saved"));
+					renderAccount();
+				} catch (error) {
+					handleUnauthorized(error, next);
+				} finally {
+					unbind.disabled = false;
+				}
+			});
+			actions.append(unbind);
+		}
 		panel.append(details, actions);
+	}
+
+	function renderMailEditor() {
+		panel.querySelector?.(".editor")?.remove();
+		const editor = element("form", "editor");
+		const mailAddress = field("profile.mail_address", "mail_address", profile.mail_address, {
+			type: "email", maxLength: 254, autocomplete: "email", required: true,
+		});
+		const { actions, save } = formActions("mail.send_code", renderAccount);
+		editor.append(mailAddress.label, actions);
+		editor.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			resetNotice();
+			save.disabled = true;
+			try {
+				await App.api("/api/mail-verification", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ mail_address: mailAddress.input.value }),
+				});
+				await loadProfile();
+				status.textContent = App.t("mail.code_sent");
+				renderAccount();
+				renderMailVerification();
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				save.disabled = false;
+			}
+		});
+		panel.append(editor);
+	}
+
+	function renderMailVerification() {
+		panel.querySelector?.(".editor")?.remove();
+		const editor = element("form", "editor");
+		editor.append(element("p", "meta", App.t("mail.code_for", {
+			address: profile.pending_mail_address,
+		})));
+		const code = field("mail.code", "code", "", { required: true, maxLength: 8 });
+		code.input.inputMode = "numeric";
+		code.input.autocomplete = "one-time-code";
+		const { actions, save } = formActions("mail.verify", renderAccount);
+		editor.append(code.label, actions);
+		editor.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			resetNotice();
+			save.disabled = true;
+			try {
+				await App.api("/api/mail-verification/confirm", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ code: code.input.value }),
+				});
+				await loadProfile();
+				status.textContent = App.t("mail.bound");
+				renderAccount();
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				save.disabled = false;
+			}
+		});
+		panel.append(editor);
 	}
 
 	function renderPasswordEditor() {

@@ -47,14 +47,25 @@ test("assets page renders every user order and waybill", async () => {
 		},
 	};
 	const requests = [];
+	const downloads = [];
 	const context = vm.createContext({
 		document,
 		Intl,
 		App: {
 			t(key, values = {}) { return values.id ? `${key}${values.id}` : key; },
+			async download(url) { downloads.push(url); },
 			async api(url) {
 				requests.push(url);
 				if (url === "/api/sales") return { sales: [] };
+				if (url === "/api/mail") return { emails: [{
+					id: 42, sender: "Sender <sender@example.com>", subject: "<unsafe>",
+					sent_at: "2026-12-01", attachment_count: 2,
+					attachments: [{ id: 9, filename: "file.txt" }, { id: 10, filename: "other.pdf" }],
+				}] };
+				if (url === "/api/mail/42") return { email: {
+					id: 42, sender: "Sender <sender@example.com>", subject: "<unsafe>",
+					body: "<script>unsafe</script>", attachments: [{ id: 9, filename: "file.txt" }],
+				} };
 				if (url === "/api/orders") return {
 					orders: [
 						{ id: 2, created_at: "2026-11-02", batch_number: "B2",
@@ -133,7 +144,7 @@ test("assets page renders every user order and waybill", async () => {
 
 	await vm.runInContext("initAssetsPage()", context);
 
-	assert.deepEqual(requests.sort(), ["/api/orders", "/api/sales", "/api/waybills"]);
+	assert.deepEqual(requests.sort(), ["/api/mail", "/api/orders", "/api/sales", "/api/waybills"]);
 	const ordersTable = elements.get("assets-orders-list").children[0].children[0];
 	const waybillsTable = elements.get("assets-waybills-list").children[0].children[0];
 	assert.equal(ordersTable.children[1].children.length, 2);
@@ -146,4 +157,19 @@ test("assets page renders every user order and waybill", async () => {
 	assert.equal(ordersTable.children[1].children[0].children[9].children[0].href, "order_detail.html?id=2");
 	assert.equal(waybillsTable.children[1].children[0].children[5].textContent, "21000");
 	assert.equal(waybillsTable.children[1].children[0].children[10].children[0].href, "order_docs.html?id=2");
+	const mailList = elements.get("assets-mail-list");
+	const mailRow = mailList.children[0].children[0].children[1].children[0];
+	assert.equal(mailRow.children[1].textContent, "<unsafe>");
+	const listedAttachments = mailRow.children[3].children[0].children;
+	assert.equal(listedAttachments[0].textContent, "file.txt");
+	assert.equal(listedAttachments[1].textContent, "other.pdf");
+	await listedAttachments[1].click();
+	assert.deepEqual(downloads, ["/api/mail/42/attachments/10"]);
+	await mailRow.children[4].children[0].click();
+	const detail = elements.get("assets-mail-detail");
+	assert.equal(detail.hidden, false);
+	assert.equal(detail.children[2].textContent, "<script>unsafe</script>");
+	assert.equal(detail.children[3].children[0].textContent, "file.txt");
+	await detail.children[3].children[0].click();
+	assert.deepEqual(downloads, ["/api/mail/42/attachments/10", "/api/mail/42/attachments/9"]);
 });
