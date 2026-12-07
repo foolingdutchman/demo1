@@ -82,10 +82,11 @@ test("order page locks an existing quote and converts the supplier price", async
 	await test("order list links to details and requires confirmation to delete", async () => {
 		function element() {
 			return {
-				children: [], textContent: "", events: {},
+				children: [], textContent: "", events: {}, style: {}, attributes: {},
 				append(...items) { for (const item of items) item.parent = this; this.children.push(...items); },
 				replaceChildren(...items) { this.children = items; },
 				addEventListener(name, callback) { this.events[name] = callback; },
+				setAttribute(name, value) { this.attributes[name] = value; },
 				remove() { this.parent.children = this.parent.children.filter((item) => item !== this); },
 			};
 		}
@@ -105,7 +106,8 @@ test("order page locks an existing quote and converts the supplier price", async
 			supplier_price_usd_per_ton: 1150, supplier_quote_basis: "FOB",
 			progress: { shipment_percent: 125, documents_percent: 50, warehouse_percent: 75.5,
 				sales_percent: null, missing_waybill_weights: 0, uncounted_documents: 0,
-				invalid_warehouse_weights: 1, invalid_sales: 0 },
+				invalid_warehouse_weights: 1, invalid_sales: 0, outbound_percent: 0,
+				invalid_outbound_receipts: 1, invalid_outbound_transfers: 0 },
 			benchmark_source: "manual", pricing_inputs: { quantity_tons: "100", buyer_bid_vat_inclusive: "false" },
 			pricing_result: { max_target_cif_usd_per_ton: 1200, break_even_cif_usd_per_ton: 1300,
 				supplier_evaluation: { cif_usd_per_ton: 1200, profit_cny_per_ton: 400 } },
@@ -133,16 +135,35 @@ test("order page locks an existing quote and converts the supplier price", async
 		await vm.runInContext("initOrdersPage()", context);
 		const list = elements.get("orders-list");
 		const card = list.children[0];
-		assert.match(card.children[0].textContent, /order.number5.*<script>/);
-		assert.match(card.children[0].textContent, /order\.package_unit: BALES/);
-		assert.match(card.children[0].textContent, /order\.progress_warehouse: 75\.5%/);
-		assert.match(card.children[0].textContent, /order\.progress_sales: —/);
-		assert.match(card.children[0].textContent, /order\.progress_invalid_warehouse_weights/);
-		assert.equal(card.children[0].href, "order_detail.html?id=5");
-		await card.children[1].events.click();
+		const header = card.children[0];
+		const link = header.children[0].children[0];
+		const facts = card.children[1].children;
+		const progress = card.children[2];
+		const bars = progress.children[1].children;
+		assert.equal(link.textContent, "order.number5");
+		assert.equal(link.href, "order_detail.html?id=5");
+		assert.equal(facts[2].children[1].textContent, "<script>");
+		assert.equal(facts[2].children[1].children.length, 0);
+		assert.equal(facts[4].children[1].textContent, "BALES");
+		assert.deepEqual(bars.map((bar) => bar.className), [
+			"order-progress-item progress-shipment", "order-progress-item progress-documents",
+			"order-progress-item progress-warehouse", "order-progress-item progress-sales",
+			"order-progress-item progress-outbound",
+		]);
+		assert.equal(bars[0].children[0].children[1].textContent, "125%");
+		assert.equal(bars[0].children[1].children[0].style.width, "100%");
+		assert.equal(bars[0].children[1].attributes["aria-valuenow"], "100");
+		assert.equal(bars[0].children[1].attributes["aria-valuetext"], "125%");
+		assert.equal(bars[2].children[0].children[1].textContent, "75.5%");
+		assert.equal(bars[3].children[0].children[1].textContent, "—");
+		assert.equal(bars[3].children[1].attributes["aria-valuenow"], undefined);
+		assert.equal(bars[4].children[0].children[1].textContent, "0%");
+		assert.ok(progress.children.some((item) => item.textContent === "order.progress_invalid_warehouse_weights"));
+		assert.ok(progress.children.some((item) => item.textContent === "order.progress_invalid_outbound_receipts"));
+		await header.children[1].events.click();
 		assert.equal(requests.length, 1);
 		confirmed = true;
-		await card.children[1].events.click();
+		await header.children[1].events.click();
 		assert.equal(requests[1].url, "/api/orders/5");
 		assert.equal(requests[1].options.method, "DELETE");
 		assert.equal(list.children[0].textContent, "order.list_empty");

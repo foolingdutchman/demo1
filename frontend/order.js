@@ -44,23 +44,24 @@ async function initOrdersPage() {
 			return;
 		}
 		const formatter = new Intl.NumberFormat(document.documentElement.lang, { maximumFractionDigits: 2 });
+		const progressFormatter = new Intl.NumberFormat(document.documentElement.lang, { maximumFractionDigits: 1 });
 		for (const order of data.orders) {
-			const row = document.createElement("div");
+			const metrics = orderProgressMetrics(order.progress, true);
+			const warnings = orderProgressWarnings(order.progress, true);
+			const row = document.createElement("article");
 			row.className = "order-row";
+			const header = document.createElement("div");
+			header.className = "order-row-header";
+			const identity = document.createElement("div");
+			identity.className = "order-identity";
 			const link = document.createElement("a");
+			link.className = "order-link";
 			link.href = `order_detail.html?id=${encodeURIComponent(order.id)}`;
-			link.textContent = [
-				App.t("order.number", { id: order.id }), order.created_at,
-				order.product, order.origin, order.batch_number, `${order.quantity_tons} t`,
-				`${App.t("order.package_unit")}: ${order.package_unit ?? "—"}`,
-				`${formatter.format(Number(
-					supplierPriceToDisplay(
-						order.supplier_price_usd_per_ton,
-						order.product_type || order.source_quotation_product,
-					),
-				))} ${(order.product_type || order.source_quotation_product) === "cotton" ? "USC/lb" : "USD/Mt"} ${order.supplier_quote_basis}`,
-				formatOrderProgress(order.progress),
-			].filter(Boolean).join(" · ");
+			link.textContent = App.t("order.number", { id: order.id });
+			const created = document.createElement("span");
+			created.className = "order-created";
+			created.textContent = `${App.t("order.created_at")}: ${order.created_at || "—"}`;
+			identity.append(link, created);
 			const button = document.createElement("button");
 			button.type = "button";
 			button.className = "delete";
@@ -83,7 +84,70 @@ async function initOrdersPage() {
 					button.disabled = false;
 				}
 			});
-			row.append(link, button);
+			header.append(identity, button);
+			const details = document.createElement("dl");
+			details.className = "order-facts";
+			const product = order.product_type || order.source_quotation_product;
+			const supplierPrice = supplierPriceToDisplay(order.supplier_price_usd_per_ton, product);
+			const price = supplierPrice === "" || !Number.isFinite(Number(supplierPrice))
+				? "—"
+				: `${formatter.format(Number(supplierPrice))} ${product === "cotton" ? "USC/lb" : "USD/Mt"} ${order.supplier_quote_basis || ""}`.trim();
+			for (const [label, value] of [
+				["market.cotton_column.product", order.product],
+				["market.cotton_column.origin", order.origin],
+				["order.batch", order.batch_number],
+				["order.quantity", order.quantity_tons == null ? null : `${formatter.format(order.quantity_tons)} t`],
+				["order.package_unit", order.package_unit],
+				["order.price", price],
+			]) {
+				const fact = document.createElement("div");
+				const term = document.createElement("dt");
+				term.textContent = App.t(label);
+				const description = document.createElement("dd");
+				description.textContent = value == null || value === "" ? "—" : String(value);
+				fact.append(term, description);
+				details.append(fact);
+			}
+			const progress = document.createElement("section");
+			progress.className = "order-progress";
+			const heading = document.createElement("h2");
+			heading.textContent = App.t("order.progress");
+			const bars = document.createElement("div");
+			bars.className = "order-progress-grid";
+			const colors = ["shipment", "documents", "warehouse", "sales", "outbound"];
+			for (const [index, [label, value]] of metrics.entries()) {
+				const item = document.createElement("div");
+				item.className = `order-progress-item progress-${colors[index]}`;
+				const caption = document.createElement("div");
+				caption.className = "order-progress-caption";
+				const name = document.createElement("span");
+				name.textContent = App.t(label);
+				const percentage = document.createElement("strong");
+				percentage.textContent = value === null ? "—" : `${progressFormatter.format(value)}%`;
+				caption.append(name, percentage);
+				const track = document.createElement("div");
+				track.className = "order-progress-track";
+				track.setAttribute("role", "progressbar");
+				track.setAttribute("aria-label", name.textContent);
+				track.setAttribute("aria-valuemin", "0");
+				track.setAttribute("aria-valuemax", "100");
+				track.setAttribute("aria-valuetext", percentage.textContent);
+				if (value !== null) track.setAttribute("aria-valuenow", String(Math.min(value, 100)));
+				const fill = document.createElement("div");
+				fill.className = "order-progress-fill";
+				fill.style.width = `${value === null ? 0 : Math.min(value, 100)}%`;
+				track.append(fill);
+				item.append(caption, track);
+				bars.append(item);
+			}
+			progress.append(heading, bars);
+			for (const message of warnings) {
+				const warning = document.createElement("p");
+				warning.className = "order-progress-warning";
+				warning.textContent = message;
+				progress.append(warning);
+			}
+			row.append(header, details, progress);
 			container.append(row);
 		}
 	} catch (error) {

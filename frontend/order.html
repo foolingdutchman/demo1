@@ -15,17 +15,47 @@
 		.language-switch { display: flex; gap: 8px; }
 		.language-switch button { color: #087f70; background: #f1f5f4; border: 1px solid #dfe8e5; }
 		main { width: min(1200px, 100%); margin: 4vh auto; padding: 0 24px; }
-		.card { padding: 28px; background: #fff; border-radius: 16px; box-shadow: 0 12px 35px #24344a12; }
+		.card { padding: 32px; background: #fff; border: 1px solid #e6eeeb; border-radius: 20px; box-shadow: 0 16px 48px #24344a12; }
 		h1 { margin: 0 0 12px; font-size: clamp(24px, 5vw, 34px); }
 		h2 { font-size: 18px; }
 		.hint, .empty { color: #68758a; }
 		.notice { color: #9c2f25; }
 		.notice:empty { display: none; }
-		.order-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 16px; padding: 16px; border: 1px solid #dfe8e5; border-radius: 10px; }
-		.order-row a { font-weight: 700; overflow-wrap: anywhere; }
-		.delete { color: #a33b31; background: #fff0ed; }
+		#orders-list { display: grid; gap: 18px; margin-top: 24px; }
+		.order-row { padding: 24px; border: 1px solid #e0eae7; border-radius: 16px; background: #fff; box-shadow: 0 5px 20px #24344a09; }
+		.order-row-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; }
+		.order-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
+		.order-link { color: #087f70; font-size: 19px; font-weight: 700; text-decoration: none; overflow-wrap: anywhere; }
+		.order-link:hover { text-decoration: underline; }
+		.order-created { color: #718094; font-size: 13px; }
+		.order-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 18px; margin: 22px 0; }
+		.order-facts div { min-width: 0; }
+		.order-facts dt { color: #718094; font-size: 13px; }
+		.order-facts dd { margin: 7px 0 0; color: #24344a; font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
+		.order-progress { padding: 18px 20px; background: #f7faf9; border: 1px solid #edf2f0; border-radius: 12px; }
+		.order-progress h2 { margin: 0 0 16px; color: #425269; font-size: 14px; }
+		.order-progress-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 18px; }
+		.order-progress-caption { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 8px; color: #566579; font-size: 13px; }
+		.order-progress-caption strong { color: #34445a; font-variant-numeric: tabular-nums; }
+		.order-progress-track { height: 8px; overflow: hidden; background: #e4ecea; border-radius: 99px; }
+		.order-progress-fill { height: 100%; background: var(--progress-color); border-radius: inherit; }
+		.progress-shipment { --progress-color: #168d80; }
+		.progress-documents { --progress-color: #5285c8; }
+		.progress-warehouse { --progress-color: #bd8732; }
+		.progress-sales { --progress-color: #9970bb; }
+		.progress-outbound { --progress-color: #d17364; }
+		.order-progress-warning { margin: 12px 0 0; color: #945e24; font-size: 13px; line-height: 1.5; }
+		.delete { flex-shrink: 0; color: #a33b31; background: #fff0ed; }
+		button:focus-visible, a:focus-visible { outline: 3px solid #72bcb2; outline-offset: 3px; }
 		footer { margin-top: 28px; color: #8792a4; font-size: 14px; text-align: center; }
-		@media (max-width: 640px) { header { align-items: flex-start; flex-direction: column; } main { padding: 0 16px; } .card { padding: 20px; } }
+		@media (max-width: 640px) {
+			header { align-items: flex-start; flex-direction: column; }
+			main { padding: 0 16px; }
+			.card { padding: 20px; }
+			.order-row { padding: 18px; }
+			.order-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+			.order-progress-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+		}
 	</style>
 </head>
 <body data-page="orders">
@@ -50,7 +80,7 @@
 	</main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="order.js?v=20261206-progress"></script>
+	<script src="order.js?v=20261207-order-cards"></script>
 	<script src="app.js?v=20261206-progress"></script>
 </body>
 </html>
