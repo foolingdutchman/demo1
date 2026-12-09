@@ -12,6 +12,7 @@ import re
 import threading
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+import account_manager
 import docs_analysis.ai_analysis as ai_analysis
 import auth_manager
 import db_manager
@@ -730,6 +731,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_error_json(500, "database_error", self._t("profile.save_failed"))
             return
         self._send_json({"ok": True})
+    
+    def _handle_accounts(self, user_id):
+        try:
+            accounts = account_manager.list_accounts(user_id)
+            self._send_json({"accounts": accounts})
+        except account_manager.DatabaseError:
+            logging.exception("Could not read accounts")
+            self._send_error_json(500, "database_error", self._t("request.database_read_error"))
+            return
 
     def _handle_mail(self, user_id, email_id=None, attachment_id=None):
         try:
@@ -1597,6 +1607,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             if user is not None:
                 self._handle_user_profile(user[0])
             return
+        if parsed.path == "/api/accounts":
+            user = self._require_user()
+            if user is not None:
+                self._handle_accounts(user[0])
+            return
+        
         if parsed.path == "/api/mail":
             user = self._require_user()
             if user is not None:

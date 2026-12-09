@@ -25,6 +25,15 @@ PRODUCT_PRICE_TABLES = {
     "peanut_meal": "peanut_meal_daily_prices",
 }
 
+MARKETING_PRICE_TABLE = {
+    "btc": "btc_instance_price",
+    "eth": "eth_instance_price",
+    "usd_cny": "usd_cny_instance_price",
+    "gold": "gold_instance_price",
+    "ice_cotton": "ice_cotton_instance_price",
+    "zce_cotton": "zce_cotton_instance_price"
+}
+
 
 def initialize_database():
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
@@ -57,7 +66,8 @@ def initialize_database():
             "cny_bank_account",
         ):
             if column not in user_columns:
-                connection.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+                connection.execute(
+                    f"ALTER TABLE users ADD COLUMN {column} TEXT")
         if "mail_address_verified" not in user_columns:
             connection.execute(
                 "ALTER TABLE users ADD COLUMN mail_address_verified INTEGER NOT NULL DEFAULT 0"
@@ -112,6 +122,7 @@ def initialize_database():
                 )
         initialize_cotton_quotations(connection)
         initialize_product_price_tables(connection)
+        initialize_marketing_tables(connection)
         initialize_orders(connection)
         initialize_sales(connection)
         initialize_order_documents(connection)
@@ -126,7 +137,8 @@ def initialize_database():
 def sender_address(sender):
     if "\r" in sender or "\n" in sender:
         return ""
-    message = HeaderParser(policy=policy.default).parsestr(f"From: {sender}\n\n")
+    message = HeaderParser(policy=policy.default).parsestr(
+        f"From: {sender}\n\n")
     headers = message.get_all("From", [])
     if len(headers) != 1 or headers[0].defects or len(headers[0].addresses) != 1:
         return ""
@@ -151,9 +163,11 @@ def initialize_mail_tables(connection):
             UNIQUE(mailbox, uid_validity, uid)
         )"""
     )
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(received_emails)")}
+    columns = {row[1] for row in connection.execute(
+        "PRAGMA table_info(received_emails)")}
     if "sender_address" not in columns:
-        connection.execute("ALTER TABLE received_emails ADD COLUMN sender_address TEXT")
+        connection.execute(
+            "ALTER TABLE received_emails ADD COLUMN sender_address TEXT")
     for email_id, sender in connection.execute(
         "SELECT id, sender FROM received_emails WHERE sender_address IS NULL"
     ).fetchall():
@@ -216,6 +230,19 @@ def initialize_product_price_tables(connection):
                 currency TEXT NOT NULL,
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )"""
+        )
+
+
+def initialize_marketing_tables(connection):
+    for market_table in MARKETING_PRICE_TABLE.values():
+        connection.execute(
+            f"""CREATE TABLE IF NOT EXISTS {market_table} (
+            fetched_date TEXT PRIMARY KEY,
+            quote_date TEXT NOT NULL,
+            price REAL NOT NULL,
+            currency TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"""
         )
 
 
@@ -293,6 +320,38 @@ def get_daily_product_price(product, fetched_date):
         return None
     return {"date": row[0], "price": row[1], "currency": row[2]}
 
+def get_marketing_price(asset, fetched_date):
+    table = MARKETING_PRICE_TABLE.get(asset)
+    if table is None:
+        raise ValueError("Invalid marketing asset")
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        initialize_marketing_tables(connection)
+        row = connection.execute(
+            f"""SELECT quote_date, price, currency
+                FROM {table}
+                WHERE fetched_date = ?""",
+            (fetched_date,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {"date": row[0], "price": row[1], "currency": row[2]}
+
+def get_recent_marketing_price(asset):
+    table = MARKETING_PRICE_TABLE.get(asset)
+    if table is None:
+        raise ValueError("Invalid marketing asset")
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        initialize_marketing_tables(connection)
+        row = connection.execute(
+            f"""SELECT quote_date, price, currency
+                FROM {table}
+                ORDER BY fetched_date DESC
+                LIMIT 1"""
+        ).fetchone()
+    if row is None:
+        return None
+    return {"date": row[0], "price": row[1], "currency": row[2]}
+
 
 def save_daily_product_price(product, fetched_date, quote_date, price, currency):
     table = PRODUCT_PRICE_TABLES.get(product)
@@ -311,6 +370,22 @@ def save_daily_product_price(product, fetched_date, quote_date, price, currency)
             (fetched_date, quote_date, price, currency),
         )
 
+def save_marketing_price(asset, fetched_date, quote_date, price, currency):
+    table = MARKETING_PRICE_TABLE.get(asset)
+    if table is None:
+        raise ValueError("Invalid marketing asset")
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        initialize_marketing_tables(connection)
+        connection.execute(
+            f"""INSERT INTO {table} (fetched_date, quote_date, price, currency)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(fetched_date) DO UPDATE SET
+                    quote_date = excluded.quote_date,
+                    price = excluded.price,
+                    currency = excluded.currency,
+                    updated_at = CURRENT_TIMESTAMP""",
+            (fetched_date, quote_date, price, currency),
+        )
 
 def initialize_orders(connection):
     quotation_column_types = {
@@ -342,7 +417,8 @@ def initialize_orders(connection):
             pricing_result TEXT NOT NULL
         )"""
     )
-    columns = {row[1] for row in connection.execute("PRAGMA table_info(orders)")}
+    columns = {row[1]
+               for row in connection.execute("PRAGMA table_info(orders)")}
     for column, definition in {
         "source_quotation_id": "INTEGER",
         "source_quotation_product": "TEXT",
@@ -353,11 +429,13 @@ def initialize_orders(connection):
         "sales_profit_inputs": "TEXT NOT NULL DEFAULT '{}'",
     }.items():
         if column not in columns:
-            connection.execute(f"ALTER TABLE orders ADD COLUMN {column} {definition}")
+            connection.execute(
+                f"ALTER TABLE orders ADD COLUMN {column} {definition}")
             columns.add(column)
     for column, kind in quotation_column_types.items():
         if column not in columns:
-            connection.execute(f"ALTER TABLE orders ADD COLUMN {column} {kind}")
+            connection.execute(
+                f"ALTER TABLE orders ADD COLUMN {column} {kind}")
             columns.add(column)
     connection.execute(
         """UPDATE orders
@@ -392,7 +470,8 @@ def initialize_sales(connection):
     }
     for column in ("company_name_zh", "company_address_zh"):
         if column not in profile_columns:
-            connection.execute(f"ALTER TABLE company_profiles ADD COLUMN {column} TEXT")
+            connection.execute(
+                f"ALTER TABLE company_profiles ADD COLUMN {column} TEXT")
     connection.execute(
         """CREATE TABLE IF NOT EXISTS sales (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -516,7 +595,8 @@ def initialize_order_related_documents(connection):
         try:
             analysis = json.loads(raw_analysis)
         except json.JSONDecodeError:
-            logging.warning("Invalid stored analysis for document %s", document_id)
+            logging.warning(
+                "Invalid stored analysis for document %s", document_id)
             continue
         if isinstance(analysis, dict) and analysis.get("status") == "analysis_unavailable":
             connection.execute(
@@ -533,7 +613,8 @@ def initialize_waybills(connection):
     if migrating:
         if not connection.in_transaction:
             connection.execute("BEGIN IMMEDIATE")
-        rows = connection.execute("SELECT * FROM waybills ORDER BY id").fetchall()
+        rows = connection.execute(
+            "SELECT * FROM waybills ORDER BY id").fetchall()
         names = list(columns)
         legacy = [dict(zip(names, row)) for row in rows]
         owners = {}
@@ -541,16 +622,19 @@ def initialize_waybills(connection):
         for row in legacy:
             number = (row["BL_NUMBER"] or "").strip()
             if not number:
-                raise ValueError("Cannot migrate waybills with an empty BL_NUMBER")
+                raise ValueError(
+                    "Cannot migrate waybills with an empty BL_NUMBER")
             if number in owners and owners[number] != row["order_id"]:
-                raise ValueError("Cannot migrate a BL_NUMBER belonging to multiple orders")
+                raise ValueError(
+                    "Cannot migrate a BL_NUMBER belonging to multiple orders")
             owners[number] = row["order_id"]
             values = merged.setdefault(number, {})
             for field in (*WAYBILL_FIELDS[1:], "product", "origin"):
                 value = row.get(field)
                 if value not in (None, ""):
                     if field in values and values[field] != value:
-                        raise ValueError(f"Cannot migrate conflicting {field} for a BL_NUMBER")
+                        raise ValueError(
+                            f"Cannot migrate conflicting {field} for a BL_NUMBER")
                     values[field] = value
         connection.execute("ALTER TABLE waybills RENAME TO legacy_waybills")
     else:
@@ -593,7 +677,8 @@ def initialize_waybills(connection):
         *WAYBILL_FIELDS[11:],
     ):
         if column not in columns:
-            connection.execute(f"ALTER TABLE waybills ADD COLUMN {column} TEXT")
+            connection.execute(
+                f"ALTER TABLE waybills ADD COLUMN {column} TEXT")
     if "updated_sequence" not in columns:
         connection.execute(
             "ALTER TABLE waybills ADD COLUMN updated_sequence INTEGER NOT NULL DEFAULT 0"
@@ -670,10 +755,12 @@ def initialize_cotton_quotations(connection):
         }
         for column, definition in source_migrations.items():
             if column not in table_columns:
-                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
         for column, _header, kind in sheet_config["columns"]:
             if column not in table_columns:
-                connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
     summary_table = excel_analysis.COTTON_QUOTATION_SHEETS[0]["table"]
     backfill_cotton_quotation_dates(connection)
     for sheet_config in excel_analysis.QUOTATION_SHEETS:
@@ -696,7 +783,8 @@ def initialize_cotton_quotations(connection):
     ).fetchone()[0] for sheet_config in excel_analysis.QUOTATION_SHEETS):
         return
     if not template_path.is_file():
-        logging.warning("Cotton quotation workbook is missing: %s", template_path)
+        logging.warning(
+            "Cotton quotation workbook is missing: %s", template_path)
         return
 
     workbook = load_workbook(template_path, read_only=True, data_only=True)
@@ -718,12 +806,14 @@ def initialize_cotton_quotations(connection):
                 for column, header, _column_type in sheet_config["columns"]
             }
             header_indexes = {
-                field_by_header[excel_analysis.normalize_cotton_quotation_header(header)]: index
+                field_by_header[excel_analysis.normalize_cotton_quotation_header(
+                    header)]: index
                 for index, header in enumerate(headers or ())
                 if excel_analysis.normalize_cotton_quotation_header(header) in field_by_header
             }
             if "processor" not in header_indexes or "origin" not in header_indexes:
-                logging.warning("Could not map quotation worksheet %s", worksheet_name)
+                logging.warning(
+                    "Could not map quotation worksheet %s", worksheet_name)
                 continue
             if connection.execute(
                 f"SELECT EXISTS (SELECT 1 FROM {sheet_config['table']})"
@@ -749,14 +839,18 @@ def initialize_cotton_quotations(connection):
                 if all(value is None for value in row):
                     continue
                 values = [
-                    row[header_indexes[column]] if column in header_indexes else None
+                    row[header_indexes[column]
+                        ] if column in header_indexes else None
                     for column in columns
                 ]
                 if "product" in header_indexes:
-                    values[columns.index("product")] = row[header_indexes["product"]]
+                    values[columns.index("product")
+                           ] = row[header_indexes["product"]]
                 elif "product" in columns:
-                    values[columns.index("product")] = sheet_config.get("product", "")
-                batch_index = columns.index("batch_number") if "batch_number" in columns else None
+                    values[columns.index("product")] = sheet_config.get(
+                        "product", "")
+                batch_index = columns.index(
+                    "batch_number") if "batch_number" in columns else None
                 if batch_index is not None and values[batch_index] is not None:
                     values[batch_index] = str(values[batch_index])
                 records.append(
@@ -803,6 +897,7 @@ def reset_trade_data():
             )
         initialize_cotton_quotations(connection)
 
+
 def backfill_cotton_quotation_dates(connection):
     table = excel_analysis.COTTON_QUOTATION_SHEETS[0]["table"]
     connection.execute(
@@ -832,7 +927,8 @@ def get_current_user(token_hash, now):
 
 def create_session(token_hash, user_id, expires_at, now):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
-        connection.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        connection.execute(
+            "DELETE FROM sessions WHERE expires_at <= ?", (now,))
         connection.execute(
             "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
             (token_hash, user_id, expires_at),
@@ -901,11 +997,13 @@ def update_user_profile(user_id, fields):
     )
     optional = ("company_name_zh", "company_address_zh", "mail_address")
     if (
-        not (set(required) <= fields.keys() or fields.keys() == {"mail_address"})
+        not (set(required) <= fields.keys()
+             or fields.keys() == {"mail_address"})
         or fields.keys() - set(required + optional)
     ):
         raise ValueError("Invalid profile fields")
-    columns = tuple(column for column in required + optional if column in fields)
+    columns = tuple(column for column in required +
+                    optional if column in fields)
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         cursor = connection.execute(
             f"UPDATE users SET {', '.join(f'{column} = ?' for column in columns)}"
@@ -914,7 +1012,8 @@ def update_user_profile(user_id, fields):
             (*(fields[column] for column in columns), user_id),
         )
         if "mail_address" in fields:
-            connection.execute("DELETE FROM mail_verification_codes WHERE user_id = ?", (user_id,))
+            connection.execute(
+                "DELETE FROM mail_verification_codes WHERE user_id = ?", (user_id,))
         return cursor.rowcount
 
 
@@ -1100,7 +1199,8 @@ def get_cotton_quotations(user_id):
                 }[sheet_config["key"]]),
             )
             sheets[sheet_config["key"]] = [
-                {**dict(zip(columns, row[:-2])), "editable": bool(row[-2]), "ordered": bool(row[-1])}
+                {**dict(zip(columns, row[:-2])),
+                 "editable": bool(row[-2]), "ordered": bool(row[-1])}
                 for row in cursor.fetchall()
             ]
         return sheets
@@ -1182,7 +1282,8 @@ def update_sales_profit_inputs(user_id, order_id, inputs):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         cursor = connection.execute(
             "UPDATE orders SET sales_profit_inputs = ? WHERE id = ? AND user_id = ?",
-            (json.dumps(inputs, ensure_ascii=False, allow_nan=False), order_id, user_id),
+            (json.dumps(inputs, ensure_ascii=False,
+             allow_nan=False), order_id, user_id),
         )
         return cursor.rowcount
 
@@ -1198,7 +1299,8 @@ def list_order_documents(user_id, order_id):
         ).fetchall()
     return [
         dict(zip(
-            ("id", "document_type", "filename", "content_type", "size_bytes", "created_at"),
+            ("id", "document_type", "filename",
+             "content_type", "size_bytes", "created_at"),
             row,
         ))
         for row in rows
@@ -1278,12 +1380,14 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
         return
     fields = analysis.get("fields") or {}
     recognized = analysis.get("waybill") or fields
-    number = str(recognized.get("BL_NUMBER") or fields.get("BL_NUMBER") or "").strip()
+    number = str(recognized.get("BL_NUMBER")
+                 or fields.get("BL_NUMBER") or "").strip()
     if not number:
         analysis["waybill_error"] = "missing_bl_number"
         return
     existing = connection.execute(
-        "SELECT order_id, WAREHOUSE_RECEIPT_JSON FROM waybills WHERE BL_NUMBER = ?", (number,)
+        "SELECT order_id, WAREHOUSE_RECEIPT_JSON FROM waybills WHERE BL_NUMBER = ?", (
+            number,)
     ).fetchone()
     if existing and existing[0] != order_id:
         analysis["waybill_error"] = "bl_number_conflict"
@@ -1320,7 +1424,8 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
         receipt = analysis.get("warehouse_receipt")
         values = {
             "WAREHOUSE_RECEIPT_JSON": (
-                json.dumps(receipt, ensure_ascii=False, allow_nan=False) if receipt else None
+                json.dumps(receipt, ensure_ascii=False,
+                           allow_nan=False) if receipt else None
             )
         }
     elif category == "phytosanitary_certificate":
@@ -1330,12 +1435,14 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
     else:
         values = {
             field: str(
-                recognized.get(field) or fields.get(field) or fields.get(field.lower()) or ""
+                recognized.get(field) or fields.get(
+                    field) or fields.get(field.lower()) or ""
             ).strip()
             for field in WAYBILL_FIELDS if field != "BL_NUMBER"
         }
         if category == "certificate_of_origin":
-            values["COO_NUMBER"] = str(fields.get("certificate_number") or "").strip()
+            values["COO_NUMBER"] = str(fields.get(
+                "certificate_number") or "").strip()
     names = tuple(values)
     connection.execute(
         f"""INSERT INTO waybills
@@ -1346,7 +1453,8 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
             ON CONFLICT(BL_NUMBER) DO UPDATE SET
             {', '.join(f"{field} = COALESCE(NULLIF(excluded.{field}, ''), waybills.{field})" for field in names)},
             updated_at = CURRENT_TIMESTAMP, updated_sequence = excluded.updated_sequence""",
-        (number, order_id, *order, *(values[field] for field in names), order_id),
+        (number, order_id, *order, *(values[field]
+         for field in names), order_id),
     )
     connection.execute(
         """INSERT INTO waybill_documents (related_document_id, BL_NUMBER)
@@ -1381,9 +1489,11 @@ def backfill_origin_certificate_waybills(connection):
             try:
                 stored = json.loads(raw_analysis)
             except json.JSONDecodeError:
-                logging.warning("Invalid stored analysis for document %s", document_id)
+                logging.warning(
+                    "Invalid stored analysis for document %s", document_id)
                 continue
-            recognized_text = stored.get("text") if isinstance(stored, dict) else None
+            recognized_text = stored.get(
+                "text") if isinstance(stored, dict) else None
         if not recognized_text:
             continue
         parsed = pdf_analysis.analyze_shipping_document_text(recognized_text)
@@ -1399,18 +1509,22 @@ def backfill_origin_certificate_waybills(connection):
         if not number or not selected:
             continue
         if linked_number and linked_number != number:
-            logging.warning("Bill number conflicts with linked document %s", document_id)
+            logging.warning(
+                "Bill number conflicts with linked document %s", document_id)
             continue
         analysis = {
             "category": "certificate_of_origin",
             "fields": {"BL_NUMBER": number, **selected},
         }
-        _merge_recognized_waybill(connection, user_id, order_id, document_id, analysis)
+        _merge_recognized_waybill(
+            connection, user_id, order_id, document_id, analysis)
         if analysis.get("waybill_error"):
-            logging.warning("Could not backfill waybill for document %s", document_id)
+            logging.warning(
+                "Could not backfill waybill for document %s", document_id)
             continue
         updated += 1
-    connection.execute("INSERT INTO data_migrations (name) VALUES (?)", (migration,))
+    connection.execute(
+        "INSERT INTO data_migrations (name) VALUES (?)", (migration,))
     return updated
 
 
@@ -1445,7 +1559,8 @@ def update_waybill(user_id, order_id, number, fields):
             "SELECT 1 FROM waybills WHERE BL_NUMBER = ?", (new_number,)
         ).fetchone():
             raise ValueError("BL_NUMBER already exists")
-        updates = {field: str(value or "").strip() for field, value in fields.items()}
+        updates = {field: str(value or "").strip()
+                   for field, value in fields.items()}
         updates["BL_NUMBER"] = new_number
         connection.execute(
             f"""UPDATE waybills SET {', '.join(f'{field} = ?' for field in updates)},
@@ -1505,7 +1620,8 @@ def get_waybill(connection, number):
         row,
     ))
     raw_receipt = result.pop("WAREHOUSE_RECEIPT_JSON")
-    result["warehouse_receipt"] = json.loads(raw_receipt) if raw_receipt else None
+    result["warehouse_receipt"] = json.loads(
+        raw_receipt) if raw_receipt else None
     result["outbound_containers"] = [
         item[0] for item in connection.execute(
             "SELECT container_number FROM goods_transfer_containers WHERE order_id = ? AND BL_NUMBER = ?",
@@ -1524,7 +1640,8 @@ def get_waybill(connection, number):
             (number,),
         )
     ]
-    result["related_document_id"] = next(iter(result["related_document_ids"]), None)
+    result["related_document_id"] = next(
+        iter(result["related_document_ids"]), None)
     return result
 
 
@@ -1664,7 +1781,8 @@ def create_waybill_generated_documents(user_id, order_id, number, documents, cat
                     analysis_json, analysis_status, content)
                    VALUES (?, ?, ?, 'application/pdf', ?, ?,
                            ?, 'complete', ?)""",
-                (order_id, user_id, filename, len(content), category, analysis, sqlite3.Binary(content)),
+                (order_id, user_id, filename, len(content),
+                 category, analysis, sqlite3.Binary(content)),
             )
             connection.execute(
                 "INSERT INTO waybill_documents (related_document_id, BL_NUMBER) VALUES (?, ?)",
@@ -1682,7 +1800,8 @@ def update_order_related_analysis(document_id, user_id, order_id, analysis):
         ).fetchone()
         if not exists:
             return 0
-        _merge_recognized_waybill(connection, user_id, order_id, document_id, analysis)
+        _merge_recognized_waybill(
+            connection, user_id, order_id, document_id, analysis)
         cursor = connection.execute(
             """UPDATE order_related_documents
                SET category = ?, analysis_json = ?, analysis_status = 'complete',
@@ -1763,7 +1882,8 @@ def list_goods_transfers(user_id, order_id):
         ).fetchall()
         by_transfer = {}
         for item in containers:
-            by_transfer.setdefault(item["transfer_id"], []).append(item["container_number"])
+            by_transfer.setdefault(item["transfer_id"], []).append(
+                item["container_number"])
         return [{**dict(row), "containers": by_transfer.get(row["id"], [])} for row in rows]
 
 
@@ -1784,7 +1904,8 @@ def list_sale_invoices(user_id, order_id):
         ).fetchall()
         grouped = {}
         for item in containers:
-            grouped.setdefault(item["invoice_id"], []).append(item["container_number"])
+            grouped.setdefault(item["invoice_id"], []).append(
+                item["container_number"])
         return [{**dict(row), "containers": grouped.get(row["id"], [])} for row in rows]
 
 
@@ -1806,7 +1927,8 @@ def delete_sale_invoice(user_id, order_id, invoice_id):
         ).fetchone()
         if not exists:
             return 0
-        connection.execute("DELETE FROM sale_invoice_containers WHERE invoice_id = ?", (invoice_id,))
+        connection.execute(
+            "DELETE FROM sale_invoice_containers WHERE invoice_id = ?", (invoice_id,))
         connection.execute(
             "DELETE FROM sale_invoices WHERE id = ? AND order_id = ? AND user_id = ?",
             (invoice_id, order_id, user_id),
@@ -1828,9 +1950,12 @@ def delete_goods_transfers(connection, user_id, order_id, sale_id=None, document
         params,
     ).fetchall()
     for transfer_id, related_id in rows:
-        connection.execute("DELETE FROM goods_transfer_containers WHERE transfer_id = ?", (transfer_id,))
-        connection.execute("DELETE FROM goods_transfers WHERE id = ?", (transfer_id,))
-        connection.execute("DELETE FROM waybill_documents WHERE related_document_id = ?", (related_id,))
+        connection.execute(
+            "DELETE FROM goods_transfer_containers WHERE transfer_id = ?", (transfer_id,))
+        connection.execute(
+            "DELETE FROM goods_transfers WHERE id = ?", (transfer_id,))
+        connection.execute(
+            "DELETE FROM waybill_documents WHERE related_document_id = ?", (related_id,))
         connection.execute(
             "DELETE FROM order_related_documents WHERE id = ? AND user_id = ? AND order_id = ?",
             (related_id, user_id, order_id),
@@ -1881,7 +2006,8 @@ def prepare_origin_certificate_reanalysis():
                    WHERE category = 'certificate_of_origin'
                      AND analysis_status IN ('complete', 'failed')"""
             )
-            connection.execute("INSERT INTO data_migrations (name) VALUES (?)", (migration,))
+            connection.execute(
+                "INSERT INTO data_migrations (name) VALUES (?)", (migration,))
         return connection.execute(
             """SELECT user_id, order_id, id FROM order_related_documents
                WHERE analysis_status = 'pending' ORDER BY id"""
@@ -1934,7 +2060,8 @@ def create_order_document(
             (user_id, order_id, document_type),
         ).fetchone()
     return dict(zip(
-        ("id", "document_type", "filename", "content_type", "size_bytes", "created_at"),
+        ("id", "document_type", "filename",
+         "content_type", "size_bytes", "created_at"),
         row,
     ))
 
@@ -1967,7 +2094,8 @@ def create_order_documents(user_id, order_id, documents):
         ).fetchall()
         stored = [
             dict(zip(
-                ("id", "document_type", "filename", "content_type", "size_bytes", "created_at"),
+                ("id", "document_type", "filename",
+                 "content_type", "size_bytes", "created_at"),
                 row,
             ))
             for row in rows
@@ -2013,7 +2141,8 @@ def create_order(user_id, product, supplier_id, intermediary_id, quotation_id, q
             submitted_date = quotation["quotation_date"]
             quotation = dict(zip(quote_columns, row))
             quotation["quotation_date"] = quotation["quotation_date"] or submitted_date
-            quotation_manager.validate_fields({"quotation_date": quotation["quotation_date"]})
+            quotation_manager.validate_fields(
+                {"quotation_date": quotation["quotation_date"]})
             weight = next(
                 (quotation[name] for name in ("net_weight_tons", "standard_weight_tons")
                  if isinstance(quotation[name], (int, float)) and quotation[name] > 0),
@@ -2040,7 +2169,8 @@ def create_order(user_id, product, supplier_id, intermediary_id, quotation_id, q
             f"INSERT INTO orders ({', '.join(columns)}) "
             f"VALUES ({', '.join('?' for _ in columns)})",
             (
-                user_id, quotation_id, product, *quotation.values(), benchmark_source, delivery_date,
+                user_id, quotation_id, product, *
+                quotation.values(), benchmark_source, delivery_date,
                 supplier_id, intermediary_id, pricing_inputs, pricing_result, quantity_tons,
                 supplier_price, quote_basis, package_unit,
             ),
@@ -2052,7 +2182,8 @@ def update_order(user_id, order_id, product, supplier_id, intermediary_id, quota
                  benchmark_source, delivery_date, pricing_inputs, pricing_result,
                  quantity_tons, supplier_price, quote_basis, package_unit):
     columns = (
-        "source_quotation_product", *quotation.keys(), "benchmark_source", "delivery_date", "supplier_id", "intermediary_id", "pricing_inputs",
+        "source_quotation_product", *
+        quotation.keys(), "benchmark_source", "delivery_date", "supplier_id", "intermediary_id", "pricing_inputs",
         "pricing_result", "quantity_tons", "supplier_price_usd_per_ton", "supplier_quote_basis", "package_unit",
     )
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
@@ -2090,12 +2221,15 @@ def update_order(user_id, order_id, product, supplier_id, intermediary_id, quota
 def delete_order(user_id, order_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         cursor = connection.execute(
-            "DELETE FROM orders WHERE id = ? AND user_id = ?", (order_id, user_id)
+            "DELETE FROM orders WHERE id = ? AND user_id = ?", (
+                order_id, user_id)
         )
         if cursor.rowcount:
             delete_goods_transfers(connection, user_id, order_id)
-            connection.execute("DELETE FROM sale_invoice_containers WHERE order_id = ?", (order_id,))
-            connection.execute("DELETE FROM sale_invoices WHERE order_id = ? AND user_id = ?", (order_id, user_id))
+            connection.execute(
+                "DELETE FROM sale_invoice_containers WHERE order_id = ?", (order_id,))
+            connection.execute(
+                "DELETE FROM sale_invoices WHERE order_id = ? AND user_id = ?", (order_id, user_id))
             connection.execute(
                 """DELETE FROM sale_waybills WHERE sale_id IN (
                        SELECT id FROM sales WHERE order_id = ? AND user_id = ?

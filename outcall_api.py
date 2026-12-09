@@ -70,7 +70,14 @@ CC_INDEX_ASSETS = {
     "CC Index 2227B": "cc_index_2227b",
     "CC Index 2129B": "cc_index_2129b",
 }
-
+MARKETING_ASSETS = {
+    "GOLD": "gold",
+    "BTC": "btc",
+    "ETH": "eth",
+    "ICE_COTTON": "ice_cotton",
+    "ZCE_COTTON": "zce_cotton",
+    "USD_CNY": "usd_cny"
+}
 
 class MarketDataUnavailable(Exception):
     pass
@@ -505,6 +512,12 @@ def get_market_prices():
         derived_prices[f"import_{product}"] = (
             round(import_price, 2) if import_price is not None else None
         )
+  
+    for asset in MARKETING_ASSETS.values():      
+        price = prices.get(asset)
+        currency = MARKET_CURRENCIES.get(asset, "CNY")
+        if price is not None:
+            db_manager.save_marketing_price(asset, datetime.now().date().isoformat(), datetime.now().date().isoformat(), price, currency)
 
     return {
         "currency": "USD",

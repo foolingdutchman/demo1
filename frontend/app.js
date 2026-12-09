@@ -1255,7 +1255,22 @@ async function initAssetsPage() {
 	document.getElementById("assets-mail-refresh").addEventListener("click", loadAssetMail);
 	await Promise.all([loadAssetOrders(), loadAssetWaybills(),
 		loadSalesList(document.getElementById("assets-sales-list"), "/api/sales", "assets.html"),
+		loadAccountsInfo(),		
 		loadAssetMail()]);
+}
+async function loadAccountsInfo() {
+	const container = document.getElementById("assets-accounts-info");
+	try {
+		const data = await App.api("/api/accounts");
+		for (const account of data.accounts || []) {
+			const payable = document.getElementById("accounts-payable");
+			payable.textContent = ` ${account.payable_amount} ${account.payable_currency || ""}`;
+			const receiveable = document.getElementById("accounts-receiveable");
+			receiveable.textContent = ` ${account.receivable_amount} ${account.receiveable_currency || ""}`;
+		}
+	} catch (error) {
+		handleUnauthorized(error, "assets.html");
+	}
 }
 
 async function loadAssetMail() {

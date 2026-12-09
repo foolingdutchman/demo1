@@ -328,7 +328,7 @@
     "order.quote_date_note": "报价日期和交货日期必填；所选报价无日期时，可单独填写订单日期。",
     "order.business_fields_note": "只需填写订单交易字段，其余采购测算参数不会在此页面显示。",
     "order.number": "订单编号：{id}",
-    "order.created_at": "创建时间（UTC）",
+    "order.created_at_utc": "创建时间（UTC）",
     "order.source_quotation": "来源报价编号",
     "order.snapshot_result": "保存时的测算结果",
     "order.sales_profit": "按销售单测算的订单利润",
@@ -787,7 +787,11 @@
     "pdf.no_text": "未提取到文本；如果这是扫描版 PDF，请使用 OCR 识别。",
     "image.unsupported": "不支持的图片格式：{extension}",
     "server.started": "网站已启动：{url}",
-    "server.stopped": "网站已停止。"
+    "server.stopped": "网站已停止。",
+    "accounts.info_title": "账户信息",
+    "accounts.refresh_button": "刷新",
+    "accounts.payable": "应付账款",
+    "accounts.receiveable": "应收账款"
   },
   "en": {
     "language.chinese": "简体中文",
@@ -1118,7 +1122,7 @@
     "order.quote_date_note": "Quotation date and delivery date are required. If the selected quotation has no date, enter a date for the order.",
     "order.business_fields_note": "Enter only the order transaction fields; other purchase-estimate assumptions are hidden on this page.",
     "order.number": "Order #{id}",
-    "order.created_at": "Created at (UTC)",
+    "order.created_at_utc": "Created at (UTC)",
     "order.source_quotation": "Source quotation number",
     "order.snapshot_result": "Saved estimate",
     "order.sales_profit": "Order profit based on sales",
@@ -1577,6 +1581,10 @@
     "pdf.no_text": "No text could be extracted. Use OCR if this is a scanned PDF.",
     "image.unsupported": "Unsupported image format: {extension}",
     "server.started": "Website started: {url}",
-    "server.stopped": "Website stopped."
+    "server.stopped": "Website stopped.",
+    "accounts.info_title": "Account Information",
+    "accounts.refresh_button": "Refresh",
+    "accounts.payable": "Payable",
+    "accounts.receiveable": "Receiveable"
   }
 }
