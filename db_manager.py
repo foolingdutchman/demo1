@@ -132,6 +132,9 @@ def initialize_database():
         initialize_goods_transfers(connection)
         initialize_sale_invoices(connection)
         backfill_origin_certificate_waybills(connection)
+        initialize_receipts(connection)
+        initialize_payments(connection)
+        initialize_account_related_documents(connection)
 
 
 def sender_address(sender):
@@ -542,6 +545,20 @@ def initialize_order_documents(connection):
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             content BLOB NOT NULL,
             UNIQUE(order_id, document_type)
+        )"""
+    )
+def initialize_account_related_documents(connection):
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS account_related_documents (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            order_or_sale_id INTEGER NOT NULL,
+            belonging TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            content BLOB NOT NULL,
+            analysis_json TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )"""
     )
 
@@ -1270,6 +1287,7 @@ def list_orders(user_id, order_id=None):
             ),
             row,
         ))
+        order["total_amount_usd"] = order["quantity_tons"] * order["supplier_price_usd_per_ton"] if order["quantity_tons"] and order["supplier_price_usd_per_ton"] else 0
         order["product_type"] = order["source_quotation_product"]
         order["pricing_inputs"] = json.loads(order["pricing_inputs"])
         order["pricing_result"] = json.loads(order["pricing_result"])
@@ -2410,3 +2428,180 @@ def delete_upload(upload_id, user_id):
             (upload_id, user_id),
         )
         return cursor.rowcount
+    
+def initialize_receipts(connection):
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS receipts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            order_id INTEGER NOT NULL,
+            receipt_date DATE NOT NULL,
+            source_upload_id INTEGER NOT NULL,
+            source_filename TEXT NOT NULL,
+            amount REAL NOT NULL,
+            currency TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (source_upload_id) REFERENCES uploads(id) ON DELETE CASCADE,
+            payer TEXT NOT NULL,
+            payee TEXT NOT NULL    
+        )
+        """
+    )
+    
+def create_receipt(connection, user_id, receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id):
+    connection.execute(
+        """
+        INSERT INTO receipts (
+            receipt_date,
+            source_upload_id,
+            source_filename,
+            amount,
+            currency,
+            payer,
+            payee,
+            order_id,
+            user_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id, user_id)
+    )
+def update_receipt(connection, user_id, receipt_id, receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id):
+    connection.execute(
+        """
+        UPDATE receipts
+        SET
+            user_id = ?,
+            receipt_date = ?,
+            source_upload_id = ?,
+            source_filename = ?,
+            amount = ?,
+            currency = ?,
+            payer = ?,
+            payee = ?,
+            order_id = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (user_id, receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id, receipt_id)
+    )    
+
+def delete_receipt(connection, user_id, receipt_id):
+    connection.execute(
+        "DELETE FROM receipts WHERE id = ? AND user_id = ?",
+        (receipt_id, user_id)
+    )
+def get_receipt(connection, user_id, receipt_id):
+    cursor = connection.execute(
+        "SELECT * FROM receipts WHERE id = ? AND user_id = ?",
+        (receipt_id, user_id)
+    )
+    return cursor.fetchone()
+
+def list_receipts(connection, user_id):
+    cursor = connection.execute(
+        "SELECT * FROM receipts WHERE user_id = ?",
+        (user_id,)
+    )
+    return cursor.fetchall()
+    
+def initialize_payments(connection):
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS payments (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            sale_id INTEGER NOT NULL,
+            payment_date DATE NOT NULL,
+            source_upload_id INTEGER NOT NULL,
+            source_filename TEXT NOT NULL,
+            amount REAL NOT NULL,
+            currency TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+           payee TEXT NOT NULL,
+           payer TEXT NOT NULL,
+        )
+        """
+    )
+def create_payment(user_id, sale_id, payment_date, source_upload_id, source_filename, amount, currency, payee, payer):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
+            """
+            INSERT INTO payments (
+                sale_id,
+                payment_date,
+                source_upload_id,
+                source_filename,
+                amount,
+                currency,
+                payee,
+                payer,
+                user_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (sale_id, payment_date, source_upload_id, source_filename, amount, currency, payee, payer, user_id)
+        )
+   
+def update_payment(user_id, payment_id, sale_id, payment_date, source_upload_id, source_filename, amount, currency, payee, payer):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
+        """
+        UPDATE payments
+        SET
+            user_id = ?,
+            sale_id = ?,
+            payment_date = ?,
+            source_upload_id = ?,
+            source_filename = ?,
+            amount = ?,
+            currency = ?,
+            payee = ?,
+            payer = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (user_id, sale_id, payment_date, source_upload_id, source_filename, amount, currency, payee, payer, payment_id)
+    )
+def delete_payment(user_id, payment_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
+            "DELETE FROM payments WHERE id = ? AND user_id = ?",
+            (payment_id, user_id)
+        )
+    
+def get_payment(user_id, payment_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        cursor = connection.execute(
+            "SELECT * FROM payments WHERE id = ? AND user_id = ?",
+            (payment_id, user_id)
+        )
+        return cursor.fetchone()
+
+def list_payments(user_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        cursor = connection.execute(
+            "SELECT * FROM payments WHERE user_id = ?",
+            (user_id,)
+        )
+        return cursor.fetchall()
+
+def create_account_related_document(user_id, order_or_sale_id, belonging, filename, content_type, content,analysis):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
+            """
+            INSERT INTO account_related_documents (
+                user_id,
+                order_or_sale_id,
+                belonging,
+                filename,
+                content_type,
+                content,
+                analysis_json
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (user_id, order_or_sale_id, belonging, filename, content_type, content,analysis)
+        )
+        
+    

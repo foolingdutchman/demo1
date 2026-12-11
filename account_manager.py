@@ -39,7 +39,7 @@ def list_accounts(user_id):
     payable_amount=0
     receivable_amount=0
     for order in orders:
-       payable_amount +=amount_in_cny(float(order["supplier_price_usd_per_ton"]) * float(order["quantity_tons"]), order.get("price_currency","USD"), cny_rate)
+       payable_amount +=amount_in_cny(float(order["total_amount_usd"]) , "USD", cny_rate)
     for sale in sales:
         receivable_amount +=amount_in_cny(float(sale["total_amount"]), sale["currency"], cny_rate)
     receiveable_currency = "CNY"
@@ -53,3 +53,5 @@ def list_accounts(user_id):
         "receiveable_currency": receiveable_currency,
         "payable_currency": payable_currency
     }]
+      
+

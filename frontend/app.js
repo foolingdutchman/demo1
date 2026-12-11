@@ -1267,6 +1267,42 @@ async function loadAccountsInfo() {
 			payable.textContent = ` ${account.payable_amount} ${account.payable_currency || ""}`;
 			const receiveable = document.getElementById("accounts-receiveable");
 			receiveable.textContent = ` ${account.receivable_amount} ${account.receiveable_currency || ""}`;
+			const payableList = document.getElementById("payable-list");
+			payableList.replaceChildren();
+			const receiveableList = document.getElementById("receiveable-list");
+			receiveableList.replaceChildren();
+			payableList.dataset.emptyKey = "accounts.payable_empty";
+			receiveableList.dataset.emptyKey = "accounts.receiveable_empty";
+			const orders=account["orders"]
+			const sales=account["sales"]
+			appendAssetTable(payableList, [
+				App.t("order.number_heading"),
+				App.t("market.cotton_column.product"),
+				App.t("order.quantity"),
+				App.t("order.price"),
+				App.t("sale.total_amount"),]
+				, orders,(order)=>{				
+				return [
+					order.id,
+					order.product,
+					order.quantity_tons+'MT',
+					order.supplier_price_usd_per_ton+"USD/MT",
+					order.total_amount_usd+"USD",];
+				},"waybill-list-table");	
+			appendAssetTable(receiveableList, [
+				App.t("order.number_heading"),
+				App.t("market.cotton_column.product"),
+				App.t("order.quantity"),
+				App.t("order.price"),
+				App.t("sale.total_amount"),]
+				, sales,(sale)=>{				
+				return [
+					sale.id,
+					sale.product,
+					sale.quantity+""+sale.quantity_unit,
+					sale.unit_price+""+sale.price_currency+"/"+sale.price_unit,
+					sale.total_amount+""+sale.price_currency,];
+				},"waybill-list-table");
 		}
 	} catch (error) {
 		handleUnauthorized(error, "assets.html");

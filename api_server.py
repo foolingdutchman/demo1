@@ -75,6 +75,7 @@ CORS_ORIGINS = {
 ANALYZING_RELATED_DOCUMENTS = set()
 ANALYZING_RELATED_DOCUMENTS_LOCK = threading.Lock()
 RELATED_DOCUMENT_ANALYSIS_SLOTS = threading.BoundedSemaphore(2)
+DOCUMENT_BELONGING = {"payment", "receipt"}
 
 
 def analyze_related_document(user_id, order_id, document_id, locale):
@@ -899,8 +900,97 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         filename, content_type, content = document
         self._send_file(content, content_type, filename)
+        
+    def _handle_upload_account_related_document(self, user_id,order_or_sale_id, belonging):
+        if belonging not in DOCUMENT_BELONGING:
+            self._send_error_json(400, "invalid_belonging", self._t("order.document.invalid_belonging"))
+            return
+        if belonging == "order" and not db_manager.list_orders(user_id, order_or_sale_id):
+            self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+            return
+        if belonging == "sale" and not db_manager.list_sales(user_id, order_or_sale_id):
+            self._send_error_json(404, "sale_not_found", self._t("sale.not_found"))
+            return
+        uploaded_files = self._read_uploaded_files()
+        if not uploaded_files:
+            return
+        for filename, _content_type, _content in uploaded_files:
+            extension = Path(filename).suffix.lower()
+            if (
+                extension not in PDF_EXTENSIONS
+                and extension not in IMAGE_MIME_TYPES
+                and extension not in EXCEL_EXTENSIONS
+            ):
+                self._send_error_json(
+                    415, "invalid_document_type", self._t("order.document.file_type")
+                )
+                return
+        try:
+            for filename, content_type, content in uploaded_files:
+                db_manager.create_account_related_document(
+                    user_id,
+                    order_or_sale_id,
+                    belonging,
+                    filename,
+                    content_type,
+                    content,
+                )
+        except db_manager.DatabaseError:
+            logging.exception("Could not save account related document for %s %s", belonging, order_or_sale_id)
+            self._send_error_json(
+                500, "database_error", self._t("request.database_write_error")
+            )
+            if belonging == "order":
+                db_manager.create_payment()
+            return
+    
+    def _handle_upload_account_related_document(self, user_id, order_or_sale_id, belonging):
+        if belonging not in DOCUMENT_BELONGING:
+            self._send_error_json(400, "invalid_belonging", self._t("request.invalid_belonging"))
+            return
+        uploaded_files = self._read_uploaded_files()
+        if not uploaded_files:
+            return
+        for filename, _content_type, _content in uploaded_files:
+            extension = Path(filename).suffix.lower()
+            if (
+                extension not in PDF_EXTENSIONS
+                and extension not in IMAGE_MIME_TYPES
+                and extension not in EXCEL_EXTENSIONS
+            ):
+                self._send_error_json(
+                    415, "invalid_document_type", self._t("order.document.file_type")
+                )
+                return
+        documents=[]
+        try:
+            for filename, content_type, content in uploaded_files:
+               documents.append(db_manager.create_account_related_document(
+                    user_id,
+                    order_or_sale_id,
+                    belonging,
+                    filename,
+                    content_type,
+                    content,
+                    None
+                ))
+        except db_manager.DatabaseError:
+            logging.exception("Could not save account related document for %s %s", belonging, order_or_sale_id)
+            self._send_error_json(
+                500, "database_error", self._t("request.database_write_error")
+            )           
+            return
+        try:
+            self._queue_pending_acocunt_document_analysis( user_id, order_or_sale_id, documents, self._locale())
+        except db_manager.DatabaseError:
+            logging.exception("Could not queue account document analysis for %s %s", belonging, order_or_sale_id)
+            self._send_error_json(
+                500, "database_error", self._t("request.database_write_error")
+            )
+            return
+        self._send_json({"documents": documents}, 201)
 
-    def _handle_upload_related_document(self, user_id, order_id):
+    def _handle_upload_related_document(self, user_id, order_id ):
         try:
             if not db_manager.list_orders(user_id, order_id):
                 self._send_error_json(404, "order_not_found", self._t("order.not_found"))
@@ -956,7 +1046,32 @@ class ApiHandler(BaseHTTPRequestHandler):
         self, user_id, order_id, document_id, locale
     ):
         analyze_related_document(user_id, order_id, document_id, locale)
-
+        
+        
+    def _queue_pending_acocunt_document_analysis(
+        self, user_id, order_or_sale_id, documents, locale
+    ):
+        for document in documents:
+            if document.get("analysis_status") != "pending":
+                continue
+            document_id = document["id"]
+            with ANALYZING_RELATED_DOCUMENTS_LOCK:
+                if document_id in ANALYZING_RELATED_DOCUMENTS:
+                    continue
+                ANALYZING_RELATED_DOCUMENTS.add(document_id)
+            try:
+                threading.Thread(
+                    target=self._analyze_related_document,
+                    args=(user_id, order_or_sale_id, document_id, locale),
+                    daemon=True,
+                ).start()
+            except RuntimeError:
+                logging.exception("Could not start analysis for document %s", document_id)
+                with ANALYZING_RELATED_DOCUMENTS_LOCK:
+                    try:
+                        db_manager.fail_account_related_analysis(document_id, user_id, order_or_sale_id)
+                    finally:
+                        ANALYZING_RELATED_DOCUMENTS.discard(document_id)
     def _queue_pending_document_analysis(
         self, user_id, order_id, documents, locale
     ):

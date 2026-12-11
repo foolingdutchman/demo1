@@ -791,7 +791,10 @@
     "accounts.info_title": "账户信息",
     "accounts.refresh_button": "刷新",
     "accounts.payable": "应付账款",
-    "accounts.receiveable": "应收账款"
+    "accounts.receiveable": "应收账款",
+    "accounts.payable_empty": "未找到应付账款。",
+    "accounts.receiveable_empty": "未找到应收账款。"
+    
   },
   "en": {
     "language.chinese": "简体中文",
@@ -1585,6 +1588,8 @@
     "accounts.info_title": "Account Information",
     "accounts.refresh_button": "Refresh",
     "accounts.payable": "Payable",
-    "accounts.receiveable": "Receiveable"
+    "accounts.receiveable": "Receiveable",
+    "accounts.payable_empty": "No payable accounts found.",
+    "accounts.receiveable_empty": "No receiveable accounts found."
   }
 }
