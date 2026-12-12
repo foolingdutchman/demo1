@@ -474,7 +474,7 @@ def list_sales(user_id, order_id=None):
             parameters,
         ).fetchall()
         transfers = connection.execute(
-            f"""SELECT g.sale_id, g.BL_NUMBER, g.net_weight_kg
+            f"""SELECT g.sale_id, g.BL_NUMBER, g.net_weight_kg, g.approved
                 FROM goods_transfers g JOIN sales s ON s.id = g.sale_id
                 WHERE {where}""",
             parameters,
@@ -490,9 +490,14 @@ def list_sales(user_id, order_id=None):
     for sale_order_id, associated_order_id in order_rows:
         orders_by_sale.setdefault(sale_order_id, []).append(associated_order_id)
     delivered = {}
-    for sale_id, number, weight in transfers:
+    verified_delivered = {}
+    for sale_id, number, weight, approved in transfers:
         by_waybill = delivered.setdefault(sale_id, {})
         by_waybill[number] = by_waybill.get(number, Decimal(0)) + Decimal(weight)
+        if approved:
+            verified_delivered[sale_id] = (
+                verified_delivered.get(sale_id, Decimal(0)) + Decimal(weight)
+            )
     sales = []
     for row in rows:
         sale = dict(row)
@@ -517,6 +522,9 @@ def list_sales(user_id, order_id=None):
             number: format(weight, "f") for number, weight in by_waybill.items()
         }
         sale["delivered_weight_kg"] = format(sum(by_waybill.values(), Decimal(0)), "f")
+        sale["verified_delivered_weight_kg"] = format(
+            verified_delivered.get(sale["id"], Decimal(0)), "f"
+        )
         sales.append(sale)
     return sales
 

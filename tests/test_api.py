@@ -26,6 +26,7 @@ import receipt_manager
 import docs_analysis.excel_analysis as excel_analysis
 import docs_analysis.image_analysis as image_analysis
 import order_manager
+import sale_manager
 import mail_manager
 from mail_server import mail_server
 import docs_analysis.pdf_analysis as pdf_analysis
@@ -3021,11 +3022,17 @@ Gross/Net Weight: 120000/98500 KGS
             )
         with self.assertRaises(goods_transfer.TransferApprovalError):
             goods_transfer.approve_transfer(1, 1, transfer_id)
+        self.assertEqual(
+            sale_manager.list_sales(1)[0]["verified_delivered_weight_kg"], "0"
+        )
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             connection.execute("UPDATE receipts SET amount = 50 WHERE sale_id = ?", (sale_id,))
         preview = goods_transfer.approve_transfer(1, 1, transfer_id)
         self.assertEqual(preview["current_amount"], "50.00")
         goods_transfer.approve_transfer(1, 1, transfer_id, commit=True)
+        self.assertEqual(
+            sale_manager.list_sales(1)[0]["verified_delivered_weight_kg"], "50"
+        )
         self.assertEqual(
             db_manager.delete_order_related_document(1, 1, document_id), 0
         )

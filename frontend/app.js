@@ -1267,14 +1267,56 @@ async function loadAccountsInfo() {
 		for (const account of data.accounts || []) {
 			const payable = document.getElementById("accounts-payable");
 			payable.textContent = ` ${account.payable_amount} ${account.payable_currency || ""}`;
+			document.getElementById("accounts-paid").textContent =
+				` ${account.paid_amount} ${account.payable_currency || ""}`;
 			const receiveable = document.getElementById("accounts-receiveable");
 			receiveable.textContent = ` ${account.receivable_amount} ${account.receiveable_currency || ""}`;
+			document.getElementById("accounts-received").textContent =
+				` ${account.received_amount} ${account.receiveable_currency || ""}`;
 			const payableList = document.getElementById("payable-list");
 			payableList.replaceChildren();
 			const receiveableList = document.getElementById("receiveable-list");
 			receiveableList.replaceChildren();
 			payableList.dataset.emptyKey = "accounts.payable_empty";
 			receiveableList.dataset.emptyKey = "accounts.receiveable_empty";
+			const inventorySummary = document.getElementById("payable-inventory-summary");
+			inventorySummary.dataset.emptyKey = "accounts.inventory_summary_empty";
+			appendAssetTable(inventorySummary, [
+				App.t("market.cotton_column.product"),
+				`${App.t("accounts.order_inventory")} - ${App.t("accounts.quantity_mt")}`,
+				`${App.t("accounts.order_inventory")} - ${App.t("accounts.amount_cny")}`,
+				`${App.t("accounts.waybill_inventory")} - ${App.t("accounts.quantity_mt")}`,
+				`${App.t("accounts.waybill_inventory")} - ${App.t("accounts.amount_cny")}`,
+				`${App.t("accounts.warehouse_inventory")} - ${App.t("accounts.quantity_mt")}`,
+				`${App.t("accounts.warehouse_inventory")} - ${App.t("accounts.amount_cny")}`,
+			], account.inventory_summary || [], (item) => [
+				item.product,
+				`${item.order_quantity_tons} MT`,
+				`${item.order_amount_cny} CNY`,
+				`${item.waybill_quantity_tons} MT`,
+				`${item.waybill_amount_cny} CNY`,
+				`${item.warehouse_quantity_tons} MT`,
+				`${item.warehouse_amount_cny} CNY`,
+			], "waybill-list-table");
+			const salesSummary = document.getElementById("receiveable-sales-summary");
+			salesSummary.dataset.emptyKey = "accounts.sales_summary_empty";
+			appendAssetTable(salesSummary, [
+				App.t("market.cotton_column.product"),
+				`${App.t("accounts.sales_volume")} - ${App.t("accounts.quantity_mt")}`,
+				`${App.t("accounts.sales_volume")} - ${App.t("accounts.amount_cny")}`,
+				`${App.t("accounts.fulfilled_sales")} - ${App.t("accounts.quantity_mt")}`,
+				`${App.t("accounts.fulfilled_sales")} - ${App.t("accounts.amount_cny")}`,
+				`${App.t("accounts.delivered_sales")} - ${App.t("accounts.quantity_mt")}`,
+				`${App.t("accounts.delivered_sales")} - ${App.t("accounts.amount_cny")}`,
+			], account.sales_summary || [], (item) => [
+				item.product,
+				`${item.sales_quantity_tons} MT`,
+				`${item.sales_amount_cny} CNY`,
+				`${item.fulfilled_quantity_tons} MT`,
+				`${item.fulfilled_amount_cny} CNY`,
+				`${item.delivered_quantity_tons} MT`,
+				`${item.delivered_amount_cny} CNY`,
+			], "waybill-list-table");
 			const orders=account["orders"]
 			const sales=account["sales"]
 			appendAssetTable(payableList, [

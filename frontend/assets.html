@@ -186,6 +186,28 @@
         gap: 16px;
         margin-bottom: 16px;
       }
+      .account-emphasis {
+        display: block;
+        margin: 0 0 10px;
+        color: #68758a;
+        font-size: 18px;
+        font-weight: 700;
+      }
+      .account-emphasis-value {
+        display: block;
+        margin: 0 0 10px;
+        color: #233047;
+        font-size: 18px;
+        font-weight: 700;
+      }
+      .account-secondary-total {
+        margin: 0 0 16px;
+        color: #68758a;
+      }
+      .account-secondary-total strong {
+        margin-left: 6px;
+        color: #233047;
+      }
       .payable,
       .receiveable {
         min-width: 0;
@@ -251,18 +273,6 @@
         margin: 0 0 10px;
         color: #68758a;
         font-size: 14px;
-      }
-	  a.account-emphasis {
-         margin: 0 0 10px;
-        color: #68758a;
-        font-size: 18px;
-		font-weight: 700;
-      }
-	  a.account-emphasis-value {
-        margin: 0 0 10px;
-        color: #233047;
-        font-size: 18px;
-        font-weight: 700;
       }
       .market-value {
         margin: 0;
@@ -594,14 +604,26 @@
         </div>
         <div class="accounts-content">
           <section class="payable">
-            <a class="account-emphasis" data-i18n="accounts.payable"></a>
-			<a class="account-emphasis-value" id="accounts-payable"></a>
-        <div id="payable-list"></div>
+            <strong class="account-emphasis" data-i18n="accounts.payable"></strong>
+            <strong class="account-emphasis-value" id="accounts-payable"></strong>
+            <p class="account-secondary-total">
+              <span data-i18n="accounts.paid"></span>
+              <strong id="accounts-paid"></strong>
+            </p>
+            <h3 data-i18n="accounts.inventory_summary_title"></h3>
+            <div id="payable-inventory-summary"></div>
+            <div id="payable-list"></div>
           </section>
           <section class="receiveable" aria-live="polite">
-            <a class="account-emphasis" data-i18n="accounts.receiveable"></a>
-			<a class="account-emphasis-value" id="accounts-receiveable"></a>
-        <div id="receiveable-list" aria-live="polite"></div>
+            <strong class="account-emphasis" data-i18n="accounts.receiveable"></strong>
+            <strong class="account-emphasis-value" id="accounts-receiveable"></strong>
+            <p class="account-secondary-total">
+              <span data-i18n="accounts.received"></span>
+              <strong id="accounts-received"></strong>
+            </p>
+            <h3 data-i18n="accounts.sales_summary_title"></h3>
+            <div id="receiveable-sales-summary"></div>
+            <div id="receiveable-list" aria-live="polite"></div>
           </section>
         </div>
       </div>

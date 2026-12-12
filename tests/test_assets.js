@@ -58,7 +58,24 @@ test("assets page renders every user order and waybill", async () => {
 			async api(url) {
 				requests.push(url);
 				if (url === "/api/sales") return { sales: [] };
-				if (url === "/api/accounts") return { accounts: [] };
+				if (url === "/api/accounts") return { accounts: [{
+					payable_amount: "1,500.00", payable_currency: "CNY",
+					paid_amount: "600.00", receivable_amount: "1,260.00",
+					received_amount: "240.00", receiveable_currency: "CNY",
+					orders: [], sales: [],
+					inventory_summary: [{
+						product: "棉花", order_quantity_tons: "11.000",
+						order_amount_cny: "2,100.00", waybill_quantity_tons: "6.000",
+						waybill_amount_cny: "420.00", warehouse_quantity_tons: "4.000",
+						warehouse_amount_cny: "280.00",
+					}],
+					sales_summary: [{
+						product: "棉花", sales_quantity_tons: "10.000",
+						sales_amount_cny: "700.00", fulfilled_quantity_tons: "6.000",
+						fulfilled_amount_cny: "420.00", delivered_quantity_tons: "3.000",
+						delivered_amount_cny: "210.00",
+					}],
+				}] };
 				if (url === "/api/mail") return { emails: [{
 					id: 42, sender: "Sender <sender@example.com>", subject: "<unsafe>",
 					sent_at: "2026-12-01", attachment_count: 2,
@@ -187,6 +204,20 @@ test("assets page renders every user order and waybill", async () => {
 	assert.equal(ordersTable.children[0].children[0].children[6].textContent, "order.package_unit");
 	assert.equal(ordersTable.children[1].children[0].children[6].textContent, "BALES");
 	assert.equal(ordersTable.children[1].children[1].children[6].textContent, "CARTONS");
+	assert.equal(elements.get("accounts-payable").textContent, " 1,500.00 CNY");
+	assert.equal(elements.get("accounts-paid").textContent, " 600.00 CNY");
+	assert.equal(elements.get("accounts-receiveable").textContent, " 1,260.00 CNY");
+	assert.equal(elements.get("accounts-received").textContent, " 240.00 CNY");
+	const inventorySummary = elements.get("payable-inventory-summary").children[0].children[0];
+	const inventoryRow = inventorySummary.children[1].children[0];
+	assert.equal(inventoryRow.children[0].textContent, "棉花");
+	assert.equal(inventoryRow.children[3].textContent, "6.000 MT");
+	assert.equal(inventoryRow.children[6].textContent, "280.00 CNY");
+	const salesSummary = elements.get("receiveable-sales-summary").children[0].children[0];
+	const salesRow = salesSummary.children[1].children[0];
+	assert.equal(salesRow.children[3].textContent, "6.000 MT");
+	assert.equal(salesRow.children[5].textContent, "3.000 MT");
+	assert.equal(salesRow.children[6].textContent, "210.00 CNY");
 	assert.equal(ordersTable.children[0].children[0].children[8].textContent, "order.progress");
 	assert.match(ordersTable.children[1].children[0].children[8].textContent, /order\.progress_warehouse: 30%/);
 	assert.equal(ordersTable.children[1].children[0].children[9].children[0].href, "order_detail.html?id=2");
