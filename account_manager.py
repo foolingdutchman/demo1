@@ -36,6 +36,8 @@ def list_accounts(user_id):
     cny_rate = db_manager.get_recent_marketing_price("usd_cny")["price"] if db_manager.get_recent_marketing_price("usd_cny") else None
     orders = db_manager.list_orders(user_id)
     sales = sale_manager.list_sales(user_id)
+    receipts = db_manager.list_receipts(user_id)
+    payments = db_manager.list_payments(user_id)
     payable_amount=0
     receivable_amount=0
     for order in orders:
@@ -50,6 +52,8 @@ def list_accounts(user_id):
         "receivable_amount": f"{receivable_amount:,.2f}",
         "orders": orders,
         "sales": sales,
+        "receipts": receipts,
+        "payments": payments,
         "receiveable_currency": receiveable_currency,
         "payable_currency": payable_currency
     }]

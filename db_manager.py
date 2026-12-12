@@ -1,4 +1,5 @@
 from contextlib import closing
+from decimal import Decimal, InvalidOperation
 from email import policy
 from email.parser import HeaderParser
 from pathlib import Path
@@ -270,6 +271,17 @@ def initialize_goods_transfers(connection):
             UNIQUE(order_id, BL_NUMBER, container_number)
         )"""
     )
+    transfer_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(goods_transfers)")
+    }
+    for column, definition in {
+        "approved": "INTEGER NOT NULL DEFAULT 0",
+        "approved_at": "TEXT",
+    }.items():
+        if column not in transfer_columns:
+            connection.execute(
+                f"ALTER TABLE goods_transfers ADD COLUMN {column} {definition}"
+            )
 
 
 def initialize_sale_invoices(connection):
@@ -478,7 +490,7 @@ def initialize_sales(connection):
     connection.execute(
         """CREATE TABLE IF NOT EXISTS sales (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            order_id INTEGER NOT NULL REFERENCES orders(id),
+            order_id INTEGER REFERENCES orders(id),
             user_id INTEGER NOT NULL REFERENCES users(id),
             buyer_id INTEGER NOT NULL REFERENCES suppliers(id),
             seller_name TEXT NOT NULL,
@@ -516,6 +528,19 @@ def initialize_sales(connection):
             PRIMARY KEY (sale_id, BL_NUMBER)
         )"""
     )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS sale_orders (
+            sale_id INTEGER NOT NULL REFERENCES sales(id),
+            order_id INTEGER NOT NULL REFERENCES orders(id),
+            PRIMARY KEY (sale_id, order_id)
+        )"""
+    )
+    if "order_id" in sales_columns:
+        connection.execute(
+            """INSERT OR IGNORE INTO sale_orders (sale_id, order_id)
+               SELECT id, order_id FROM sales
+               WHERE order_id IS NOT NULL AND order_id != 0"""
+        )
 
 
 def initialize_suppliers(connection):
@@ -1704,8 +1729,31 @@ def order_progress_data(user_id, order_id):
             (order_id, user_id),
         ).fetchall()
         sales = connection.execute(
-            "SELECT quantity, COALESCE(quantity_unit, price_unit) FROM sales WHERE order_id = ? AND user_id = ?",
-            (order_id, user_id),
+            """SELECT sw.quantity, sw.quantity_unit
+               FROM sale_waybills sw
+               JOIN waybills w ON w.BL_NUMBER = sw.BL_NUMBER
+               JOIN sales s ON s.id = sw.sale_id
+               WHERE w.order_id = ? AND s.user_id = ?
+               UNION ALL
+               SELECT s.quantity, COALESCE(s.quantity_unit, s.price_unit)
+               FROM sales s
+               WHERE s.user_id = ?
+                 AND (
+                     EXISTS (
+                         SELECT 1 FROM sale_orders so
+                         WHERE so.sale_id = s.id AND so.order_id = ?
+                     )
+                     OR (
+                         s.order_id = ?
+                         AND NOT EXISTS (
+                             SELECT 1 FROM sale_orders so2 WHERE so2.sale_id = s.id
+                         )
+                     )
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM sale_waybills allocated WHERE allocated.sale_id = s.id
+                 )""",
+            (order_id, user_id, user_id, order_id, order_id),
         ).fetchall()
         transfers = connection.execute(
             "SELECT net_weight_kg FROM goods_transfers WHERE order_id = ? AND user_id = ?",
@@ -1884,7 +1932,7 @@ def list_goods_transfers(user_id, order_id):
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
             """SELECT g.id, g.document_id, g.sale_id, g.BL_NUMBER, g.net_weight_kg,
-                      d.filename, d.created_at, s.buyer_name
+                      d.filename, d.created_at, s.buyer_name, g.approved, g.approved_at
                FROM goods_transfers g
                JOIN order_related_documents d ON d.id = g.document_id
                JOIN sales s ON s.id = g.sale_id
@@ -1909,9 +1957,19 @@ def list_sale_invoices(user_id, order_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection:
         connection.row_factory = sqlite3.Row
         rows = connection.execute(
-            """SELECT id, sale_id, buyer_name, BL_NUMBER, invoice_no,
-                      payable_weight_kg, payable_amount, currency, created_at
-               FROM sale_invoices WHERE user_id = ? AND order_id = ? ORDER BY id DESC""",
+            """SELECT i.id, i.sale_id, i.buyer_name, i.BL_NUMBER, i.invoice_no,
+                      i.payable_weight_kg, i.payable_amount, i.currency, i.created_at,
+                      EXISTS (
+                          SELECT 1
+                          FROM sale_invoice_containers c
+                          JOIN goods_transfer_containers gc ON
+                              gc.order_id = c.order_id AND gc.BL_NUMBER = c.BL_NUMBER
+                              AND gc.container_number = c.container_number
+                          JOIN goods_transfers g ON g.id = gc.transfer_id
+                          WHERE c.invoice_id = i.id AND g.approved = 1
+                      ) AS approved
+               FROM sale_invoices i
+               WHERE i.user_id = ? AND i.order_id = ? ORDER BY i.id DESC""",
             (user_id, order_id),
         ).fetchall()
         containers = connection.execute(
@@ -1940,7 +1998,18 @@ def delete_sale_invoice(user_id, order_id, invoice_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         exists = connection.execute(
-            "SELECT 1 FROM sale_invoices WHERE id = ? AND order_id = ? AND user_id = ?",
+            """SELECT 1 FROM sale_invoices i
+               WHERE i.id = ? AND i.order_id = ? AND i.user_id = ?
+                 AND NOT EXISTS (
+                     SELECT 1
+                     FROM goods_transfers g
+                     JOIN goods_transfer_containers gc ON gc.transfer_id = g.id
+                     JOIN sale_invoice_containers ic ON
+                         ic.container_number = gc.container_number
+                         AND ic.order_id = gc.order_id
+                         AND ic.BL_NUMBER = gc.BL_NUMBER
+                     WHERE g.approved = 1 AND ic.invoice_id = i.id
+                 )""",
             (invoice_id, order_id, user_id),
         ).fetchone()
         if not exists:
@@ -1964,7 +2033,8 @@ def delete_goods_transfers(connection, user_id, order_id, sale_id=None, document
         conditions.append("document_id = ?")
         params.append(document_id)
     rows = connection.execute(
-        f"SELECT id, document_id FROM goods_transfers WHERE {' AND '.join(conditions)}",
+        f"""SELECT id, document_id FROM goods_transfers
+            WHERE {' AND '.join(conditions)} AND approved = 0""",
         params,
     ).fetchall()
     for transfer_id, related_id in rows:
@@ -1984,6 +2054,12 @@ def delete_goods_transfers(connection, user_id, order_id, sale_id=None, document
 def delete_order_related_document(user_id, order_id, document_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
+        if connection.execute(
+            """SELECT 1 FROM goods_transfers
+               WHERE document_id = ? AND order_id = ? AND user_id = ? AND approved = 1""",
+            (document_id, order_id, user_id),
+        ).fetchone():
+            return 0
         if delete_goods_transfers(connection, user_id, order_id, document_id=document_id):
             return 1
         connection.execute(
@@ -2249,14 +2325,34 @@ def delete_order(user_id, order_id):
             connection.execute(
                 "DELETE FROM sale_invoices WHERE order_id = ? AND user_id = ?", (order_id, user_id))
             connection.execute(
-                """DELETE FROM sale_waybills WHERE sale_id IN (
-                       SELECT id FROM sales WHERE order_id = ? AND user_id = ?
+                """DELETE FROM sale_waybills
+                   WHERE BL_NUMBER IN (
+                       SELECT BL_NUMBER FROM waybills WHERE order_id = ?
                    )""",
-                (order_id, user_id),
+                (order_id,),
             )
             connection.execute(
-                "DELETE FROM sales WHERE order_id = ? AND user_id = ?",
-                (order_id, user_id),
+                "DELETE FROM sale_orders WHERE order_id = ?",
+                (order_id,),
+            )
+            surviving = connection.execute(
+                """SELECT so.sale_id, MIN(so.order_id)
+                   FROM sale_orders so JOIN sales s ON s.id = so.sale_id
+                   WHERE s.user_id = ? GROUP BY so.sale_id""",
+                (user_id,),
+            ).fetchall()
+            for sale_id, anchor_order_id in surviving:
+                connection.execute(
+                    "UPDATE sales SET order_id = ? WHERE id = ?",
+                    (anchor_order_id, sale_id),
+                )
+            connection.execute(
+                """DELETE FROM sales WHERE user_id = ?
+                   AND order_id = ?
+                   AND NOT EXISTS (
+                       SELECT 1 FROM sale_orders so WHERE so.sale_id = sales.id
+                   )""",
+                (user_id, order_id),
             )
             connection.execute(
                 """DELETE FROM waybill_documents WHERE BL_NUMBER IN (
@@ -2441,17 +2537,37 @@ def initialize_receipts(connection):
             source_filename TEXT NOT NULL,
             amount REAL NOT NULL,
             currency TEXT NOT NULL,
+            payer TEXT NOT NULL,
+            payee TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (source_upload_id) REFERENCES uploads(id) ON DELETE CASCADE,
-            payer TEXT NOT NULL,
-            payee TEXT NOT NULL    
+            FOREIGN KEY (source_upload_id) REFERENCES uploads(id) ON DELETE CASCADE
         )
         """
     )
-    
-def create_receipt(connection, user_id, receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id):
+    receipt_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(receipts)")
+    }
+    if "sale_id" not in receipt_columns:
+        connection.execute("ALTER TABLE receipts ADD COLUMN sale_id INTEGER")
     connection.execute(
+        """CREATE TABLE IF NOT EXISTS sale_receipt_uploads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sale_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            source_upload_id INTEGER NOT NULL,
+            source_filename TEXT NOT NULL,
+            analysis_status TEXT NOT NULL DEFAULT 'pending',
+            analysis_json TEXT,
+            recognized_text TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+    
+def create_receipt( user_id, receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id):
+    
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
         """
         INSERT INTO receipts (
             receipt_date,
@@ -2467,8 +2583,9 @@ def create_receipt(connection, user_id, receipt_date, source_upload_id, source_f
         """,
         (receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id, user_id)
     )
-def update_receipt(connection, user_id, receipt_id, receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id):
-    connection.execute(
+def update_receipt( user_id, receipt_id, receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
         """
         UPDATE receipts
         SET
@@ -2487,24 +2604,207 @@ def update_receipt(connection, user_id, receipt_id, receipt_date, source_upload_
         (user_id, receipt_date, source_upload_id, source_filename, amount, currency, payer, payee, order_id, receipt_id)
     )    
 
-def delete_receipt(connection, user_id, receipt_id):
-    connection.execute(
-        "DELETE FROM receipts WHERE id = ? AND user_id = ?",
-        (receipt_id, user_id)
-    )
-def get_receipt(connection, user_id, receipt_id):
-    cursor = connection.execute(
-        "SELECT * FROM receipts WHERE id = ? AND user_id = ?",
-        (receipt_id, user_id)
-    )
-    return cursor.fetchone()
+def delete_receipt( user_id, receipt_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
+            "DELETE FROM receipts WHERE id = ? AND user_id = ?",
+            (receipt_id, user_id)
+        )
+def get_receipt( user_id, receipt_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        cursor = connection.execute(
+            "SELECT * FROM receipts WHERE id = ? AND user_id = ?",
+            (receipt_id, user_id)
+        )
+        return cursor.fetchone()
 
-def list_receipts(connection, user_id):
-    cursor = connection.execute(
-        "SELECT * FROM receipts WHERE user_id = ?",
-        (user_id,)
-    )
-    return cursor.fetchall()
+def list_receipts( user_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        cursor = connection.execute(
+            "SELECT * FROM receipts WHERE user_id = ?",
+            (user_id,)
+        )
+        return cursor.fetchall()
+
+
+def create_sale_receipt(
+    user_id, sale_id, filename, content_type, content, receipt
+):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        sale = connection.execute(
+            """SELECT s.user_id, COALESCE(MIN(so.order_id), s.order_id, 0) AS order_id
+               FROM sales s LEFT JOIN sale_orders so ON so.sale_id = s.id
+               WHERE s.id = ? AND s.user_id = ?
+               GROUP BY s.id""",
+            (sale_id, user_id),
+        ).fetchone()
+        if sale is None:
+            return None
+        cursor = connection.execute(
+            """INSERT INTO uploads (user_id, filename, content_type, size_bytes, content)
+               VALUES (?, ?, ?, ?, ?)""",
+            (user_id, filename, content_type, len(content), sqlite3.Binary(content)),
+        )
+        upload_id = cursor.lastrowid
+        cursor = connection.execute(
+            """INSERT INTO receipts
+               (user_id, order_id, sale_id, receipt_date, source_upload_id,
+                source_filename, amount, currency, payer, payee)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                user_id, sale[1], sale_id, receipt["receipt_date"], upload_id,
+                filename, receipt["amount"], receipt["currency"],
+                receipt["payer"], receipt["payee"],
+            ),
+        )
+        return {
+            "id": cursor.lastrowid,
+            "sale_id": sale_id,
+            "source_upload_id": upload_id,
+            "source_filename": filename,
+            **receipt,
+        }
+
+
+def create_sale_receipt_upload(user_id, sale_id, filename, content_type, content):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if not connection.execute(
+            "SELECT 1 FROM sales WHERE id = ? AND user_id = ?",
+            (sale_id, user_id),
+        ).fetchone():
+            return None
+        cursor = connection.execute(
+            """INSERT INTO uploads (user_id, filename, content_type, size_bytes, content)
+               VALUES (?, ?, ?, ?, ?)""",
+            (user_id, filename, content_type, len(content), sqlite3.Binary(content)),
+        )
+        upload_id = cursor.lastrowid
+        cursor = connection.execute(
+            """INSERT INTO sale_receipt_uploads
+               (sale_id, user_id, source_upload_id, source_filename)
+               VALUES (?, ?, ?, ?)""",
+            (sale_id, user_id, upload_id, filename),
+        )
+        return {
+            "id": cursor.lastrowid,
+            "sale_id": sale_id,
+            "source_upload_id": upload_id,
+            "source_filename": filename,
+            "analysis_status": "pending",
+            "analysis": None,
+            "recognized_text": None,
+        }
+
+
+def get_sale_receipt_upload(upload_id, user_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(
+            """SELECT r.*, u.content
+               FROM sale_receipt_uploads r
+               JOIN uploads u ON u.id = r.source_upload_id
+               WHERE r.id = ? AND r.user_id = ?""",
+            (upload_id, user_id),
+        ).fetchone()
+
+
+def complete_sale_receipt_analysis(upload_id, user_id, analysis):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        cursor = connection.execute(
+            """UPDATE sale_receipt_uploads
+               SET analysis_status = 'complete', analysis_json = ?, recognized_text = ?
+               WHERE id = ? AND user_id = ? AND analysis_status = 'pending'""",
+            (
+                json.dumps(analysis, ensure_ascii=False, allow_nan=False),
+                analysis.get("recognized_text"),
+                upload_id,
+                user_id,
+            ),
+        )
+        return cursor.rowcount
+
+
+def fail_sale_receipt_analysis(upload_id, user_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
+            """UPDATE sale_receipt_uploads SET analysis_status = 'failed'
+               WHERE id = ? AND user_id = ? AND analysis_status = 'pending'""",
+            (upload_id, user_id),
+        )
+
+
+def confirm_sale_receipt(user_id, sale_id, upload_id, receipt):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        upload = connection.execute(
+            """SELECT source_upload_id, source_filename, analysis_status
+               FROM sale_receipt_uploads
+               WHERE id = ? AND sale_id = ? AND user_id = ?""",
+            (upload_id, sale_id, user_id),
+        ).fetchone()
+        if upload is None or upload[2] != "complete":
+            return None
+        sale_order = connection.execute(
+            """SELECT COALESCE(MIN(so.order_id), s.order_id, 0)
+               FROM sales s LEFT JOIN sale_orders so ON so.sale_id = s.id
+               WHERE s.id = ? AND s.user_id = ? GROUP BY s.id""",
+            (sale_id, user_id),
+        ).fetchone()
+        if sale_order is None:
+            return None
+        cursor = connection.execute(
+            """INSERT INTO receipts
+               (user_id, order_id, sale_id, receipt_date, source_upload_id,
+                source_filename, amount, currency, payer, payee)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                user_id, sale_order[0], sale_id, receipt["receipt_date"],
+                upload[0], upload[1], receipt["amount"], receipt["currency"],
+                receipt["payer"], receipt["payee"],
+            ),
+        )
+        connection.execute(
+            "UPDATE sale_receipt_uploads SET analysis_status = 'saved' WHERE id = ?",
+            (upload_id,),
+        )
+        return cursor.lastrowid
+
+
+def list_sale_receipts(user_id, sale_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        sale = connection.execute(
+            "SELECT 1 FROM sales WHERE id = ? AND user_id = ?",
+            (sale_id, user_id),
+        ).fetchone()
+        if sale is None:
+            return None
+        rows = connection.execute(
+            """SELECT id, sale_id, receipt_date, source_upload_id, source_filename,
+                      amount, currency, payer, payee, created_at
+               FROM receipts WHERE sale_id = ? AND user_id = ?
+               ORDER BY id DESC""",
+            (sale_id, user_id),
+        ).fetchall()
+        uploads = connection.execute(
+            """SELECT id, sale_id, source_upload_id, source_filename,
+                      analysis_status, analysis_json, recognized_text, created_at
+               FROM sale_receipt_uploads
+               WHERE sale_id = ? AND user_id = ? ORDER BY id DESC""",
+            (sale_id, user_id),
+        ).fetchall()
+        return {
+            "receipts": [dict(row) for row in rows],
+            "uploads": [
+                {
+                    **dict(row),
+                    "analysis": json.loads(row["analysis_json"])
+                    if row["analysis_json"] else None,
+                }
+                for row in uploads
+            ],
+        }
     
 def initialize_payments(connection):
     connection.execute(
@@ -2518,13 +2818,184 @@ def initialize_payments(connection):
             source_filename TEXT NOT NULL,
             amount REAL NOT NULL,
             currency TEXT NOT NULL,
+            exchange_rate REAL,
+            payee TEXT NOT NULL,
+            payer TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-           payee TEXT NOT NULL,
-           payer TEXT NOT NULL,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP           
         )
         """
     )
+    payment_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(payments)")
+    }
+    if "exchange_rate" not in payment_columns:
+        connection.execute("ALTER TABLE payments ADD COLUMN exchange_rate REAL")
+    if "order_id" not in payment_columns:
+        connection.execute("ALTER TABLE payments ADD COLUMN order_id INTEGER")
+    connection.execute(
+        """UPDATE payments SET exchange_rate = 1
+           WHERE order_id IS NOT NULL AND currency = 'USD'
+             AND exchange_rate IS NULL"""
+    )
+    order_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(orders)")
+    }
+    pending_cny_rates = []
+    if "pricing_inputs" in order_columns:
+        pending_cny_rates = connection.execute(
+            """SELECT payments.id, orders.pricing_inputs
+               FROM payments JOIN orders ON orders.id = payments.order_id
+               WHERE payments.currency = 'CNY'
+                 AND payments.exchange_rate IS NULL"""
+        ).fetchall()
+    for payment_id, pricing_inputs in pending_cny_rates:
+        try:
+            rate = Decimal(str(json.loads(pricing_inputs).get("fx_cny_per_usd", "")))
+        except (InvalidOperation, json.JSONDecodeError, AttributeError, TypeError):
+            continue
+        if rate.is_finite() and rate > 0:
+            connection.execute(
+                "UPDATE payments SET exchange_rate = ? WHERE id = ?",
+                (format(rate, "f"), payment_id),
+            )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS order_payment_uploads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            order_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            source_upload_id INTEGER NOT NULL,
+            source_filename TEXT NOT NULL,
+            analysis_status TEXT NOT NULL DEFAULT 'pending',
+            analysis_json TEXT,
+            recognized_text TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )"""
+    )
+
+
+def create_order_payment_upload(user_id, order_id, filename, content_type, content):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if not connection.execute(
+            "SELECT 1 FROM orders WHERE id = ? AND user_id = ?",
+            (order_id, user_id),
+        ).fetchone():
+            return None
+        upload_id = connection.execute(
+            """INSERT INTO uploads (user_id, filename, content_type, size_bytes, content)
+               VALUES (?, ?, ?, ?, ?)""",
+            (user_id, filename, content_type, len(content), sqlite3.Binary(content)),
+        ).lastrowid
+        upload_record_id = connection.execute(
+            """INSERT INTO order_payment_uploads
+               (order_id, user_id, source_upload_id, source_filename)
+               VALUES (?, ?, ?, ?)""",
+            (order_id, user_id, upload_id, filename),
+        ).lastrowid
+        return {
+            "id": upload_record_id, "order_id": order_id,
+            "source_upload_id": upload_id, "source_filename": filename,
+            "analysis_status": "pending", "analysis": None,
+            "recognized_text": None,
+        }
+
+
+def get_order_payment_upload(upload_id, user_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(
+            """SELECT p.*, u.content
+               FROM order_payment_uploads p
+               JOIN uploads u ON u.id = p.source_upload_id
+               WHERE p.id = ? AND p.user_id = ?""",
+            (upload_id, user_id),
+        ).fetchone()
+
+
+def complete_order_payment_analysis(upload_id, user_id, analysis):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        return connection.execute(
+            """UPDATE order_payment_uploads
+               SET analysis_status = 'complete', analysis_json = ?, recognized_text = ?
+               WHERE id = ? AND user_id = ? AND analysis_status = 'pending'""",
+            (
+                json.dumps(analysis, ensure_ascii=False, allow_nan=False),
+                analysis.get("recognized_text"), upload_id, user_id,
+            ),
+        ).rowcount
+
+
+def fail_order_payment_analysis(upload_id, user_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute(
+            """UPDATE order_payment_uploads SET analysis_status = 'failed'
+               WHERE id = ? AND user_id = ? AND analysis_status = 'pending'""",
+            (upload_id, user_id),
+        )
+
+
+def confirm_order_payment(user_id, order_id, upload_id, payment):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        upload = connection.execute(
+            """SELECT source_upload_id, source_filename, analysis_status
+               FROM order_payment_uploads
+               WHERE id = ? AND order_id = ? AND user_id = ?""",
+            (upload_id, order_id, user_id),
+        ).fetchone()
+        if upload is None or upload[2] != "complete":
+            return None
+        cursor = connection.execute(
+            """INSERT INTO payments
+               (user_id, order_id, sale_id, payment_date, source_upload_id,
+                source_filename, amount, currency, exchange_rate, payee, payer)
+               VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                user_id, order_id, payment["receipt_date"],
+                upload[0], upload[1], payment["amount"],
+                payment["currency"], payment["exchange_rate"],
+                payment["payee"], payment["payer"],
+            ),
+        )
+        connection.execute(
+            "UPDATE order_payment_uploads SET analysis_status = 'saved' WHERE id = ?",
+            (upload_id,),
+        )
+        return cursor.lastrowid
+
+
+def list_order_payments(user_id, order_id):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        if not connection.execute(
+            "SELECT 1 FROM orders WHERE id = ? AND user_id = ?",
+            (order_id, user_id),
+        ).fetchone():
+            return None
+        payments = connection.execute(
+            """SELECT id, order_id, payment_date, source_upload_id, source_filename,
+                      amount, currency, exchange_rate, payer, payee, created_at
+               FROM payments WHERE order_id = ? AND user_id = ? ORDER BY id DESC""",
+            (order_id, user_id),
+        ).fetchall()
+        uploads = connection.execute(
+            """SELECT id, order_id, source_upload_id, source_filename,
+                      analysis_status, analysis_json, recognized_text, created_at
+               FROM order_payment_uploads
+               WHERE order_id = ? AND user_id = ? ORDER BY id DESC""",
+            (order_id, user_id),
+        ).fetchall()
+        return {
+            "payments": [dict(row) for row in payments],
+            "uploads": [
+                {
+                    **dict(row),
+                    "analysis": json.loads(row["analysis_json"])
+                    if row["analysis_json"] else None,
+                }
+                for row in uploads
+            ],
+        }
 def create_payment(user_id, sale_id, payment_date, source_upload_id, source_filename, amount, currency, payee, payer):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute(

@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>销售单详情</title>
+	<style>
+		* { box-sizing: border-box; }
+		[hidden] { display: none !important; }
+		body { margin: 0; color: #233047; background: linear-gradient(145deg, #edf5f3, #f8f5ed); font-family: "Microsoft YaHei", sans-serif; }
+		header { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 22px 8%; background: #fff; }
+		.brand, a { color: #087f70; }
+		.brand { font-size: 20px; font-weight: 700; text-decoration: none; }
+		.account, .language-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+		button, .button { min-height: 38px; padding: 8px 14px; color: #fff; background: #087f70; border: 0; border-radius: 7px; font: inherit; cursor: pointer; text-decoration: none; }
+		button:disabled { opacity: .6; cursor: default; }
+		.language-switch button { color: #087f70; background: #f1f5f4; border: 1px solid #dfe8e5; }
+		.delete { color: #a33b31; background: #fff0ed; }
+		main { width: min(1100px, 100%); margin: 4vh auto; padding: 0 24px; }
+		.card { padding: 28px; background: #fff; border-radius: 16px; box-shadow: 0 12px 35px #24344a12; }
+		h2 { margin-top: 28px; font-size: 20px; }
+		.details { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+		.detail, .order-card { padding: 14px; background: #f7faf9; border: 1px solid #dfe8e5; border-radius: 8px; }
+		.detail span { display: block; color: #68758a; font-size: 13px; }
+		.detail strong { display: block; margin-top: 5px; overflow-wrap: anywhere; }
+		.order-list { display: grid; gap: 14px; }
+		.order-card p { margin: 5px 0; }
+		.table-wrap { max-width: 100%; overflow-x: auto; }
+		table { width: max-content; min-width: 100%; border-collapse: collapse; }
+		th, td { padding: 8px; border: 1px solid #dfe8e5; text-align: left; vertical-align: top; white-space: nowrap; }
+		th { background: #f7faf9; color: #46546a; font-size: 13px; }
+		.warehouse-receipt { margin-top: 18px; overflow-x: auto; }
+		.warehouse-receipt h3 { margin: 10px 0 8px; font-size: 16px; }
+		.warehouse-receipt-summary { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-bottom: 8px; color: #46546a; font-size: 13px; }
+		.warehouse-receipt table { width: max-content; min-width: 100%; border-collapse: collapse; }
+		.warehouse-receipt input[type="checkbox"] { width: auto; min-height: 0; }
+		.order-table { width: max-content; min-width: 100%; border-collapse: collapse; }
+		.order-table th, .order-table td { vertical-align: top; }
+		.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+		.sale-progress { display: flex; flex-wrap: wrap; gap: 22px; margin: 20px 0; }
+		.sale-progress-item { display: grid; justify-items: center; gap: 8px; }
+		.sale-progress-ring { display: grid; place-items: center; width: 112px; height: 112px; border-radius: 50%; }
+		.sale-progress-center { display: grid; place-items: center; width: 86px; height: 86px; background: #fff; border-radius: 50%; color: #233047; font-weight: 700; }
+		.sale-progress-caption { color: #46546a; font-size: 13px; text-align: center; line-height: 1.5; }
+		.notice { color: #9c2f25; }
+		footer { margin: 28px 0; color: #8792a4; text-align: center; }
+	</style>
+</head>
+<body data-page="sale-detail">
+	<header>
+		<a class="brand" href="assets.html" data-i18n="site.title"></a>
+		<div class="account">
+			<span id="username"></span>
+			<a href="assets.html" data-i18n="sale.all"></a>
+			<button id="logout-button" type="button" data-i18n="site.logout"></button>
+			<div class="language-switch" id="language-switch"></div>
+		</div>
+	</header>
+	<main>
+		<section class="card">
+			<h1 data-i18n="sale.detail_title"></h1>
+			<p class="notice" id="notice" role="alert"></p>
+			<div class="sale-progress" id="sale-detail-progress"></div>
+			<div class="details" id="sale-detail-fields"></div>
+			<div class="actions">
+				<a class="button" id="sale-detail-edit" data-i18n="sale.edit"></a>
+			</div>
+			<h2 data-i18n="sale.order_details"></h2>
+			<div class="order-list" id="sale-detail-orders"></div>
+			<h2 data-i18n="waybill.title"></h2>
+			<div id="sale-detail-waybills"></div>
+			<div class="actions">
+				<button id="sale-detail-receipt-upload" type="button" data-i18n="receipt.upload"></button>
+				<input id="sale-detail-receipt-file" type="file" accept=".pdf,image/*" hidden>
+			</div>
+			<h2 data-i18n="receipt.records"></h2>
+			<div class="table-wrap" id="sale-detail-receipts"></div>
+			<h2 data-i18n="transfer.records"></h2>
+			<div class="table-wrap" id="sale-detail-transfers"></div>
+			<h2 data-i18n="sale_invoice.records"></h2>
+			<div class="table-wrap" id="sale-detail-invoices"></div>
+			<h2 data-i18n="sale.related_documents"></h2>
+			<div class="table-wrap" id="sale-detail-documents"></div>
+		</section>
+		<footer data-i18n="site.footer"></footer>
+	</main>
+	<script src="api-config.js"></script>
+	<script src="client.js"></script>
+	<script src="sale_detail.js?v=20261212-order-style"></script>
+	<script src="app.js"></script>
+</body>
+</html>

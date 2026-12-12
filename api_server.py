@@ -33,6 +33,7 @@ import quotation_manager
 import products_pricing
 import sale_manager
 import sale_invoice
+import receipt_manager
 from docs_analysis.ai_analysis import TEXT_EXTENSIONS, decode_text_file
 from docs_analysis.excel_analysis import EXCEL_EXTENSIONS, ExcelAnalysisError, build_excel_analysis
 from i18n import SUPPORTED_LOCALES, get_locale, get_messages, translate
@@ -75,7 +76,39 @@ CORS_ORIGINS = {
 ANALYZING_RELATED_DOCUMENTS = set()
 ANALYZING_RELATED_DOCUMENTS_LOCK = threading.Lock()
 RELATED_DOCUMENT_ANALYSIS_SLOTS = threading.BoundedSemaphore(2)
+ANALYZING_RECEIPTS = set()
 DOCUMENT_BELONGING = {"payment", "receipt"}
+
+
+def analyze_sale_receipt_upload(user_id, upload_id):
+    try:
+        upload = db_manager.get_sale_receipt_upload(upload_id, user_id)
+        if upload is None:
+            return
+        analysis = receipt_manager.analyze_receipt(
+            upload["source_filename"], upload["content"]
+        )
+        db_manager.complete_sale_receipt_analysis(upload_id, user_id, analysis)
+    except Exception:
+        logging.exception("Could not analyze sale receipt upload %s", upload_id)
+        db_manager.fail_sale_receipt_analysis(upload_id, user_id)
+    finally:
+        with ANALYZING_RELATED_DOCUMENTS_LOCK:
+            ANALYZING_RECEIPTS.discard(upload_id)
+
+
+def analyze_order_payment_upload(user_id, upload_id):
+    try:
+        upload = db_manager.get_order_payment_upload(upload_id, user_id)
+        if upload is None:
+            return
+        analysis = receipt_manager.analyze_receipt(
+            upload["source_filename"], upload["content"]
+        )
+        db_manager.complete_order_payment_analysis(upload_id, user_id, analysis)
+    except Exception:
+        logging.exception("Could not analyze order payment upload %s", upload_id)
+        db_manager.fail_order_payment_analysis(upload_id, user_id)
 
 
 def analyze_related_document(user_id, order_id, document_id, locale):
@@ -633,6 +666,153 @@ class ApiHandler(BaseHTTPRequestHandler):
             logging.exception("Could not process sales for order %s", order_id)
             self._send_error_json(500, "database_error", self._t("sale.save_failed"))
 
+    def _sale_receipts_match(self, path):
+        match = re.fullmatch(
+            r"/api/sales/([1-9][0-9]{0,18})/receipts(?:/[1-9][0-9]{0,18})?", path
+        )
+        if match is None or int(match.group(1)) >= 2 ** 63:
+            return None
+        return int(match.group(1))
+
+    def _handle_sale_receipts(self, user_id, sale_id):
+        try:
+            if self.command == "GET":
+                receipts = db_manager.list_sale_receipts(user_id, sale_id)
+                if receipts is None:
+                    self._send_error_json(404, "sale_not_found", self._t("sale.not_found"))
+                else:
+                    self._send_json(receipts)
+                return
+            if self.command == "PATCH":
+                match = re.fullmatch(
+                    r"/api/sales/[1-9][0-9]{0,18}/receipts/([1-9][0-9]{0,18})",
+                    urlsplit(self.path).path,
+                )
+                fields = self._read_json()
+                if fields is None or match is None:
+                    return
+                required = {"receipt_date", "amount", "currency", "payer", "payee"}
+                if fields.keys() != required or not all(
+                    isinstance(value, str) for value in fields.values()
+                ):
+                    self._send_error_json(400, "invalid_receipt", self._t("receipt.invalid"))
+                    return
+                try:
+                    receipt = receipt_manager.validate_receipt_fields(fields)
+                except receipt_manager.ReceiptAnalysisError as error:
+                    self._send_error_json(422, "invalid_receipt", str(error))
+                    return
+                receipt_id = db_manager.confirm_sale_receipt(
+                    user_id, sale_id, int(match.group(1)), receipt
+                )
+                if receipt_id is None:
+                    self._send_error_json(404, "receipt_upload_not_found", self._t("receipt.not_found"))
+                else:
+                    self._send_json({"receipt": {"id": receipt_id, **receipt}})
+                return
+            uploaded = self._read_uploaded_file()
+            if uploaded is None:
+                return
+            filename, content_type, content = uploaded
+            extension = Path(filename).suffix.lower()
+            if extension not in PDF_EXTENSIONS | set(IMAGE_MIME_TYPES):
+                self._send_error_json(
+                    415, "invalid_receipt_type", self._t("receipt.file_type")
+                )
+                return
+            saved = db_manager.create_sale_receipt_upload(
+                user_id, sale_id, filename, content_type, content
+            )
+            if saved is None:
+                self._send_error_json(404, "sale_not_found", self._t("sale.not_found"))
+                return
+            with ANALYZING_RELATED_DOCUMENTS_LOCK:
+                ANALYZING_RECEIPTS.add(saved["id"])
+            threading.Thread(
+                target=analyze_sale_receipt_upload,
+                args=(user_id, saved["id"]),
+                daemon=True,
+            ).start()
+            self._send_json({"upload": saved}, 202)
+        except db_manager.DatabaseError:
+            logging.exception("Could not process receipts for sale %s", sale_id)
+            self._send_error_json(
+                500, "database_error", self._t("receipt.save_failed")
+            )
+
+    def _order_payments_match(self, path):
+        match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/payments(?:/[1-9][0-9]{0,18})?",
+            path,
+        )
+        if match is None or int(match.group(1)) >= 2 ** 63:
+            return None
+        return int(match.group(1))
+
+    def _handle_order_payments(self, user_id, order_id):
+        try:
+            if self.command == "GET":
+                payments = db_manager.list_order_payments(user_id, order_id)
+                if payments is None:
+                    self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+                else:
+                    self._send_json(payments)
+                return
+            if self.command == "PATCH":
+                match = re.fullmatch(
+                    r"/api/orders/[1-9][0-9]{0,18}/payments/([1-9][0-9]{0,18})",
+                    urlsplit(self.path).path,
+                )
+                fields = self._read_json()
+                if fields is None or match is None:
+                    return
+                try:
+                    orders = db_manager.list_orders(user_id, order_id)
+                    if not orders:
+                        self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+                        return
+                    exchange_rate = orders[0]["pricing_inputs"].get("fx_cny_per_usd")
+                    payment = receipt_manager.validate_receipt_fields(
+                        fields,
+                        default_exchange_rate=exchange_rate,
+                        include_exchange_rate=True,
+                    )
+                except (KeyError, receipt_manager.ReceiptAnalysisError):
+                    self._send_error_json(422, "invalid_payment", self._t("payment.invalid"))
+                    return
+                payment_id = db_manager.confirm_order_payment(
+                    user_id, order_id, int(match.group(1)), payment
+                )
+                if payment_id is None:
+                    self._send_error_json(404, "payment_upload_not_found", self._t("payment.not_found"))
+                else:
+                    self._send_json({"payment": {"id": payment_id, **payment}})
+                return
+            uploaded = self._read_uploaded_file()
+            if uploaded is None:
+                return
+            filename, content_type, content = uploaded
+            if Path(filename).suffix.lower() not in PDF_EXTENSIONS | set(IMAGE_MIME_TYPES):
+                self._send_error_json(415, "invalid_payment_type", self._t("payment.file_type"))
+                return
+            saved = db_manager.create_order_payment_upload(
+                user_id, order_id, filename, content_type, content
+            )
+            if saved is None:
+                self._send_error_json(404, "order_not_found", self._t("order.not_found"))
+                return
+            threading.Thread(
+                target=analyze_order_payment_upload,
+                args=(user_id, saved["id"]),
+                daemon=True,
+            ).start()
+            self._send_json({"upload": saved}, 202)
+        except db_manager.DatabaseError:
+            logging.exception("Could not process payments for order %s", order_id)
+            self._send_error_json(
+                500, "database_error", self._t("payment.save_failed")
+            )
+
     def _handle_generate_sale_contract(self, user_id, order_id, sale_id):
         try:
             sales = sale_manager.list_sales(user_id, order_id)
@@ -900,97 +1080,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         filename, content_type, content = document
         self._send_file(content, content_type, filename)
-        
-    def _handle_upload_account_related_document(self, user_id,order_or_sale_id, belonging):
-        if belonging not in DOCUMENT_BELONGING:
-            self._send_error_json(400, "invalid_belonging", self._t("order.document.invalid_belonging"))
-            return
-        if belonging == "order" and not db_manager.list_orders(user_id, order_or_sale_id):
-            self._send_error_json(404, "order_not_found", self._t("order.not_found"))
-            return
-        if belonging == "sale" and not db_manager.list_sales(user_id, order_or_sale_id):
-            self._send_error_json(404, "sale_not_found", self._t("sale.not_found"))
-            return
-        uploaded_files = self._read_uploaded_files()
-        if not uploaded_files:
-            return
-        for filename, _content_type, _content in uploaded_files:
-            extension = Path(filename).suffix.lower()
-            if (
-                extension not in PDF_EXTENSIONS
-                and extension not in IMAGE_MIME_TYPES
-                and extension not in EXCEL_EXTENSIONS
-            ):
-                self._send_error_json(
-                    415, "invalid_document_type", self._t("order.document.file_type")
-                )
-                return
-        try:
-            for filename, content_type, content in uploaded_files:
-                db_manager.create_account_related_document(
-                    user_id,
-                    order_or_sale_id,
-                    belonging,
-                    filename,
-                    content_type,
-                    content,
-                )
-        except db_manager.DatabaseError:
-            logging.exception("Could not save account related document for %s %s", belonging, order_or_sale_id)
-            self._send_error_json(
-                500, "database_error", self._t("request.database_write_error")
-            )
-            if belonging == "order":
-                db_manager.create_payment()
-            return
-    
-    def _handle_upload_account_related_document(self, user_id, order_or_sale_id, belonging):
-        if belonging not in DOCUMENT_BELONGING:
-            self._send_error_json(400, "invalid_belonging", self._t("request.invalid_belonging"))
-            return
-        uploaded_files = self._read_uploaded_files()
-        if not uploaded_files:
-            return
-        for filename, _content_type, _content in uploaded_files:
-            extension = Path(filename).suffix.lower()
-            if (
-                extension not in PDF_EXTENSIONS
-                and extension not in IMAGE_MIME_TYPES
-                and extension not in EXCEL_EXTENSIONS
-            ):
-                self._send_error_json(
-                    415, "invalid_document_type", self._t("order.document.file_type")
-                )
-                return
-        documents=[]
-        try:
-            for filename, content_type, content in uploaded_files:
-               documents.append(db_manager.create_account_related_document(
-                    user_id,
-                    order_or_sale_id,
-                    belonging,
-                    filename,
-                    content_type,
-                    content,
-                    None
-                ))
-        except db_manager.DatabaseError:
-            logging.exception("Could not save account related document for %s %s", belonging, order_or_sale_id)
-            self._send_error_json(
-                500, "database_error", self._t("request.database_write_error")
-            )           
-            return
-        try:
-            self._queue_pending_acocunt_document_analysis( user_id, order_or_sale_id, documents, self._locale())
-        except db_manager.DatabaseError:
-            logging.exception("Could not queue account document analysis for %s %s", belonging, order_or_sale_id)
-            self._send_error_json(
-                500, "database_error", self._t("request.database_write_error")
-            )
-            return
-        self._send_json({"documents": documents}, 201)
 
-    def _handle_upload_related_document(self, user_id, order_id ):
+    def _handle_upload_related_document(self, user_id, order_id):
         try:
             if not db_manager.list_orders(user_id, order_id):
                 self._send_error_json(404, "order_not_found", self._t("order.not_found"))
@@ -1045,33 +1136,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     def _analyze_related_document(
         self, user_id, order_id, document_id, locale
     ):
-        analyze_related_document(user_id, order_id, document_id, locale)
-        
-        
-    def _queue_pending_acocunt_document_analysis(
-        self, user_id, order_or_sale_id, documents, locale
-    ):
-        for document in documents:
-            if document.get("analysis_status") != "pending":
-                continue
-            document_id = document["id"]
-            with ANALYZING_RELATED_DOCUMENTS_LOCK:
-                if document_id in ANALYZING_RELATED_DOCUMENTS:
-                    continue
-                ANALYZING_RELATED_DOCUMENTS.add(document_id)
-            try:
-                threading.Thread(
-                    target=self._analyze_related_document,
-                    args=(user_id, order_or_sale_id, document_id, locale),
-                    daemon=True,
-                ).start()
-            except RuntimeError:
-                logging.exception("Could not start analysis for document %s", document_id)
-                with ANALYZING_RELATED_DOCUMENTS_LOCK:
-                    try:
-                        db_manager.fail_account_related_analysis(document_id, user_id, order_or_sale_id)
-                    finally:
-                        ANALYZING_RELATED_DOCUMENTS.discard(document_id)
+        analyze_related_document(user_id, order_id, document_id, locale)   
+               
     def _queue_pending_document_analysis(
         self, user_id, order_id, documents, locale
     ):
@@ -1253,6 +1319,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             messages = {
                 "Waybill, warehouse receipt or sale allocation not found": "transfer.invalid_sale",
                 "Container not found or already transferred": "transfer.already_outbound",
+                "Container must be invoiced before transfer": "transfer.invoice_required_error",
                 "Part of this receipt was already transferred": "transfer.partial_outbound",
                 "Warehouse receipt has no containers": "transfer.invalid_receipt",
                 "Invalid warehouse receipt": "transfer.invalid_receipt",
@@ -1275,6 +1342,30 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_error_json(500, "transfer_save_failed", self._t("transfer.failed"))
             return
         self._send_json({"document_id": document_id}, 201)
+
+    def _handle_approve_goods_transfer(self, user_id, order_id, transfer_id, commit=False):
+        try:
+            result = goods_transfer.approve_transfer(
+                user_id, order_id, transfer_id, commit=commit
+            )
+            if result is None:
+                self._send_error_json(404, "transfer_not_found", self._t("transfer.not_found"))
+                return
+            self._send_json({"approval": result})
+        except goods_transfer.TransferApprovalError as error:
+            self._send_error_json(
+                400,
+                "transfer_approval_insufficient",
+                self._t(
+                    "transfer.approval_insufficient",
+                    error=str(error),
+                ),
+            )
+        except (ValueError, ArithmeticError, db_manager.DatabaseError):
+            logging.exception("Could not approve goods transfer %s", transfer_id)
+            self._send_error_json(
+                500, "transfer_approval_failed", self._t("transfer.approval_failed")
+            )
 
     def _handle_create_sale_invoice(self, user_id, order_id, number):
         fields = self._read_json(array_fields=("containers",))
@@ -1646,6 +1737,30 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlsplit(self.path)
+        order_payments_id = self._order_payments_match(parsed.path)
+        if order_payments_id is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_order_payments(user[0], order_payments_id)
+            return
+        approval_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/goods-transfers/([1-9][0-9]{0,18})/approve",
+            parsed.path,
+        )
+        if approval_match is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_approve_goods_transfer(
+                    user[0], int(approval_match.group(1)),
+                    int(approval_match.group(2)),
+                )
+            return
+        sale_receipts_id = self._sale_receipts_match(parsed.path)
+        if sale_receipts_id is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_sale_receipts(user[0], sale_receipts_id)
+            return
         invoice_file_match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/sale-invoices/([1-9][0-9]{0,18})/(invoice|packing-list)",
             parsed.path,
@@ -1910,6 +2025,31 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlsplit(self.path)
+        order_payments_id = self._order_payments_match(parsed.path)
+        if order_payments_id is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_order_payments(user[0], order_payments_id)
+            return
+        approval_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/goods-transfers/([1-9][0-9]{0,18})/approve",
+            parsed.path,
+        )
+        if approval_match is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_approve_goods_transfer(
+                    user[0], int(approval_match.group(1)),
+                    int(approval_match.group(2)),
+                    True,
+                )
+            return
+        sale_receipts_id = self._sale_receipts_match(parsed.path)
+        if sale_receipts_id is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_sale_receipts(user[0], sale_receipts_id)
+            return
         if parsed.path in {"/api/mail-verification", "/api/mail-verification/confirm"}:
             user = self._require_user()
             if user is not None:
@@ -1940,6 +2080,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             user = self._require_user()
             if user is not None:
                 self._handle_sales(user[0], sales_order_id)
+            return
+        if parsed.path == "/api/sales":
+            user = self._require_user()
+            if user is not None:
+                self._handle_sales(user[0])
             return
         if parsed.path == "/api/company-profiles":
             user = self._require_user()
@@ -2023,6 +2168,18 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_PATCH(self):
         parsed = urlsplit(self.path)
+        order_payments_id = self._order_payments_match(parsed.path)
+        if order_payments_id is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_order_payments(user[0], order_payments_id)
+            return
+        sale_receipts_id = self._sale_receipts_match(parsed.path)
+        if sale_receipts_id is not None:
+            user = self._require_user()
+            if user is not None:
+                self._handle_sale_receipts(user[0], sale_receipts_id)
+            return
         profit_match = re.fullmatch(r"/api/orders/([1-9][0-9]{0,18})/sales-profit-inputs", parsed.path)
         if profit_match is not None and int(profit_match.group(1)) < 2 ** 63:
             user = self._require_user()
@@ -2040,6 +2197,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             user = self._require_user()
             if user is not None:
                 self._handle_sales(user[0], *sale_match)
+            return
+        global_sale_match = re.fullmatch(
+            r"/api/sales/([1-9][0-9]{0,18})", parsed.path
+        )
+        if global_sale_match is not None:
+            user = self._require_user()
+            if user is not None and int(global_sale_match.group(1)) < 2 ** 63:
+                self._handle_sales(user[0], None, int(global_sale_match.group(1)))
             return
         profile_match = re.fullmatch(r"/api/company-profiles/([1-9][0-9]{0,18})", parsed.path)
         if profile_match is not None and int(profile_match.group(1)) < 2 ** 63:
@@ -2130,6 +2295,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             user = self._require_user()
             if user is not None:
                 self._handle_sales(user[0], *sale_match)
+            return
+        global_sale_match = re.fullmatch(
+            r"/api/sales/([1-9][0-9]{0,18})", parsed.path
+        )
+        if global_sale_match is not None:
+            user = self._require_user()
+            if user is not None and int(global_sale_match.group(1)) < 2 ** 63:
+                self._handle_sales(user[0], None, int(global_sale_match.group(1)))
             return
         related_document_match = self._related_document_match(parsed.path)
         if related_document_match is not None:

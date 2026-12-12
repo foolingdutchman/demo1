@@ -89,6 +89,14 @@
 				</div>
 			</form>
 			<section>
+				<div class="actions">
+					<button id="order-payment-upload" type="button" data-i18n="payment.upload"></button>
+					<input id="order-payment-file" type="file" accept=".pdf,image/*" hidden>
+				</div>
+				<h2 data-i18n="payment.records"></h2>
+				<div class="table-scroll" id="order-payment-list" aria-live="polite"></div>
+			</section>
+			<section>
 				<h2 data-i18n="waybill.title"></h2>
 				<div id="order-waybill-table" aria-live="polite"></div>
 			</section>
@@ -110,7 +118,7 @@
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
 	<script src="order.js?v=20261206-progress"></script>
-	<script src="order_detail.js?v=20261206-invoice-delete"></script>
+	<script src="order_detail.js?v=20261212-payment-progress"></script>
 	<script src="app.js?v=20261206-invoice-delete"></script>
 </body>
 </html>

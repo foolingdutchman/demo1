@@ -29,6 +29,8 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 		assert.ok(page.includes(`value="${unit}"`));
 	}
 	assert.ok(page.indexOf("sale.current_information") < page.indexOf("sale.generate_contract"));
+	assert.ok(!page.includes('id="sale-list"'));
+	assert.ok(!page.includes('data-i18n="sale.existing"'));
 	assert.match(page, /id="sale-delivery-place" value="QINGDAO"/);
 	assert.match(page, /id="sale-delivery-place-zh" value="青岛"/);
 	const elements = new Map();
@@ -65,11 +67,17 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 			async download(url) { downloads.push(url); return "sales-contract.pdf"; },
 			async api(url, options = {}) {
 				calls.push({ url, options });
-				if (url === "/api/orders/5") return { order: { id: 5 } };
-				if (url === "/api/orders/5/documents") return {
+				if (url === "/api/orders/5") return { order: { id: 5, product: "Cotton" } };
+				if (url === "/api/orders") return { orders: [
+					{ id: 5, product: "Cotton", batch_number: "A1", quantity_tons: 500 },
+					{ id: 6, product: "Cotton", batch_number: "A2", quantity_tons: 100 },
+					{ id: 7, product: "Sesame", batch_number: "B1", quantity_tons: 50 },
+				] };
+				if (url === "/api/waybills") return {
 					waybills: [
-						{ BL_NUMBER: "BL-1", BL_NET_WEIGHT: "400", WEIGHT_UNIT: "TONS" },
-						{ BL_NUMBER: "BL-2", BL_NET_WEIGHT: "50,000", WEIGHT_UNIT: "KGS" },
+						{ BL_NUMBER: "BL-1", order_id: 5, product: "Cotton", BL_NET_WEIGHT: "400", WEIGHT_UNIT: "TONS" },
+						{ BL_NUMBER: "BL-2", order_id: 6, product: "Cotton", BL_NET_WEIGHT: "50,000", WEIGHT_UNIT: "KGS" },
+						{ BL_NUMBER: "BL-OTHER", order_id: 7, product: "Sesame", BL_NET_WEIGHT: "50", WEIGHT_UNIT: "TONS" },
 					],
 				};
 				if (url === "/api/company-profiles") return { profiles: [
@@ -80,6 +88,7 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 					return { supplier: { id: 4, short_name: "BUY", company_name: "Buyer", company_address: "Address" } };
 				}
 				if (url === "/api/suppliers") return { suppliers: [] };
+				if (url === "/api/orders") return { orders: [] };
 				if (url === "/api/orders/5/sales" && options.method === "POST") {
 					const fields = JSON.parse(options.body);
 					sales.push({ ...fields, total_amount: "250000.00", id: sales.length + 1, buyer_name: "Buyer", seller_name: "Seller" });
@@ -89,6 +98,65 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 				throw new Error(url);
 			},
 		},
+	});
+
+	test("sales page creates a sale without an order", async () => {
+		const elements = new Map();
+		const document = {
+			body: element(), title: "",
+			addEventListener() {}, createElement: element,
+			querySelector() { return element(); },
+			getElementById(id) {
+				if (!elements.has(id)) elements.set(id, element());
+				return elements.get(id);
+			},
+		};
+		const calls = [];
+		const context = vm.createContext({
+			document, window: {}, location: { search: "" }, URLSearchParams,
+			App: {
+				t(key) { return key; }, setNotice() {},
+				async api(url, options = {}) {
+					calls.push({ url, options });
+					if (url === "/api/orders") return { orders: [
+						{ id: 5, product: "棉花" }, { id: 6, product: "芝麻" },
+					] };
+					if (url === "/api/suppliers") return { suppliers: [] };
+					if (url === "/api/waybills") return { waybills: [
+						{ BL_NUMBER: "BL-COTTON", order_id: 5, product: "棉花" },
+						{ BL_NUMBER: "BL-SESAME", order_id: 6, product: "芝麻" },
+					] };
+					if (url === "/api/company-profiles") return { profiles: [
+						{ id: "default", company_name: "Seller", company_address: "Address" },
+					] };
+					if (url === "/api/sales" && options.method === "POST") return { sale: { id: 8 } };
+					if (url === "/api/sales") return { sales: [] };
+					throw new Error(url);
+				},
+			},
+		});
+		vm.runInContext(app, context);
+		vm.runInContext(sale, context);
+		vm.runInContext("initAuthenticatedPage = async () => true", context);
+		await vm.runInContext("initNewSalePage()", context);
+		elements.get("sale-seller").value = "default";
+		elements.get("sale-buyer").value = "4";
+		elements.get("sale-product").value = "cotton";
+		elements.get("sale-product").events.change();
+		assert.equal(elements.get("sale-waybills").children.length, 1);
+		assert.match(
+			elements.get("sale-waybills").children[0].children[0].children[1].textContent,
+			/BL-COTTON/,
+		);
+		elements.get("sale-price").value = "1500";
+		elements.get("sale-quantity").value = "10";
+		elements.get("sale-delivery").value = "2027-01-10";
+		await elements.get("sale-form").events.submit({ preventDefault() {} });
+		const created = calls.find((call) => call.url === "/api/sales" && call.options.method === "POST");
+		assert.equal(created !== undefined, true);
+		assert.equal(elements.get("sale-generate-contract").disabled, true);
+		assert.equal(JSON.parse(created.options.body).product, "cotton");
+		assert.deepEqual(JSON.parse(created.options.body).waybills, []);
 	});
 
 	await test("editing a legacy dollar-per-pound sale preloads cents and allocations without changing its value", async () => {
@@ -115,8 +183,11 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 			App: {
 				t(key) { return key; }, setNotice() {},
 				async api(url, options = {}) {
-					if (url === "/api/orders/5") return { order: { id: 5 } };
-					if (url === "/api/orders/5/documents") return { waybills: [{ BL_NUMBER: "BL-1" }] };
+					if (url === "/api/orders/5") return { order: { id: 5, product: "Cotton" } };
+					if (url === "/api/orders") return { orders: [{ id: 5, product: "Cotton" }] };
+					if (url === "/api/waybills") return {
+						waybills: [{ BL_NUMBER: "BL-1", order_id: 5, product: "Cotton" }],
+					};
 					if (url === "/api/company-profiles") return { profiles: [{ id: "default", company_name: "Seller", company_address: "Address" }] };
 					if (url === "/api/suppliers") return { suppliers: [{ id: 4, company_name: "Buyer", company_address: "Address" }] };
 					if (url === "/api/orders/5/sales/7" && options.method === "PATCH") {
@@ -177,6 +248,7 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	document.getElementById("sale-quantity-unit").value = "MT";
 	document.getElementById("sale-delivery").value = "2027-01-10";
 	const rows = elements.get("sale-waybills").children;
+	assert.equal(elements.get("sale-product").value, "cotton");
 	const firstCheck = rows[0].children[0].children[0];
 	const firstQuantity = rows[0].children[1].children[1];
 	const firstUnit = rows[0].children[2].children[1];
@@ -217,8 +289,12 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 		{ bl_number: "BL-1", quantity: "150", quantity_unit: "MT" },
 		{ bl_number: "BL-2", quantity: "50000", quantity_unit: "KG" },
 	]);
+	const summaries = elements.get("sale-order-summary").children;
+	assert.match(summaries[1].children[0].textContent, /#5/);
+	assert.match(summaries[1].children[2].textContent, /150000 KG/);
+	assert.match(summaries[2].children[0].textContent, /#6/);
+	assert.match(summaries[2].children[2].textContent, /50000 KG/);
 	assert.equal(elements.get("sale-status").textContent, "sale.saved");
-	assert.match(elements.get("sale-list").children[0].textContent, /Buyer.*1.25 USD\/KG.*200 MT.*sale.total_amount: 250000.00 USD/);
 	assert.equal(elements.get("sale-price").value, "");
 	assert.match(elements.get("sale-current-info").textContent, /Seller[\s\S]*Buyer[\s\S]*200 MT/);
 	assert.equal(elements.get("sale-generate-contract").disabled, false);
@@ -241,10 +317,13 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	const centsPayload = JSON.parse(calls.filter((item) => item.options.method === "POST" && item.url === "/api/orders/5/sales")[1].options.body);
 	assert.equal(centsPayload.currency, "USD");
 	assert.equal(centsPayload.price_currency, "USC");
-	assert.equal(elements.get("sale-list").children.length, 2);
 	document.getElementById("sale-price").value = "1";
 	document.getElementById("sale-quantity").value = "453.59237";
 	document.getElementById("sale-quantity-unit").value = "KG";
+	firstCheck.checked = true;
+	firstCheck.events.change();
+	firstQuantity.value = "999";
+	firstUnit.value = "LB";
 	await elements.get("sale-form").events.submit({ preventDefault() {} });
 	assert.equal(notice, "sale.waybill_invalid");
 	firstCheck.checked = true;
@@ -252,5 +331,15 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 	firstQuantity.value = "1000";
 	firstUnit.value = "LB";
 	await elements.get("sale-form").events.submit({ preventDefault() {} });
-	assert.equal(elements.get("sale-list").children.length, 3);
+	secondCheck.checked = false;
+	secondCheck.events.change();
+	firstCheck.checked = false;
+	firstCheck.events.change();
+	document.getElementById("sale-price").value = "2";
+	document.getElementById("sale-quantity").value = "10";
+	document.getElementById("sale-quantity-unit").value = "MT";
+	await elements.get("sale-form").events.submit({ preventDefault() {} });
+	const unassigned = calls.filter((item) => item.options.method === "POST"
+		&& item.url === "/api/orders/5/sales").at(-1);
+	assert.deepEqual(JSON.parse(unassigned.options.body).waybills, []);
 });

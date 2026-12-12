@@ -24,10 +24,13 @@
 		.notice { color: #9c2f25; }
 		.status { color: #087f70; }
 		.notice:empty, .status:empty { display: none; }
-		.sale-row { padding: 10px 0; border-bottom: 1px solid #dfe8e5; overflow-wrap: anywhere; }
 		.sale-current { margin-top: 22px; padding: 18px; border: 1px solid #dfe8e5; border-radius: 10px; background: #f8fbfa; }
 		.sale-current h2 { margin-top: 0; }
 		.sale-current-info { min-height: 22px; line-height: 1.8; overflow-wrap: anywhere; white-space: pre-line; }
+		.sale-order-summary { margin-top: 14px; }
+		.sale-order-row { padding: 10px 0; border-top: 1px solid #dfe8e5; }
+		.sale-order-row p { margin: 4px 0; color: #46546a; }
+		.sale-order-row strong { color: #233047; }
 		.sale-waybills { margin-top: 18px; border: 1px solid #dfe8e5; border-radius: 7px; }
 		.sale-waybill-row { display: grid; grid-template-columns: minmax(160px, 1fr) minmax(120px, 1fr) minmax(90px, .6fr); gap: 12px; align-items: end; padding: 8px 0; }
 		.sale-waybill-choice { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 8px; overflow-wrap: anywhere; }
@@ -42,7 +45,7 @@
 		<a class="brand" href="assets.html" data-i18n="site.title"></a>
 		<div class="account">
 			<span id="username"></span>
-			<a id="sale-back" href="order.html" data-i18n="sale.back"></a>
+			<a id="sale-back" href="order.html" data-i18n="site.back"></a>
 			<button id="logout-button" type="button" data-i18n="site.logout"></button>
 			<div class="language-switch" id="language-switch"></div>
 		</div>
@@ -55,6 +58,13 @@
 		<p class="status" id="sale-status" role="status"></p>
 		<form id="sale-form">
 			<div class="fields">
+				<label><span data-i18n="sale.product"></span><select id="sale-product" required>
+					<option value="" data-i18n="sale.select_product"></option>
+					<option value="cotton" data-i18n="trade.cotton"></option>
+					<option value="sesame" data-i18n="trade.sesame"></option>
+					<option value="peanut" data-i18n="trade.peanut"></option>
+					<option value="peanut_meal" data-i18n="trade.peanut_meal"></option>
+				</select></label>
 				<label><span data-i18n="sale.seller"></span><select id="sale-seller" required></select></label>
 				<label><span data-i18n="sale.buyer"></span><select id="sale-buyer" required></select></label>
 				<label><span data-i18n="sale.price_unit"></span><select id="sale-unit" required><option value="USD/MT">USD/MT</option><option value="CNY/MT" selected>CNY/MT</option><option value="USC/LB">USC/LB</option><option value="CNY/LB">CNY/LB</option><option value="USD/KG">USD/KG</option><option value="CNY/KG">CNY/KG</option></select></label>
@@ -78,14 +88,13 @@
 		<section class="sale-current" aria-labelledby="sale-current-title">
 			<h2 id="sale-current-title" data-i18n="sale.current_information"></h2>
 			<div id="sale-current-info" class="sale-current-info"></div>
+			<div id="sale-order-summary" class="sale-order-summary"></div>
 			<div class="actions"><button id="sale-generate-contract" type="button" disabled data-i18n="sale.generate_contract"></button></div>
 		</section>
-		<h2 data-i18n="sale.existing"></h2>
-		<div id="sale-list" aria-live="polite"></div>
 	</section><footer data-i18n="site.footer"></footer></main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="new_sale.js?v=20261206-sale-terms"></script>
+	<script src="new_sale.js?v=20261212-sale-product-summary"></script>
 	<script src="app.js?v=20261203-sales"></script>
 </body>
 </html>

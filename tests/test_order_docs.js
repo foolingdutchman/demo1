@@ -45,6 +45,7 @@ test("warehouse transfer selection submits available containers and refreshes", 
 	vm.runInContext(docs, context);
 	const waybill = {
 		BL_NUMBER: "BL/1", outbound_containers: ["AAA"],
+		invoiced_containers: ["BBB", "CCC"],
 		warehouse_receipt: { weighing_place: "Warehouse", containers: [
 			{ container_number: "AAA" }, { container_number: "BBB" }, { container_number: "CCC" },
 		] },
@@ -92,6 +93,7 @@ test("warehouse transfer selection submits available containers and refreshes", 
 	assert.equal(notice, "transfer.saved");
 
 	waybill.outbound_containers = [];
+	waybill.invoiced_containers = ["AAA", "BBB", "CCC"];
 	const wrapper2 = element();
 	context.wrapper2 = wrapper2;
 	vm.runInContext("appendWarehouseReceipt(wrapper2, waybill.warehouse_receipt, waybill, 5, async () => { throw new Error('offline'); }, 'next')", context);
@@ -135,7 +137,7 @@ test("sales invoice selection ignores outbound status but excludes invoiced cont
 	vm.runInContext(docs, context);
 	context.wrapper = element();
 	context.waybill = {
-		BL_NUMBER: "BL-1", outbound_containers: ["AAA"], invoiced_containers: ["BBB"],
+		BL_NUMBER: "BL-1", outbound_containers: [], invoiced_containers: ["BBB"],
 		warehouse_receipt: { containers: [{ container_number: "AAA" }, { container_number: "BBB" }] },
 	};
 	context.refresh = async () => { refreshes++; };
@@ -192,6 +194,7 @@ test("transfer record deletion reports request and refresh failures distinctly",
 		},
 		refresh() { refreshes++; throw new Error("offline"); },
 	});
+
 	vm.runInContext(app, context);
 	vm.runInContext("renderTransferRecords(container, [record], 5, 'next', refresh)", context);
 	const remove = container.children[0].children[1].children[0].children[6].children[1];
@@ -204,6 +207,48 @@ test("transfer record deletion reports request and refresh failures distinctly",
 	assert.equal(remove.disabled, true);
 	assert.equal(refreshes, 1);
 	assert.equal(notice, "transfer.deleted transfer.refresh_failed offline");
+});
+
+test("transfer record approval previews and commits", async () => {
+	const container = element();
+	const calls = [];
+	let confirmation = false;
+	const document = { addEventListener() {}, createElement: element };
+	const context = vm.createContext({
+		document,
+		App: {
+			t(key) { return key; },
+			async confirm() { return confirmation; },
+			setNotice() {},
+			async api(url, options = {}) {
+				calls.push({ url, method: options.method });
+				return { approval: {
+					receipt_amount: "100.00", transferred_amount: "20.00",
+					current_amount: "50.00", currency: "CNY",
+				} };
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	context.container = container;
+	context.record = {
+		id: 9, document_id: 90, BL_NUMBER: "BL-1", containers: ["BOX1"],
+		sale_id: 1, buyer_name: "Buyer", net_weight_kg: "50",
+	};
+	vm.runInContext(
+		"renderTransferRecords(container, [record], 5, 'next', async () => {})",
+		context,
+	);
+	const approve = container.children[0].children[1].children[0].children[6].children[2];
+	await approve.events.click();
+	assert.equal(calls.length, 1);
+	confirmation = true;
+	approve.disabled = false;
+	await approve.events.click();
+	assert.deepEqual(calls.slice(-2), [
+		{ url: "/api/orders/5/goods-transfers/9/approve", method: undefined },
+		{ url: "/api/orders/5/goods-transfers/9/approve", method: "POST" },
+	]);
 });
 
 test("invoice deletion confirms and distinguishes request and refresh failures", async () => {
@@ -315,7 +360,8 @@ test("warehouse receipt details are hidden only in related documents", async () 
 						summary: "recognized", analysis: { category: "warehouse_manifest", warehouse_receipt: receipt },
 					}],
 					waybills: [{ BL_NUMBER: "BL-1", warehouse_receipt: receipt,
-						outbound_containers: hasTransfer ? ["CONTAINER-1"] : [] }],
+						outbound_containers: hasTransfer ? ["CONTAINER-1"] : [],
+						invoiced_containers: ["CONTAINER-1"] }],
 				};
 			},
 		},

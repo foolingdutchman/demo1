@@ -364,9 +364,16 @@ def add_order_sales_profits(user_id, orders):
         where = "user_id = ?" if len(orders) != 1 else "user_id = ? AND order_id = ?"
         params = (user_id,) if len(orders) != 1 else (user_id, orders[0]["id"])
         rows = connection.execute(
-            f"""SELECT id, order_id, price_term, currency, price_currency, price_unit,
-                      unit_price, quantity, quantity_unit
-               FROM sales WHERE {where}""",
+            f"""SELECT s.id, COALESCE(so.order_id, s.order_id) AS order_id, s.price_term,
+                      s.currency, s.price_currency,
+                      s.price_unit, s.unit_price, s.quantity, s.quantity_unit
+               FROM sales s LEFT JOIN sale_orders so ON so.sale_id = s.id
+               WHERE {"s.user_id = ?" if len(orders) != 1 else (
+                   "s.user_id = ? AND ? IN ("
+                   "SELECT linked.order_id FROM sale_orders linked WHERE linked.sale_id = s.id "
+                   "UNION ALL SELECT s.order_id WHERE NOT EXISTS ("
+                   "SELECT 1 FROM sale_orders missing WHERE missing.sale_id = s.id))"
+               )}""",
             params,
         ).fetchall()
         waybills = connection.execute(
@@ -376,12 +383,16 @@ def add_order_sales_profits(user_id, orders):
             params,
         ).fetchall()
         allocations = connection.execute(
-            f"""SELECT s.order_id, sw.sale_id, sw.BL_NUMBER, sw.quantity, sw.quantity_unit
+            f"""SELECT w.order_id, sw.sale_id, sw.BL_NUMBER, sw.quantity, sw.quantity_unit
                 FROM sale_waybills sw JOIN sales s ON s.id = sw.sale_id
-                WHERE {"s.user_id = ?" if len(orders) != 1 else "s.user_id = ? AND s.order_id = ?"}""",
-            params,
+                JOIN waybills w ON w.BL_NUMBER = sw.BL_NUMBER
+                WHERE s.user_id = ?""",
+            (user_id,),
         ).fetchall()
     sales_by_order = {}
+    allocation_ids_by_sale = {}
+    for row in allocations:
+        allocation_ids_by_sale.setdefault(row["sale_id"], set()).add(row["order_id"])
     for row in rows:
         sales_by_order.setdefault(row["order_id"], []).append(dict(row))
     bills_by_order = {}
@@ -391,9 +402,31 @@ def add_order_sales_profits(user_id, orders):
     for row in allocations:
         allocations_by_order.setdefault(row["order_id"], []).append(dict(row))
     for order in orders:
+        order_allocations = allocations_by_order.get(order["id"], [])
+        allocation_weight = {}
+        for allocation in order_allocations:
+            weight = _weight_kg(allocation["quantity"], allocation["quantity_unit"])
+            if weight is not None:
+                allocation_weight[allocation["sale_id"]] = (
+                    allocation_weight.get(allocation["sale_id"], Decimal(0)) + weight
+                )
+        order_sales = []
+        for sale in sales_by_order.get(order["id"], []):
+            if sale["id"] in allocation_weight:
+                order_sales.append({
+                    **sale,
+                    "quantity": format(allocation_weight[sale["id"]], "f"),
+                    "quantity_unit": "KG",
+                })
+            elif sale["id"] not in allocation_ids_by_sale:
+                order_sales.append(sale)
+        use_waybill_weights = bool(order_allocations) and not any(
+            sale["id"] not in allocation_weight for sale in order_sales
+        )
         order["sales_profit"] = calculate_order_sales_profit(
-            order, sales_by_order.get(order["id"], []),
-            bills_by_order.get(order["id"], []), allocations_by_order.get(order["id"], []),
+            order, order_sales,
+            bills_by_order.get(order["id"], []) if use_waybill_weights else [],
+            order_allocations if use_waybill_weights else [],
         )
 
 
@@ -404,28 +437,46 @@ def list_sales(user_id, order_id=None):
         ).fetchone():
             raise OrderNotFound("Order not found")
         connection.row_factory = sqlite3.Row
-        where = "user_id = ?" + (" AND order_id = ?" if order_id is not None else "")
+        where = (
+            "s.user_id = ?"
+            + (" AND ? IN (SELECT linked.order_id FROM sale_orders linked WHERE linked.sale_id = s.id "
+               "UNION ALL SELECT s.order_id WHERE NOT EXISTS "
+               "(SELECT 1 FROM sale_orders missing WHERE missing.sale_id = s.id))"
+               if order_id is not None else "")
+        )
         parameters = (user_id, order_id) if order_id is not None else (user_id,)
         rows = connection.execute(
-            f"""SELECT id, order_id, buyer_id, seller_id, buyer_name, buyer_address, seller_name, seller_address,
-                      product, currency, price_unit, unit_price, quantity, quantity_unit,
-                      price_currency, total_amount, delivery_date, created_at,
-                      price_term, delivery_place, delivery_place_zh
-                      , (SELECT short_name FROM suppliers WHERE suppliers.id = buyer_id) AS buyer_short_name
-               FROM sales WHERE {where} ORDER BY id DESC""",
+            f"""SELECT s.id, s.order_id, s.buyer_id, s.seller_id, s.buyer_name, s.buyer_address,
+                      s.seller_name, s.seller_address, s.product, s.currency, s.price_unit,
+                      s.unit_price, s.quantity, s.quantity_unit, s.price_currency, s.total_amount,
+                      s.delivery_date, s.created_at, s.price_term, s.delivery_place,
+                      s.delivery_place_zh,
+                      (SELECT short_name FROM suppliers WHERE suppliers.id = s.buyer_id) AS buyer_short_name
+               FROM sales s WHERE {where} ORDER BY s.id DESC""",
+            parameters,
+        ).fetchall()
+        order_rows = connection.execute(
+            f"""SELECT so.sale_id, so.order_id
+               FROM sale_orders so JOIN sales s ON s.id = so.sale_id
+               WHERE s.user_id = ?
+                {"AND ? IN (SELECT linked.order_id FROM sale_orders linked "
+                 "WHERE linked.sale_id = s.id UNION ALL SELECT s.order_id "
+                 "WHERE NOT EXISTS (SELECT 1 FROM sale_orders missing "
+                 "WHERE missing.sale_id = s.id))" if order_id is not None else ""}
+               ORDER BY so.sale_id, so.order_id""",
             parameters,
         ).fetchall()
         allocations = connection.execute(
             f"""SELECT sw.sale_id, sw.BL_NUMBER, sw.quantity, sw.quantity_unit
                FROM sale_waybills AS sw JOIN sales AS s ON s.id = sw.sale_id
-               WHERE s.user_id = ? {"AND s.order_id = ?" if order_id is not None else ""}
+               WHERE {where}
                ORDER BY sw.rowid""",
             parameters,
         ).fetchall()
         transfers = connection.execute(
             f"""SELECT g.sale_id, g.BL_NUMBER, g.net_weight_kg
                 FROM goods_transfers g JOIN sales s ON s.id = g.sale_id
-                WHERE s.user_id = ? {"AND s.order_id = ?" if order_id is not None else ""}""",
+                WHERE {where}""",
             parameters,
         ).fetchall()
     by_sale = {}
@@ -435,6 +486,9 @@ def list_sales(user_id, order_id=None):
             "quantity": allocation[2],
             "quantity_unit": allocation[3],
         })
+    orders_by_sale = {}
+    for sale_order_id, associated_order_id in order_rows:
+        orders_by_sale.setdefault(sale_order_id, []).append(associated_order_id)
     delivered = {}
     for sale_id, number, weight in transfers:
         by_waybill = delivered.setdefault(sale_id, {})
@@ -454,6 +508,10 @@ def list_sales(user_id, order_id=None):
                 sale["price_currency"],
             )
         sale["waybills"] = by_sale.get(sale["id"], [])
+        sale["order_id"] = sale["order_id"] if sale["order_id"] else None
+        sale["order_ids"] = orders_by_sale.get(
+            sale["id"], [sale["order_id"]] if sale["order_id"] is not None else []
+        )
         by_waybill = delivered.get(sale["id"], {})
         sale["delivered_by_waybill_kg"] = {
             number: format(weight, "f") for number, weight in by_waybill.items()
@@ -469,7 +527,7 @@ def save_sale(user_id, order_id, fields, sale_id=None):
         "quantity", "delivery_date", "waybills",
     }
     if not required <= fields.keys() or fields.keys() - required - {
-        "quantity_unit", "price_currency", *PRICE_TERM_FIELDS,
+        "quantity_unit", "price_currency", "product", *PRICE_TERM_FIELDS,
     }:
         raise ValueError("Invalid sale fields")
     supplied_terms = fields.keys() & set(PRICE_TERM_FIELDS)
@@ -505,8 +563,8 @@ def save_sale(user_id, order_id, fields, sale_id=None):
     unit_price = _positive_number(fields["unit_price"], 22 if price_currency == "USC" else 20)
     quantity = _positive_number(fields["quantity"])
     allocations = fields["waybills"]
-    if not isinstance(allocations, list) or not allocations:
-        raise SaleAllocationError("At least one waybill is required")
+    if not isinstance(allocations, list):
+        raise SaleAllocationError("Invalid waybill allocations")
     numbers = set()
     with localcontext() as context:
         context.prec = 100
@@ -528,7 +586,7 @@ def save_sale(user_id, order_id, fields, sale_id=None):
                 raise SaleAllocationError("Invalid waybill quantity") from error
             numbers.add(item["bl_number"])
             allocated_weight += Decimal(amount) * WEIGHT_IN_KG[item["quantity_unit"]]
-        if allocated_weight != Decimal(quantity) * WEIGHT_IN_KG[quantity_unit]:
+        if allocations and allocated_weight != Decimal(quantity) * WEIGHT_IN_KG[quantity_unit]:
             raise SaleAllocationError("Waybill quantities do not match sale quantity")
     total_amount = _sale_total(unit_price, fields["price_unit"], quantity, quantity_unit, price_currency)
     try:
@@ -538,19 +596,34 @@ def save_sale(user_id, order_id, fields, sale_id=None):
         raise ValueError("Invalid delivery date") from error
     with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
-        order = connection.execute(
-            "SELECT product FROM orders WHERE id = ? AND user_id = ?",
-            (order_id, user_id),
-        ).fetchone()
-        if order is None:
-            raise OrderNotFound("Order not found")
+        order = None
+        if order_id is not None:
+            order = connection.execute(
+                """SELECT product, source_quotation_product
+                   FROM orders WHERE id = ? AND user_id = ?""",
+                (order_id, user_id),
+            ).fetchone()
+            if order is None:
+                raise OrderNotFound("Order not found")
         connection.row_factory = sqlite3.Row
         previous = None
         if sale_id is not None:
-            previous = connection.execute(
-                "SELECT * FROM sales WHERE id = ? AND order_id = ? AND user_id = ?",
-                (sale_id, order_id, user_id),
-            ).fetchone()
+            if order_id is None:
+                previous = connection.execute(
+                    "SELECT * FROM sales WHERE id = ? AND user_id = ?",
+                    (sale_id, user_id),
+                ).fetchone()
+            else:
+                previous = connection.execute(
+                    """SELECT s.* FROM sales s
+                       WHERE s.id = ? AND s.user_id = ? AND ? IN (
+                           SELECT linked.order_id FROM sale_orders linked WHERE linked.sale_id = s.id
+                           UNION ALL SELECT s.order_id WHERE NOT EXISTS (
+                               SELECT 1 FROM sale_orders missing WHERE missing.sale_id = s.id
+                           )
+                       )""",
+                    (sale_id, user_id, order_id),
+                ).fetchone()
             if previous is None:
                 return None
             delivered_rows = connection.execute(
@@ -562,22 +635,44 @@ def save_sale(user_id, order_id, fields, sale_id=None):
                     raise SaleDeliveredError("Cannot change parties of a delivered sale")
                 if any(row["BL_NUMBER"] not in numbers for row in delivered_rows):
                     raise SaleDeliveredError("Cannot remove a waybill with deliveries")
+        associated_order_ids = {order_id} if order_id is not None else set()
+        current_products = {
+            str(value).strip().casefold()
+            for value in (order or (fields.get("product"),))
+            if value is not None and str(value).strip()
+        }
         for number in numbers:
             waybill = connection.execute(
-                "SELECT BL_NET_WEIGHT, WEIGHT_UNIT FROM waybills WHERE BL_NUMBER = ? AND order_id = ?",
-                (number, order_id),
+                """SELECT w.BL_NET_WEIGHT, w.WEIGHT_UNIT, w.order_id, w.product,
+                          o.product, o.source_quotation_product
+                   FROM waybills w JOIN orders o ON o.id = w.order_id
+                   WHERE w.BL_NUMBER = ? AND o.user_id = ?""",
+                (number, user_id),
             ).fetchone()
             if waybill is None:
-                raise SaleAllocationError("Waybill does not belong to order")
-            available_weight, stock_unit = waybill
+                raise SaleAllocationError("Waybill does not belong to user")
+            available_weight, stock_unit, waybill_order_id, *product_values = waybill
+            waybill_products = {
+                str(value).strip().casefold()
+                for value in product_values
+                if value is not None and str(value).strip()
+            }
+            if order_id is None and not current_products:
+                raise SaleAllocationError("Sale product is required for waybill allocation")
+            if waybill_order_id != order_id and (
+                not current_products or not waybill_products
+                or current_products.isdisjoint(waybill_products)
+            ):
+                raise SaleAllocationError("Waybill product does not match sale product")
+            associated_order_ids.add(waybill_order_id)
             total_stock = _waybill_net_weight_kg(available_weight, stock_unit)
             if total_stock is not None:
                 allocated_stock = connection.execute(
                     """SELECT sw.quantity, sw.quantity_unit
                        FROM sale_waybills AS sw JOIN sales AS s ON s.id = sw.sale_id
-                       WHERE sw.BL_NUMBER = ? AND s.order_id = ? AND s.user_id = ?
+                       WHERE sw.BL_NUMBER = ? AND s.user_id = ?
                          AND s.id != COALESCE(?, -1)""",
-                    (number, order_id, user_id, sale_id),
+                    (number, user_id, sale_id),
                 ).fetchall()
                 sold_weight = sum(
                     (Decimal(str(amount)) * WEIGHT_IN_KG[unit]
@@ -617,8 +712,11 @@ def save_sale(user_id, order_id, fields, sale_id=None):
             )
         if buyer is None or seller is None or not seller[0] or not seller[1]:
             raise ValueError("Invalid buyer or seller")
+        product = order[0] if order is not None else str(fields.get("product") or "").strip()
+        if order is None and not product:
+            raise ValueError("Sale product is required")
         values = (
-            buyer_id, *seller, *buyer, order[0], fields["currency"],
+            buyer_id, *seller, *buyer, product, fields["currency"],
             fields["price_unit"], unit_price, quantity, quantity_unit,
             total_amount, fields["delivery_date"], price_currency, str(seller_id),
         )
@@ -629,6 +727,14 @@ def save_sale(user_id, order_id, fields, sale_id=None):
             )
         values += term_values
         if previous is None:
+            order_value = order_id
+            order_not_null = connection.execute(
+                "PRAGMA table_info(sales)"
+            ).fetchall()
+            if order_value is None and any(
+                row[1] == "order_id" and row[3] for row in order_not_null
+            ):
+                order_value = 0
             cursor = connection.execute(
                 """INSERT INTO sales
                (order_id, user_id, buyer_id, seller_name, seller_address,
@@ -637,20 +743,36 @@ def save_sale(user_id, order_id, fields, sale_id=None):
                 quantity_unit, total_amount, delivery_date, price_currency, seller_id,
                 price_term, delivery_place, delivery_place_zh)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (order_id, user_id, *values),
+                (order_value, user_id, *values),
             )
             sale_id = cursor.lastrowid
         else:
+            anchor_order_id = (
+                order_id
+                or previous["order_id"]
+                or (min(associated_order_ids) if associated_order_ids else None)
+            )
+            column_info = connection.execute("PRAGMA table_info(sales)").fetchall()
+            stored_anchor = anchor_order_id
+            if stored_anchor is None and any(
+                row[1] == "order_id" and row[3] for row in column_info
+            ):
+                stored_anchor = 0
             connection.execute(
-                """UPDATE sales SET buyer_id = ?, seller_name = ?, seller_address = ?,
+                """UPDATE sales SET order_id = ?, buyer_id = ?, seller_name = ?, seller_address = ?,
                    seller_foreign_bank_account = ?, seller_cny_bank_account = ?, buyer_name = ?,
                    buyer_address = ?, product = ?, currency = ?, price_unit = ?, unit_price = ?,
                    quantity = ?, quantity_unit = ?, total_amount = ?, delivery_date = ?,
                    price_currency = ?, seller_id = ?, price_term = ?, delivery_place = ?,
-                   delivery_place_zh = ? WHERE id = ? AND order_id = ? AND user_id = ?""",
-                (*values, sale_id, order_id, user_id),
+                   delivery_place_zh = ? WHERE id = ? AND user_id = ?""",
+                (stored_anchor, *values, sale_id, user_id),
             )
             connection.execute("DELETE FROM sale_waybills WHERE sale_id = ?", (sale_id,))
+            connection.execute("DELETE FROM sale_orders WHERE sale_id = ?", (sale_id,))
+        connection.executemany(
+            "INSERT INTO sale_orders (sale_id, order_id) VALUES (?, ?)",
+            ((sale_id, associated_order_id) for associated_order_id in associated_order_ids),
+        )
         connection.executemany(
             """INSERT INTO sale_waybills (sale_id, BL_NUMBER, quantity, quantity_unit)
                VALUES (?, ?, ?, ?)""",
@@ -667,16 +789,42 @@ def create_sale(user_id, order_id, fields):
 def delete_sale(user_id, order_id, sale_id):
     with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
-        exists = connection.execute(
-            "SELECT 1 FROM sales WHERE id = ? AND order_id = ? AND user_id = ?",
-            (sale_id, order_id, user_id),
-        ).fetchone()
+        if order_id is None:
+            exists = connection.execute(
+                "SELECT 1 FROM sales WHERE id = ? AND user_id = ?",
+                (sale_id, user_id),
+            ).fetchone()
+        else:
+            exists = connection.execute(
+                """SELECT 1 FROM sales s
+                   WHERE s.id = ? AND s.user_id = ? AND ? IN (
+                       SELECT linked.order_id FROM sale_orders linked WHERE linked.sale_id = s.id
+                       UNION ALL SELECT s.order_id WHERE NOT EXISTS (
+                           SELECT 1 FROM sale_orders missing WHERE missing.sale_id = s.id
+                       )
+                   )""",
+                (sale_id, user_id, order_id),
+            ).fetchone()
         if not exists:
             return 0
-        db_manager.delete_goods_transfers(connection, user_id, order_id, sale_id=sale_id)
+        if connection.execute(
+            """SELECT 1 FROM goods_transfers
+               WHERE sale_id = ? AND user_id = ? AND approved = 1""",
+            (sale_id, user_id),
+        ).fetchone():
+            raise SaleDeliveredError("Cannot delete a sale with approved transfers")
+        transfer_orders = connection.execute(
+            "SELECT DISTINCT order_id FROM goods_transfers WHERE sale_id = ? AND user_id = ?",
+            (sale_id, user_id),
+        ).fetchall()
+        for (transfer_order_id,) in transfer_orders:
+            db_manager.delete_goods_transfers(
+                connection, user_id, transfer_order_id, sale_id=sale_id
+            )
         connection.execute("DELETE FROM sale_waybills WHERE sale_id = ?", (sale_id,))
+        connection.execute("DELETE FROM sale_orders WHERE sale_id = ?", (sale_id,))
         connection.execute(
-            "DELETE FROM sales WHERE id = ? AND order_id = ? AND user_id = ?",
-            (sale_id, order_id, user_id),
+            "DELETE FROM sales WHERE id = ? AND user_id = ?",
+            (sale_id, user_id),
         )
         return 1

@@ -206,6 +206,40 @@ class DomesticSaleContractTests(unittest.TestCase):
         operations = ContentStream(invoice_reader.pages[0].get_contents(), invoice_reader).operations
         self.assertFalse(any(operator in {b"l", b"re"} for _, operator in operations))
 
+    def test_cotton_invoice_uses_same_cny_per_lb_pricing_as_contract(self):
+        sale = self.sale(
+            currency="USD", price_currency="USC", price_unit="LB",
+            unit_price="75", buyer_short_name="BUY", price_term="EXW_BONDED",
+            delivery_place="QINGDAO", delivery_place_zh="青岛",
+        )
+        order = self.order()
+        waybill = {
+            "BL_NUMBER": "BL-1", "BL_NET_WEIGHT": "1", "WEIGHT_UNIT": "MT",
+            "PACK_UNIT": "BALES", "PORT_OF_LOADING": "Port A",
+            "PORT_OF_DISCHARGE": "Port B", "VOYAGE_NUMBER": "Ship Voyage",
+        }
+        receipt = {
+            "weight_unit": "KG", "total_net_weight": "1000",
+            "total_gross_weight": "1020", "total_package_count": "20",
+            "containers": [{
+                "container_number": "AAA", "net_weight": "1000",
+                "gross_weight": "1020", "package_count": "20",
+            }],
+        }
+        invoice, _, weight, amount, currency = sale_invoice._render_documents(
+            sale, order, waybill, receipt, [{"container_number": "AAA"}],
+            "INV-COT-001", "2026-12-12",
+        )
+        text = " ".join(
+            page.extract_text() or "" for page in PdfReader(io.BytesIO(invoice)).pages
+        )
+        self.assertEqual((weight, amount, currency), ("1000", "11739.62", "CNY"))
+        self.assertIn("PRICE(CNY/LB)", text)
+        self.assertIn("5.325", text)
+        self.assertIn("TOTAL AMOUNT(CNY)", text)
+        self.assertNotIn("USC/LB", text)
+        self.assertNotIn("TOTAL AMOUNT(USD)", text)
+
 
 if __name__ == "__main__":
     unittest.main()

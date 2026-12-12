@@ -56,6 +56,19 @@ def _text(value):
     return str(value or "").strip() or "—"
 
 
+def _mapping(value):
+    if value in (None, ""):
+        return {}
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as error:
+            raise SaleInvoiceError("Invalid order pricing inputs") from error
+    if not isinstance(value, dict):
+        raise SaleInvoiceError("Invalid order pricing inputs")
+    return value
+
+
 def _render_documents(sale, order, waybill, receipt, selected, invoice_no, invoice_date):
     unit = receipt.get("weight_unit")
     selected_numbers = {item["container_number"].strip() for item in selected}
@@ -92,18 +105,58 @@ def _render_documents(sale, order, waybill, receipt, selected, invoice_no, invoi
         ).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
     if net <= 0:
         raise SaleInvoiceError("Waybill weight is too small to allocate")
-    currency = sale["price_currency"] or sale["currency"]
-    if currency not in {"USD", "CNY", "USC"} or sale["price_unit"] not in sale_manager.WEIGHT_IN_KG:
+    price_currency = sale["price_currency"] or sale["currency"]
+    if price_currency not in {"USD", "CNY", "USC"} or sale["price_unit"] not in sale_manager.WEIGHT_IN_KG:
         raise SaleInvoiceError("Invalid sale price unit or currency")
+    product_type = domestic_sale_contract._product_type(sale, order)
+    invoice_price = sale["unit_price"]
+    invoice_price_unit = sale["price_unit"]
+    invoice_currency = price_currency
+    amount_currency = "USD" if price_currency == "USC" else price_currency
+    if product_type == "cotton":
+        pricing_inputs = _mapping(order.get("pricing_inputs"))
+        sales_profit_inputs = _mapping(order.get("sales_profit_inputs"))
+        exchange_rate = None
+        if price_currency != "CNY":
+            try:
+                exchange_rate = Decimal(str(
+                    sales_profit_inputs.get("fx_cny_per_usd")
+                    or pricing_inputs["fx_cny_per_usd"]
+                ))
+            except (KeyError, ArithmeticError, TypeError, ValueError):
+                raise SaleInvoiceError(
+                    "Exchange rate is required for cotton sales invoice"
+                ) from None
+            if not exchange_rate.is_finite() or exchange_rate <= 0:
+                raise SaleInvoiceError("Invalid exchange rate")
+        unit_price = Decimal(sale["unit_price"])
+        if price_currency == "USC":
+            cny_per_kg = unit_price / Decimal(100) * exchange_rate / sale_manager.WEIGHT_IN_KG[sale["price_unit"]]
+        elif price_currency == "USD":
+            cny_per_kg = unit_price * exchange_rate / sale_manager.WEIGHT_IN_KG[sale["price_unit"]]
+        else:
+            cny_per_kg = unit_price / sale_manager.WEIGHT_IN_KG[sale["price_unit"]]
+        invoice_price = format(
+            (cny_per_kg * sale_manager.WEIGHT_IN_KG["LB"]).quantize(
+                Decimal("0.0001"), rounding=ROUND_HALF_UP
+            ),
+            "f",
+        )
+        invoice_price_unit = "LB"
+        invoice_currency = "CNY"
+        amount_currency = "CNY"
     try:
-        total_amount = sale_manager._sale_total(sale["unit_price"], sale["price_unit"], net, "KG", currency)
-        payable_amount = sale_manager._sale_total(sale["unit_price"], sale["price_unit"], payable, "KG", currency)
+        total_amount = sale_manager._sale_total(
+            invoice_price, invoice_price_unit, net, "KG", invoice_currency
+        )
+        payable_amount = sale_manager._sale_total(
+            invoice_price, invoice_price_unit, payable, "KG", invoice_currency
+        )
         price_term, _ = sale_manager.format_price_term(
             sale["price_term"], sale["delivery_place"], sale["delivery_place_zh"]
         )
     except (ValueError, ArithmeticError) as error:
         raise SaleInvoiceError("Invalid sale price") from error
-    product_type = domestic_sale_contract._product_type(sale, order)
     contract_no = (
         f"SC-{_contract_abbreviation(product_type)}-"
         f"{_contract_abbreviation(sale.get('buyer_short_name') or sale['buyer_name'])}-"
@@ -121,9 +174,9 @@ def _render_documents(sale, order, waybill, receipt, selected, invoice_no, invoi
         "port_of_discharge": _text(waybill["PORT_OF_DISCHARGE"]),
         "vessel_voyage_no": _text(waybill["VOYAGE_NUMBER"]),
         "product": product, "commodity": product,
-        "price_unit": f"{currency}/{sale['price_unit']}",
-        "price_currency": "USD" if currency == "USC" else currency,
-        "price": _text(sale["unit_price"]), "net_weight": goods_transfer._format_number(net),
+        "price_unit": f"{invoice_currency}/{invoice_price_unit}",
+        "price_currency": amount_currency,
+        "price": _text(invoice_price), "net_weight": goods_transfer._format_number(net),
         "total_amount": f"{Decimal(total_amount):,.2f}",
         "payable_weight": goods_transfer._format_number(payable),
         "payable_amount": f"{Decimal(payable_amount):,.2f}",
@@ -212,8 +265,14 @@ def create_invoice(user_id, order_id, number, fields):
             """SELECT s.*, b.short_name AS buyer_short_name FROM sales s
                JOIN sale_waybills sw ON sw.sale_id = s.id
                LEFT JOIN suppliers b ON b.id = s.buyer_id
-               WHERE s.id = ? AND s.order_id = ? AND s.user_id = ? AND sw.BL_NUMBER = ?""",
-            (sale_id, order_id, user_id, number),
+               WHERE s.id = ? AND s.user_id = ? AND sw.BL_NUMBER = ?
+                 AND ? IN (
+                     SELECT linked.order_id FROM sale_orders linked WHERE linked.sale_id = s.id
+                     UNION ALL SELECT s.order_id WHERE NOT EXISTS (
+                         SELECT 1 FROM sale_orders missing WHERE missing.sale_id = s.id
+                     )
+                 )""",
+            (sale_id, user_id, number, order_id),
         ).fetchone()
         if order is None or waybill is None or sale is None or not waybill["WAREHOUSE_RECEIPT_JSON"]:
             raise SaleInvoiceError("Waybill, warehouse receipt or sale allocation not found")

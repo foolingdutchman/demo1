@@ -35,6 +35,10 @@ class TransferTemplateError(ValueError):
     pass
 
 
+class TransferApprovalError(TransferError):
+    pass
+
+
 def _weight(value, unit):
     amount = sale_manager._waybill_net_weight_kg(value, unit)
     if amount is None:
@@ -216,8 +220,14 @@ def create_transfer(user_id, order_id, number, fields):
         sale = connection.execute(
             """SELECT s.*
                FROM sales s JOIN sale_waybills sw ON sw.sale_id = s.id
-               WHERE s.id = ? AND s.order_id = ? AND s.user_id = ? AND sw.BL_NUMBER = ?""",
-            (int(fields["sale_id"]), order_id, user_id, number),
+               WHERE s.id = ? AND s.user_id = ? AND sw.BL_NUMBER = ?
+                 AND ? IN (
+                     SELECT linked.order_id FROM sale_orders linked WHERE linked.sale_id = s.id
+                     UNION ALL SELECT s.order_id WHERE NOT EXISTS (
+                         SELECT 1 FROM sale_orders missing WHERE missing.sale_id = s.id
+                     )
+                 )""",
+            (int(fields["sale_id"]), user_id, number, order_id),
         ).fetchone()
         if row is None or sale is None or not row["WAREHOUSE_RECEIPT_JSON"]:
             raise TransferError("Waybill, warehouse receipt or sale allocation not found")
@@ -236,13 +246,22 @@ def create_transfer(user_id, order_id, number, fields):
                 (order_id, number),
             )
         }
+        invoiced = {
+            item[0] for item in connection.execute(
+                "SELECT container_number FROM sale_invoice_containers WHERE order_id = ? AND BL_NUMBER = ?",
+                (order_id, number),
+            )
+        }
+        eligible = set(numbers).intersection(invoiced).difference(existing)
         full = not requested or ("containers" in fields and set(requested) == set(numbers))
-        if requested and (not set(requested).issubset(numbers) or existing.intersection(requested)):
-            raise TransferError("Container not found or already transferred")
+        if requested and (not set(requested).issubset(eligible)):
+            raise TransferError("Container must be invoiced before transfer")
+        if not requested and eligible != set(numbers):
+            raise TransferError("Container must be invoiced before transfer")
         if full:
             if existing:
                 raise TransferError("Part of this receipt was already transferred")
-            affected = numbers
+            affected = [item for item in numbers if item in eligible]
             entries = [{
                 "number": number,
                 "gross_weight": receipt.get("total_gross_weight"),
@@ -323,3 +342,97 @@ def create_transfer(user_id, order_id, number, fields):
             ((cursor.lastrowid, order_id, number, item) for item in affected),
         )
         return document_id
+
+
+def approve_transfer(user_id, order_id, transfer_id, commit=False):
+    with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.row_factory = sqlite3.Row
+        transfer = connection.execute(
+            """SELECT g.*, s.unit_price, s.price_currency, s.currency, s.price_unit,
+                      s.product, o.pricing_inputs
+               FROM goods_transfers g JOIN sales s ON s.id = g.sale_id
+               JOIN orders o ON o.id = g.order_id
+               WHERE g.id = ? AND g.order_id = ? AND g.user_id = ?""",
+            (transfer_id, order_id, user_id),
+        ).fetchone()
+        if transfer is None:
+            return None
+        price_currency = transfer["price_currency"] or transfer["currency"]
+        currency = "USD" if price_currency == "USC" else price_currency
+        invoice_price = transfer["unit_price"]
+        invoice_price_unit = transfer["price_unit"]
+        invoice_price_currency = price_currency
+        product = str(transfer["product"] or "").strip().lower()
+        if product == "cotton" or "棉" in product:
+            try:
+                pricing_inputs = json.loads(transfer["pricing_inputs"] or "{}")
+                exchange_rate = Decimal(str(pricing_inputs["fx_cny_per_usd"]))
+            except (KeyError, TypeError, ValueError, ArithmeticError, json.JSONDecodeError):
+                if price_currency != "CNY":
+                    raise TransferApprovalError(
+                        "Receipt amount is missing or currency mismatch"
+                    )
+                exchange_rate = None
+            unit_price = Decimal(transfer["unit_price"])
+            if price_currency == "USC":
+                cny_per_kg = (
+                    unit_price / Decimal(100) * exchange_rate
+                    / sale_manager.WEIGHT_IN_KG[transfer["price_unit"]]
+                )
+            elif price_currency == "USD":
+                cny_per_kg = (
+                    unit_price * exchange_rate
+                    / sale_manager.WEIGHT_IN_KG[transfer["price_unit"]]
+                )
+            else:
+                cny_per_kg = unit_price / sale_manager.WEIGHT_IN_KG[transfer["price_unit"]]
+            invoice_price = format(
+                cny_per_kg * sale_manager.WEIGHT_IN_KG["LB"], "f"
+            )
+            invoice_price_unit = "LB"
+            invoice_price_currency = "CNY"
+            currency = "CNY"
+        current_amount = sale_manager._sale_total(
+            invoice_price, invoice_price_unit,
+            transfer["net_weight_kg"], "KG", invoice_price_currency,
+        )
+        receipts = connection.execute(
+            """SELECT currency, SUM(amount) FROM receipts
+               WHERE sale_id = ? AND user_id = ? GROUP BY currency""",
+            (transfer["sale_id"], user_id),
+        ).fetchall()
+        receipt_amount = next(
+            (Decimal(str(amount)) for receipt_currency, amount in receipts
+             if receipt_currency == currency),
+            None,
+        )
+        if receipt_amount is None or len(receipts) != 1:
+            raise TransferApprovalError("Receipt amount is missing or currency mismatch")
+        previous = connection.execute(
+            """SELECT net_weight_kg FROM goods_transfers
+               WHERE sale_id = ? AND user_id = ? AND approved = 1 AND id != ?""",
+            (transfer["sale_id"], user_id, transfer_id),
+        ).fetchall()
+        previous_amount = sum((
+            Decimal(sale_manager._sale_total(
+                invoice_price, invoice_price_unit, weight, "KG",
+                invoice_price_currency,
+            ))
+            for (weight,) in previous
+        ), Decimal(0))
+        if receipt_amount - previous_amount < Decimal(current_amount):
+            raise TransferApprovalError("Receipt balance is insufficient")
+        if commit:
+            connection.execute(
+                """UPDATE goods_transfers SET approved = 1, approved_at = CURRENT_TIMESTAMP
+                   WHERE id = ?""",
+                (transfer_id,),
+            )
+        return {
+            "approved": True,
+            "receipt_amount": format(receipt_amount, "f"),
+            "transferred_amount": format(previous_amount, "f"),
+            "current_amount": current_amount,
+            "currency": currency,
+        }

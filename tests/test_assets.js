@@ -20,11 +20,12 @@ function element() {
 }
 
 test("waybill list table keeps cells on one line and scrolls horizontally", () => {
-	assert.match(assetsPage, /\.table-wrap \{ overflow-x: auto; \}/);
-	assert.match(assetsPage, /\.waybill-list-table \{ width: max-content; min-width: 100%; \}/);
+	assert.match(assetsPage, /href="new_sale\.html" data-i18n="sale\.create"/);
+	assert.match(assetsPage, /\.table-wrap\s*\{\s*overflow-x: auto;\s*\}/);
+	assert.match(assetsPage, /\.waybill-list-table\s*\{\s*width: max-content;\s*min-width: 100%;\s*\}/);
 	assert.match(
 		assetsPage,
-		/\.waybill-list-table th, \.waybill-list-table td \{ white-space: nowrap; \}/,
+		/\.waybill-list-table th,\s*\.waybill-list-table td\s*\{\s*white-space: nowrap;\s*\}/,
 	);
 });
 
@@ -57,6 +58,7 @@ test("assets page renders every user order and waybill", async () => {
 			async api(url) {
 				requests.push(url);
 				if (url === "/api/sales") return { sales: [] };
+				if (url === "/api/accounts") return { accounts: [] };
 				if (url === "/api/mail") return { emails: [{
 					id: 42, sender: "Sender <sender@example.com>", subject: "<unsafe>",
 					sent_at: "2026-12-01", attachment_count: 2,
@@ -126,13 +128,44 @@ test("assets page renders every user order and waybill", async () => {
 		const row = container.children[0].children[0].children[1].children[0];
 		assert.equal(row.children[5].textContent, "100 USC/LB");
 		const actions = row.children[10].children[0].children;
-		assert.equal(actions[0].href, "new_sale.html?id=5&sale=7");
+		assert.equal(actions[0].href, "sale_detail.html?id=7");
+		assert.equal(actions[0].textContent, "sale.view_details");
 		await actions[1].click();
 		assert.equal(calls.length, 1);
 		confirmed = true;
 		await actions[1].click();
 		assert.deepEqual(calls[1], ["/api/orders/5/sales/7", "DELETE"]);
 		assert.equal(container.children[0].textContent, "sale.empty");
+	});
+	await test("standalone sales use global edit and delete endpoints", async () => {
+		const container = element();
+		const calls = [];
+		const context = vm.createContext({
+			document: { addEventListener() {}, createElement: element },
+			App: {
+				t(key) { return key; },
+				async confirm() { return true; },
+				async api(url, options = {}) {
+					calls.push([url, options.method]);
+					return options.method === "DELETE" ? { ok: true } : { sales: [{
+						id: 8, order_id: null, order_ids: [], seller_name: "Seller",
+						buyer_name: "Buyer", product: "Cotton", currency: "USD",
+						price_unit: "MT", price_currency: "USD", unit_price: "1500",
+						quantity: "10", quantity_unit: "MT", total_amount: "15000.00",
+						delivery_date: "2027-01-10", waybills: [],
+					}] };
+				},
+			},
+			container,
+		});
+		vm.runInContext(app, context);
+		await vm.runInContext('loadSalesList(container, "/api/sales", "assets.html")', context);
+		const actions = container.children[0].children[0].children[1].children[0]
+			.children[10].children[0].children;
+		assert.equal(actions[0].href, "sale_detail.html?id=8");
+		await actions[1].click();
+		assert.equal(calls.some((call) =>
+			call[0] === "/api/sales/8" && call[1] === "DELETE"), true);
 	});
 	vm.runInContext(app, context);
 	vm.runInContext(
@@ -144,7 +177,9 @@ test("assets page renders every user order and waybill", async () => {
 
 	await vm.runInContext("initAssetsPage()", context);
 
-	assert.deepEqual(requests.sort(), ["/api/mail", "/api/orders", "/api/sales", "/api/waybills"]);
+	assert.deepEqual(requests.sort(), [
+		"/api/accounts", "/api/mail", "/api/orders", "/api/sales", "/api/waybills",
+	]);
 	const ordersTable = elements.get("assets-orders-list").children[0].children[0];
 	const waybillsTable = elements.get("assets-waybills-list").children[0].children[0];
 	assert.equal(ordersTable.children[1].children.length, 2);

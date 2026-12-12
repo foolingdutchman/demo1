@@ -47,6 +47,204 @@ async function initOrderDetailPage() {
 	let intermediarySelect;
 	let suppliers = [];
 	let salesProfitSaleParams;
+	let paymentRecords = null;
+	let currentProgress;
+
+	async function renderPayments() {
+		const data = await App.api(`/api/orders/${id}/payments`);
+		paymentRecords = data.payments || [];
+		renderPaymentTable(paymentRecords);
+		if (currentProgress) renderProgress(currentProgress);
+		const complete = (data.uploads || []).find((item) => item.analysis_status === "complete");
+		const pending = (data.uploads || []).some((item) => item.analysis_status === "pending");
+		if (pending) {
+			App.setNotice(App.t("payment.analyzing"));
+			setTimeout(pollPayments, 1000);
+		} else if (complete) {
+			showPaymentReview(complete);
+		}
+	}
+
+	function bindPaymentUpload() {
+		const upload = document.getElementById("order-payment-upload");
+		const input = document.getElementById("order-payment-file");
+		upload.onclick = () => input.click();
+		input.onchange = async () => {
+			const file = input.files?.[0];
+			if (!file) return;
+			upload.disabled = true;
+			const body = new FormData();
+			body.append("file", file);
+			try {
+				await App.api(`/api/orders/${id}/payments`, { method: "POST", body });
+				if (!order) await load();
+				await pollPayments();
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				upload.disabled = false;
+				input.value = "";
+			}
+		};
+	}
+
+	function renderPaymentTable(payments) {
+		const container = document.getElementById("order-payment-list");
+		if (!payments.length) {
+			container.textContent = App.t("payment.empty");
+			return;
+		}
+		container.replaceChildren();
+		const table = document.createElement("table");
+		table.className = "order-table";
+		const head = document.createElement("thead");
+		const headerRow = document.createElement("tr");
+		for (const key of [
+			"payment.date", "payment.amount", "payment.currency", "payment.exchange_rate", "payment.payer",
+			"payment.payee", "payment.file", "site.actions",
+		]) {
+			const cell = document.createElement("th");
+			cell.textContent = App.t(key);
+			headerRow.append(cell);
+		}
+		head.append(headerRow);
+		const body = document.createElement("tbody");
+		for (const payment of payments) {
+			const row = document.createElement("tr");
+			for (const value of [
+				payment.payment_date, payment.amount, payment.currency,
+				payment.exchange_rate ?? "—",
+				payment.payer, payment.payee, payment.source_filename,
+			]) {
+				const cell = document.createElement("td");
+				cell.textContent = value ?? "—";
+				row.append(cell);
+			}
+			const action = document.createElement("td");
+			const download = document.createElement("button");
+			download.type = "button";
+			download.textContent = App.t("order.document.download");
+			download.addEventListener("click", async () => {
+				try {
+					await App.download(
+						`/api/uploads/${payment.source_upload_id}/content?download=1`
+					);
+				} catch (error) {
+					handleUnauthorized(error, next);
+				}
+			});
+			action.append(download);
+			row.append(action);
+			body.append(row);
+		}
+		table.append(head, body);
+		container.append(table);
+	}
+
+	async function pollPayments() {
+		const data = await App.api(`/api/orders/${id}/payments`);
+		if ((data.uploads || []).some((item) => item.analysis_status === "pending")) {
+			setTimeout(pollPayments, 1000);
+			return;
+		}
+		App.setNotice("");
+		paymentRecords = data.payments || [];
+		renderPaymentTable(paymentRecords);
+		if (currentProgress) renderProgress(currentProgress);
+		const complete = (data.uploads || []).find((item) => item.analysis_status === "complete");
+		const failed = (data.uploads || []).find((item) => item.analysis_status === "failed");
+		if (failed) App.setNotice(App.t("payment.analysis_failed"));
+		else if (complete) showPaymentReview(complete);
+	}
+
+	function showPaymentReview(upload) {
+		const overlay = document.createElement("div");
+		overlay.className = "app-dialog-overlay";
+		const dialog = document.createElement("div");
+		dialog.className = "app-dialog";
+		const title = document.createElement("h2");
+		title.textContent = App.t("payment.review_title");
+		const form = document.createElement("form");
+		const fields = [];
+		const analysis = upload.analysis || {};
+		const initialCurrency = String(analysis.currency || "").toUpperCase();
+		for (const [name, label] of [
+			["receipt_date", "payment.date"], ["amount", "payment.amount"],
+			["currency", "payment.currency"], ["payer", "payment.payer"],
+			["payee", "payment.payee"], ["exchange_rate", "payment.exchange_rate"],
+		]) {
+			const wrapper = document.createElement("label");
+			wrapper.className = "review-field";
+			const text = document.createElement("span");
+			text.textContent = App.t(label);
+			const input = document.createElement("input");
+			input.name = name;
+			input.required = name !== "exchange_rate";
+			input.value = name === "exchange_rate"
+				? analysis.exchange_rate || (
+					initialCurrency === "USD" ? "1"
+						: initialCurrency === "CNY"
+							? order?.pricing_inputs?.fx_cny_per_usd ?? "" : ""
+				)
+				: analysis[name] || "";
+			if (name === "receipt_date") input.type = "date";
+			if (name === "amount" || name === "exchange_rate") {
+				input.type = "number";
+				input.min = "0";
+				input.step = "any";
+			}
+			wrapper.append(text, input);
+			form.append(wrapper);
+			fields.push(input);
+		}
+		const currencyInput = fields.find((field) => field.name === "currency");
+		const exchangeRateInput = fields.find((field) => field.name === "exchange_rate");
+		exchangeRateInput.readOnly = initialCurrency === "USD";
+		currencyInput.addEventListener("change", () => {
+			const currency = currencyInput.value.trim().toUpperCase();
+			exchangeRateInput.readOnly = currency === "USD";
+			exchangeRateInput.value = currency === "USD" ? "1"
+				: currency === "CNY" ? order?.pricing_inputs?.fx_cny_per_usd ?? "" : "";
+		});
+		const recognized = document.createElement("textarea");
+		recognized.value = upload.recognized_text || "";
+		recognized.readOnly = true;
+		form.append(recognized);
+		const actions = document.createElement("div");
+		actions.className = "app-dialog-actions";
+		const cancel = document.createElement("button");
+		cancel.type = "button";
+		cancel.className = "app-dialog-cancel";
+		cancel.textContent = App.t("site.cancel");
+		cancel.onclick = () => overlay.remove();
+		const save = document.createElement("button");
+		save.type = "submit";
+		save.className = "app-dialog-confirm";
+		save.textContent = App.t("profile.save");
+		actions.append(cancel, save);
+		form.append(actions);
+		form.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			save.disabled = true;
+			try {
+				await App.api(`/api/orders/${id}/payments/${upload.id}`, {
+					method: "PATCH",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(Object.fromEntries(
+						fields.map((field) => [field.name, field.value])
+					)),
+				});
+				overlay.remove();
+				await renderPayments();
+			} catch (error) {
+				handleUnauthorized(error, next);
+				save.disabled = false;
+			}
+		});
+		dialog.append(title, form);
+		overlay.append(dialog);
+		document.body.append(overlay);
+	}
 
 	function quotationConfig(product) {
 		const key = product === "cotton" ? "quotation_summary" : product;
@@ -262,7 +460,21 @@ async function initOrderDetailPage() {
 		]);
 	}
 	function renderProgress(progress) {
+		currentProgress = progress;
 		const metrics = orderProgressMetrics(progress, true);
+		const contractAmount = Number(order?.total_amount_usd);
+		let paidAmountUsd = 0;
+		for (const payment of paymentRecords || []) {
+			const amount = Number(payment.amount);
+			const currency = String(payment.currency || "").toUpperCase();
+			const rate = currency === "USD" ? 1 : Number(payment.exchange_rate);
+			if (Number.isFinite(amount) && amount > 0 && Number.isFinite(rate) && rate > 0) {
+				paidAmountUsd += amount / rate;
+			}
+		}
+		const paymentPercent = paymentRecords === null || !Number.isFinite(contractAmount)
+			|| contractAmount <= 0 ? null : paidAmountUsd / contractAmount * 100;
+		metrics.splice(1, 0, ["order.progress_payment", paymentPercent]);
 		progressContainer.replaceChildren();
 		const heading = document.createElement("h2");
 		heading.textContent = App.t("order.progress");
@@ -783,8 +995,10 @@ async function initOrderDetailPage() {
 			for (const input of [...quotationInputs.values(), ...pricingInputs.values(), benchmark, delivery, packageUnit]) input.disabled = false;
 		}
 	});
+	bindPaymentUpload();
 	try {
 		await Promise.all([load(), loadSuppliers()]);
+		await renderPayments();
 	} catch (error) {
 		handleUnauthorized(error, next);
 	}

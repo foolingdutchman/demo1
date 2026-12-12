@@ -1,33 +1,39 @@
 async function initNewSalePage() {
-	const idText = new URLSearchParams(location.search).get("id") || "";
+	const idText = new URLSearchParams(location.search).get("id");
 	const saleText = new URLSearchParams(location.search).get("sale");
-	const id = Number(idText);
+	const id = idText === null ? null : Number(idText);
 	const saleId = saleText === null ? null : Number(saleText);
-	if (!/^[1-9]\d*$/.test(idText) || !Number.isSafeInteger(id)
+	if ((idText !== null && (!/^[1-9]\d*$/.test(idText) || !Number.isSafeInteger(id)))
 		|| (saleText !== null && (!/^[1-9]\d*$/.test(saleText) || !Number.isSafeInteger(saleId)))) {
 		App.setNotice(App.t("order.not_found"));
 		return;
 	}
-	const next = `new_sale.html?id=${id}${saleId === null ? "" : `&sale=${saleId}`}`;
+	const next = `new_sale.html${id === null ? "" : `?id=${id}`}${saleId === null
+		? "" : `${id === null ? "?" : "&"}sale=${saleId}`}`;
 	if (!await initAuthenticatedPage(next)) return;
 	document.title = `${App.t("sale.title")} - ${App.t("site.title")}`;
-	document.getElementById("sale-back").href = `order_docs.html?id=${id}`;
-	document.getElementById("sale-order").textContent = App.t("order.number", { id });
+	const back = document.getElementById("sale-back");
+	back.href = id === null ? "assets.html" : `order_docs.html?id=${id}`;
+	back.textContent = App.t("site.back");
+	document.getElementById("sale-order").textContent = id === null
+		? App.t("sale.no_order") : App.t("order.number", { id });
 	const form = document.getElementById("sale-form");
 	const save = document.getElementById("sale-save");
 	const generateContract = document.getElementById("sale-generate-contract");
 	const buyer = document.getElementById("sale-buyer");
 	const seller = document.getElementById("sale-seller");
 	const status = document.getElementById("sale-status");
-	const list = document.getElementById("sale-list");
 	const waybillList = document.getElementById("sale-waybills");
 	const currentInfo = document.getElementById("sale-current-info");
+	const orderSummary = document.getElementById("sale-order-summary");
 	const priceTerm = document.getElementById("sale-price-term");
+	const product = document.getElementById("sale-product");
 	let suppliers = [];
 	let profiles = [];
 	let waybillInputs = [];
 	let loadedWaybills = [];
 	let loadedSales = [];
+	let loadedOrders = [];
 	let editingSale = null;
 	let currentSaleId = saleId;
 	if (saleId !== null) {
@@ -96,6 +102,84 @@ async function initNewSalePage() {
 			}
 		}
 		return availableWeight > 0n ? availableWeight : 0n;
+	}
+
+	function normalizeProduct(value) {
+		const normalized = String(value || "").trim().toLocaleLowerCase();
+		const aliases = {
+			"棉花": "cotton", cotton: "cotton",
+			"芝麻": "sesame", sesame: "sesame",
+			"花生": "peanut", peanut: "peanut",
+			"花生粕": "peanut_meal", peanut_meal: "peanut_meal",
+		};
+		return aliases[normalized] || normalized;
+	}
+
+	function waybillsForProduct(waybills, order = null) {
+		const products = new Set(
+			[order?.product, order?.source_quotation_product, order?.product_type, product.value]
+				.map(normalizeProduct).filter(Boolean),
+		);
+		return waybills.filter((waybill) => products.has(normalizeProduct(waybill.product)));
+	}
+
+	function selectProduct(value) {
+		const normalized = normalizeProduct(value);
+		if (![...product.children].some((option) => option.value === normalized)) {
+			addOption(product, normalized, String(value || normalized));
+		}
+		product.value = normalized;
+	}
+
+	function selectedAllocations() {
+		return waybillInputs.filter((item) => item.checkbox.checked).map((item) => ({
+			bl_number: item.number,
+			quantity: item.quantity.value,
+			quantity_unit: item.unit.value,
+		}));
+	}
+
+	function renderOrderSummary(allocations = selectedAllocations()) {
+		orderSummary.replaceChildren();
+		const heading = document.createElement("h3");
+		heading.textContent = App.t("sale.related_orders");
+		orderSummary.append(heading);
+		const byWaybill = new Map(loadedWaybills.map((waybill) => [waybill.BL_NUMBER, waybill]));
+		const sale = editingSale || loadedSales.find((item) => item.id === currentSaleId);
+		if (!allocations.length && sale?.waybills?.length) allocations = sale.waybills;
+		const totals = new Map();
+		for (const allocation of allocations) {
+			const waybill = byWaybill.get(allocation.bl_number);
+			const weight = weightInteger(allocation.quantity, allocation.quantity_unit);
+			if (!waybill || weight === null) continue;
+			totals.set(waybill.order_id, (totals.get(waybill.order_id) || 0n) + weight);
+		}
+		const associatedIds = new Set([...totals.keys()]);
+		for (const orderId of sale?.order_ids || []) associatedIds.add(orderId);
+		if (!associatedIds.size) {
+			const empty = document.createElement("p");
+			empty.textContent = App.t("sale.related_orders_empty");
+			orderSummary.append(empty);
+			return;
+		}
+		for (const orderId of associatedIds) {
+			const order = loadedOrders.find((item) => item.id === orderId);
+			const row = document.createElement("div");
+			row.className = "sale-order-row";
+			const title = document.createElement("strong");
+			title.textContent = `${App.t("order.number_heading")} #${orderId}`;
+			const details = document.createElement("p");
+			details.textContent = [
+				order?.product, order?.batch_number, order?.origin,
+				order?.quantity_tons != null ? `${order.quantity_tons} MT` : "",
+				order?.supplier_company_name,
+			].filter(Boolean).join(" · ") || App.t("order.not_found");
+			const allocated = document.createElement("p");
+			const weightKg = totals.get(orderId) || 0n;
+			allocated.textContent = `${App.t("sale.allocated_weight")}: ${formatWeight(weightKg / 100000000n)} KG`;
+			row.append(title, details, allocated);
+			orderSummary.append(row);
+		}
 	}
 
 	function refreshWaybillAvailability() {
@@ -167,7 +251,10 @@ async function initNewSalePage() {
 				quantity.disabled = !checkbox.checked;
 				quantity.required = checkbox.checked;
 				unit.disabled = !checkbox.checked;
+				renderOrderSummary();
 			});
+			quantity.addEventListener("input", () => renderOrderSummary());
+			unit.addEventListener("change", () => renderOrderSummary());
 			row.append(choice, quantityLabel, unitLabel);
 			waybillList.append(row);
 			waybillInputs.push({
@@ -179,33 +266,9 @@ async function initNewSalePage() {
 	}
 
 	async function loadSales() {
-		const data = await App.api(`/api/orders/${id}/sales`);
+		const data = await App.api(id === null ? "/api/sales" : `/api/orders/${id}/sales`);
 		if (!Array.isArray(data.sales)) throw new Error(App.t("sale.invalid"));
 		loadedSales = data.sales;
-		list.replaceChildren();
-		if (!data.sales.length) {
-			list.textContent = App.t("sale.empty");
-			return data.sales;
-		}
-
-		list.textContent = "";
-		for (const sale of data.sales) {
-			const row = document.createElement("div");
-			row.className = "sale-row";
-			row.textContent = [
-				`#${sale.id}`, sale.seller_name, sale.seller_address,
-				sale.buyer_name, sale.buyer_address, sale.product,
-				`${sale.unit_price} ${sale.price_currency || sale.currency}/${sale.price_unit}`,
-				sale.price_term_en && sale.price_term_zh
-					? `${sale.price_term_en} / ${sale.price_term_zh}` : "",
-				`${sale.quantity} ${sale.quantity_unit}`,
-				(sale.waybills || []).map((item) =>
-					`${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", "),
-				`${App.t("sale.total_amount")}: ${sale.total_amount} ${sale.currency}`,
-				sale.delivery_date,
-			].filter(Boolean).join(" · ");
-			list.append(row);
-		}
 		return data.sales;
 	}
 
@@ -239,6 +302,7 @@ async function initNewSalePage() {
 		const [priceCurrency, priceUnit] = document.getElementById("sale-unit").value.split("/");
 		return {
 			buyer_id: buyer.value, seller_id: seller.value,
+			product: product.value.trim(),
 			currency: priceCurrency === "USC" ? "USD" : priceCurrency,
 			price_currency: priceCurrency,
 			price_unit: priceUnit,
@@ -302,6 +366,7 @@ async function initNewSalePage() {
 			fields.delivery_date ? `${App.t("sale.delivery")}: ${fields.delivery_date}` : "",
 		].filter(Boolean);
 		currentInfo.textContent = values.length ? values.join("\n") : App.t("sale.current_information_empty");
+		renderOrderSummary();
 	}
 
 	function prefillSale(sales) {
@@ -334,6 +399,7 @@ async function initNewSalePage() {
 		document.getElementById("sale-delivery-place-zh").value = editingSale.delivery_place_zh || "";
 		document.getElementById("sale-quantity").value = editingSale.quantity;
 		document.getElementById("sale-quantity-unit").value = editingSale.quantity_unit;
+		selectProduct(editingSale.product || "");
 		document.getElementById("sale-delivery").value = editingSale.delivery_date;
 		for (const allocation of editingSale.waybills || []) {
 			const item = waybillInputs.find((entry) => entry.number === allocation.bl_number);
@@ -409,14 +475,17 @@ async function initNewSalePage() {
 			}
 			allocated += weight;
 		}
-		if (!fields.waybills.length || totalWeight === null || allocated !== totalWeight) {
+		if (fields.waybills.length && (totalWeight === null || allocated !== totalWeight)) {
 			App.setNotice(App.t("sale.waybill_invalid"));
 			return null;
 		}
 		save.disabled = true;
 		generateContract.disabled = true;
 		try {
-			const result = await App.api(`/api/orders/${id}/sales${saleId === null ? "" : `/${saleId}`}`, {
+			const endpoint = id === null
+				? `/api/sales${saleId === null ? "" : `/${saleId}`}`
+				: `/api/orders/${id}/sales${saleId === null ? "" : `/${saleId}`}`;
+			const result = await App.api(endpoint, {
 				method: saleId === null ? "POST" : "PATCH", headers: { "Content-Type": "application/json" },
 				body: JSON.stringify(fields),
 			});
@@ -443,13 +512,14 @@ async function initNewSalePage() {
 			}
 			refreshWaybillAvailability();
 			renderCurrentInfo();
+			renderOrderSummary();
 			return savedSaleId;
 		} catch (error) {
 			handleUnauthorized(error, next);
 			return null;
 		} finally {
 			save.disabled = false;
-			generateContract.disabled = false;
+			generateContract.disabled = id === null;
 		}
 	}
 
@@ -460,7 +530,7 @@ async function initNewSalePage() {
 
 	generateContract.addEventListener("click", async () => {
 		const fields = currentFields();
-		if (saleId === null && isSavedSaleUnchanged(fields)) {
+		if (id !== null && saleId === null && isSavedSaleUnchanged(fields)) {
 			generateContract.disabled = true;
 			try {
 				await App.download(`/api/orders/${id}/sales/${currentSaleId}/contract`);
@@ -472,7 +542,7 @@ async function initNewSalePage() {
 			}
 			return;
 		}
-		if (!form.reportValidity || form.reportValidity()) {
+		if (id !== null && (!form.reportValidity || form.reportValidity())) {
 			await saveCurrentSale(true);
 		}
 	});
@@ -552,24 +622,42 @@ async function initNewSalePage() {
 	}
 
 	try {
-		const [orderData, supplierData, documentData] = await Promise.all([
-			App.api(`/api/orders/${id}`), App.api("/api/suppliers"),
-			App.api(`/api/orders/${id}/documents`), loadProfiles(),
+		const [orderData, supplierData, waybillData, ordersData] = await Promise.all([
+			id === null ? Promise.resolve({ order: null }) : App.api(`/api/orders/${id}`),
+			App.api("/api/suppliers"),
+			App.api("/api/waybills"), App.api("/api/orders"), loadProfiles(),
 		]);
-		if (!orderData.order || !Array.isArray(supplierData.suppliers)
-			|| !Array.isArray(documentData.waybills)
-			|| documentData.waybills.some((item) => typeof item.BL_NUMBER !== "string" || !item.BL_NUMBER)) {
+		if ((id !== null && !orderData.order) || !Array.isArray(supplierData.suppliers)
+			|| !Array.isArray(waybillData.waybills)
+			|| !Array.isArray(ordersData.orders)
+			|| waybillData.waybills.some((item) => typeof item.BL_NUMBER !== "string" || !item.BL_NUMBER)) {
 			throw new Error(App.t("sale.invalid"));
 		}
-		loadedWaybills = documentData.waybills;
+		loadedWaybills = waybillsForProduct(waybillData.waybills, orderData.order);
+		loadedOrders = ordersData.orders;
+		if (orderData.order) selectProduct(
+			orderData.order.source_quotation_product || orderData.order.product_type || orderData.order.product
+		);
 		suppliers = supplierData.suppliers;
 		setBuyerOptions();
 		const sales = await loadSales();
+		if (saleId !== null) {
+			const sale = sales.find((item) => item.id === saleId);
+			if (sale) {
+				selectProduct(sale.product || product.value);
+				loadedWaybills = waybillsForProduct(waybillData.waybills, orderData.order);
+			}
+		}
 		renderWaybills(loadedWaybills);
 		if (saleId !== null) prefillSale(sales);
 		renderCurrentInfo();
 		save.disabled = false;
-		generateContract.disabled = false;
+		generateContract.disabled = id === null;
+		product.addEventListener("change", () => {
+			loadedWaybills = waybillsForProduct(waybillData.waybills, orderData.order);
+			renderWaybills(waybillsForProduct(waybillData.waybills, orderData.order));
+			renderOrderSummary([]);
+		});
 	} catch (error) {
 		handleUnauthorized(error, next);
 	}

@@ -22,6 +22,7 @@ import api_server
 import db_manager
 import goods_transfer
 import sale_invoice
+import receipt_manager
 import docs_analysis.excel_analysis as excel_analysis
 import docs_analysis.image_analysis as image_analysis
 import order_manager
@@ -90,6 +91,29 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertTrue(
             {"ai_analysis", "ai_model", "ai_analyzed_at"}.issubset(columns)
         )
+
+    def test_order_payment_exchange_rates_migrate_for_existing_records(self):
+        with closing(sqlite3.connect(":memory:")) as connection, connection:
+            connection.execute(
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY, pricing_inputs TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO orders VALUES (1, '{\"fx_cny_per_usd\": \"6.7\"}')"
+            )
+            connection.execute(
+                """CREATE TABLE payments (
+                    id INTEGER PRIMARY KEY, order_id INTEGER, currency TEXT
+                )"""
+            )
+            connection.executemany(
+                "INSERT INTO payments (id, order_id, currency) VALUES (?, 1, ?)",
+                [(1, "CNY"), (2, "USD"), (3, "EUR")],
+            )
+            db_manager.initialize_payments(connection)
+            rates = dict(connection.execute(
+                "SELECT currency, exchange_rate FROM payments ORDER BY id"
+            ))
+        self.assertEqual(rates, {"CNY": 6.7, "USD": 1.0, "EUR": None})
 
     def test_company_chinese_fields_migrate_legacy_profiles(self):
         legacy_database = Path(self.temp_dir.name) / "legacy_profiles.db"
@@ -630,6 +654,8 @@ class ApiIntegrationTests(unittest.TestCase):
                 "related_documents": [],
                 "sales": [],
                 "waybills": [],
+                "goods_transfers": [],
+                "sale_invoices": [],
                 "has_intermediary": False,
             },
         )
@@ -1451,7 +1477,6 @@ class ApiIntegrationTests(unittest.TestCase):
             "waybills": allocations,
         }
         invalid = [
-            [],
             [allocations[0], allocations[0]],
             [{**allocations[0], "quantity": "0"}, allocations[1]],
             [{**allocations[0], "quantity": "0.500001"}, allocations[1]],
@@ -1663,10 +1688,287 @@ class ApiIntegrationTests(unittest.TestCase):
         saved = json.loads(self.request("/api/sales").read())["sales"][0]
         self.assertEqual((saved["price_currency"], saved["total_amount"]), ("USC", "123.46"))
 
+    def test_sale_can_link_multiple_same_product_orders_and_defer_waybills(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body({
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "", "cny_bank_account": "",
+        }), headers).code, 200)
+        buyer_response = self.request("/api/suppliers", "POST", body({
+            "short_name": "BUY", "company_name": "Buyer",
+            "company_address": "Address", "bank_account": "",
+        }), headers)
+        buyer_id = str(json.loads(buyer_response.read())["supplier"]["id"])
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.executemany(
+                """INSERT INTO orders
+                   (user_id, product, benchmark_source, quantity_tons,
+                    supplier_price_usd_per_ton, supplier_quote_basis,
+                    pricing_inputs, pricing_result)
+                   VALUES (1, ?, 'manual', 1, 1000, 'CIF', '{}', '{}')""",
+                [("Cotton",), ("Cotton",), ("Sesame",)],
+            )
+            connection.executemany(
+                "INSERT INTO waybills (BL_NUMBER, order_id, product) VALUES (?, ?, ?)",
+                [("BL-A", 1, "Cotton"), ("BL-B", 2, "Cotton"), ("BL-C", 3, "Sesame")],
+            )
+        fields = {
+            "buyer_id": buyer_id, "seller_id": "default", "currency": "USD",
+            "price_unit": "MT", "unit_price": "100", "quantity": "2",
+            "quantity_unit": "MT", "delivery_date": "2027-01-10",
+            "waybills": [
+                {"bl_number": "BL-A", "quantity": "1", "quantity_unit": "MT"},
+                {"bl_number": "BL-B", "quantity": "1", "quantity_unit": "MT"},
+            ],
+        }
+        response = self.request("/api/orders/1/sales", "POST", body(fields), headers)
+        self.assertEqual(response.code, 201)
+        sale_id = json.loads(response.read())["sale"]["id"]
+        for order_id in (1, 2):
+            sale = json.loads(self.request(f"/api/orders/{order_id}/sales").read())["sales"][0]
+            self.assertEqual(sale["id"], sale_id)
+            self.assertEqual(sale["order_ids"], [1, 2])
+        invalid = {
+            **fields,
+            "waybills": [
+                {"bl_number": "BL-A", "quantity": "1", "quantity_unit": "MT"},
+                {"bl_number": "BL-C", "quantity": "1", "quantity_unit": "MT"},
+            ],
+        }
+        self.assertEqual(
+            self.request(f"/api/orders/1/sales/{sale_id}", "PATCH", body(invalid), headers).code,
+            400,
+        )
+        unassigned = {**fields, "waybills": []}
+        response = self.request("/api/orders/1/sales", "POST", body(unassigned), headers)
+        self.assertEqual(response.code, 201)
+        unassigned_id = json.loads(response.read())["sale"]["id"]
+        listed = json.loads(self.request("/api/orders/1/sales").read())["sales"]
+        deferred = next(item for item in listed if item["id"] == unassigned_id)
+        self.assertEqual(deferred["order_ids"], [1])
+        self.assertEqual(deferred["waybills"], [])
+        self.assertEqual(json.loads(
+            self.request("/api/orders/2/sales").read()
+        )["sales"][0]["id"], sale_id)
+
+    def test_sale_can_be_created_edited_and_deleted_without_an_order(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        self.assertEqual(self.request("/api/user-profile", "PATCH", body({
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "", "cny_bank_account": "",
+        }), headers).code, 200)
+        buyer = self.request("/api/suppliers", "POST", body({
+            "short_name": "BUY", "company_name": "Buyer",
+            "company_address": "Address", "bank_account": "",
+        }), headers)
+        buyer_id = str(json.loads(buyer.read())["supplier"]["id"])
+        fields = {
+            "buyer_id": buyer_id, "seller_id": "default", "product": "Cotton",
+            "currency": "USD", "price_unit": "MT", "unit_price": "1500",
+            "quantity": "10", "quantity_unit": "MT",
+            "delivery_date": "2027-01-10", "waybills": [],
+        }
+        response = self.request("/api/sales", "POST", body(fields), headers)
+        self.assertEqual(response.code, 201)
+        sale_id = json.loads(response.read())["sale"]["id"]
+        sale = json.loads(self.request("/api/sales").read())["sales"][0]
+        self.assertIsNone(sale["order_id"])
+        self.assertEqual(sale["order_ids"], [])
+        self.assertEqual(sale["waybills"], [])
+        self.assertEqual(
+            self.request(
+                f"/api/sales/{sale_id}", "PATCH",
+                body({**fields, "quantity": "12"}), headers,
+            ).code,
+            200,
+        )
+        self.assertEqual(
+            json.loads(self.request("/api/sales").read())["sales"][0]["quantity"],
+            "12",
+        )
+        self.assertEqual(
+            self.request(f"/api/sales/{sale_id}", "DELETE").code,
+            200,
+        )
+        self.assertEqual(json.loads(self.request("/api/sales").read())["sales"], [])
+
+    def test_upload_sale_receipt_recognizes_and_persists_file(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        self.request("/api/user-profile", "PATCH", body({
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "", "cny_bank_account": "",
+        }), headers)
+        buyer = self.request("/api/suppliers", "POST", body({
+            "short_name": "BUY", "company_name": "Buyer",
+            "company_address": "Address", "bank_account": "",
+        }), headers)
+        buyer_id = str(json.loads(buyer.read())["supplier"]["id"])
+        sale = self.request("/api/sales", "POST", body({
+            "buyer_id": buyer_id, "seller_id": "default", "product": "cotton",
+            "currency": "CNY", "price_unit": "KG", "unit_price": "2",
+            "quantity": "10", "quantity_unit": "KG",
+            "delivery_date": "2027-01-10", "waybills": [],
+        }), headers)
+        sale_id = json.loads(sale.read())["sale"]["id"]
+        boundary = "receipt-boundary"
+        upload = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="receipt.pdf"\r\n'
+            "Content-Type: application/pdf\r\n\r\n"
+            f"receipt\r\n--{boundary}--\r\n"
+        ).encode()
+        recognized = {
+            "receipt_date": "2026-12-12", "amount": "1200.00",
+            "currency": "CNY", "payer": "Buyer",
+            "payee": "Seller", "recognized_text": "receipt",
+        }
+        class PendingThread:
+            def __init__(self, target, args, daemon):
+                pass
+            def start(self):
+                pass
+        with patch.object(receipt_manager, "analyze_receipt", return_value=recognized), patch.object(
+            api_server.threading, "Thread", PendingThread
+        ):
+            response = self.request(
+                f"/api/sales/{sale_id}/receipts", "POST", upload,
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+        self.assertEqual(response.code, 202)
+        upload = json.loads(response.read())["upload"]
+        self.assertEqual(upload["sale_id"], sale_id)
+        db_manager.complete_sale_receipt_analysis(upload["id"], 1, recognized)
+        confirmed = self.request(
+            f"/api/sales/{sale_id}/receipts/{upload['id']}", "PATCH",
+            body({key: recognized[key] for key in (
+                "receipt_date", "amount", "currency", "payer", "payee"
+            )}), headers,
+        )
+        self.assertEqual(confirmed.code, 200)
+        listed = json.loads(self.request(f"/api/sales/{sale_id}/receipts").read())["receipts"]
+        self.assertEqual(listed[0]["source_upload_id"], upload["source_upload_id"])
+        file_response = self.request(
+            f"/api/uploads/{upload['source_upload_id']}/content?download=1"
+        )
+        self.assertEqual(file_response.read(), b"receipt")
+
+    def test_receipt_text_parser_extracts_chinese_bank_receipt(self):
+        parsed = receipt_manager.parse_receipt_text(
+            "银行回单\n交易日期：2026年12月12日\n"
+            "付款人：采购商有限公司\n收款人：销售商有限公司\n"
+            "收款金额：人民币 12,345.67 元"
+        )
+        self.assertEqual(parsed, {
+            "receipt_date": "2026-12-12",
+            "amount": "12345.67",
+            "currency": "CNY",
+            "payer": "采购商有限公司",
+            "payee": "销售商有限公司",
+        })
+        parsed = receipt_manager.parse_receipt_text(
+            "电子回单\n交易日期\n20261212\n币种\n人民币\n"
+            "交易金额（元）\n12,345.67\n"
+            "付款人名称\n采购商有限公司\n收款人名称\n销售商有限公司"
+        )
+        self.assertEqual(parsed["receipt_date"], "2026-12-12")
+        self.assertEqual(parsed["amount"], "12345.67")
+        self.assertEqual(parsed["currency"], "CNY")
+        self.assertEqual(parsed["payer"], "采购商有限公司")
+        self.assertEqual(parsed["payee"], "销售商有限公司")
+
+    def test_receipt_validation_defaults_cny_rate_and_accepts_manual_rates(self):
+        fields = {
+            "receipt_date": "2026-12-12", "amount": "900",
+            "currency": "CNY", "payer": "Buyer", "payee": "Seller",
+        }
+        payment = receipt_manager.validate_receipt_fields(
+            fields, default_exchange_rate="6.7", include_exchange_rate=True
+        )
+        self.assertEqual(payment["exchange_rate"], "6.7")
+        fields["currency"] = "EUR"
+        self.assertIsNone(receipt_manager.validate_receipt_fields(
+            fields, include_exchange_rate=True
+        )["exchange_rate"])
+        fields["exchange_rate"] = "0.92"
+        self.assertEqual(
+            receipt_manager.validate_receipt_fields(
+                fields, include_exchange_rate=True
+            )["exchange_rate"], "0.92"
+        )
+
+    def test_order_payment_upload_is_reviewed_before_saved(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons,
+                    supplier_price_usd_per_ton, supplier_quote_basis,
+                    pricing_inputs, pricing_result)
+                   VALUES (1, 'manual', 1, 1000, 'CIF',
+                           '{"fx_cny_per_usd": "6.7"}', '{}')"""
+            )
+        boundary = "payment-boundary"
+        upload = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="payment.pdf"\r\n'
+            "Content-Type: application/pdf\r\n\r\n"
+            f"payment\r\n--{boundary}--\r\n"
+        ).encode()
+        class PendingThread:
+            def __init__(self, target, args, daemon):
+                pass
+            def start(self):
+                pass
+        with patch.object(api_server.threading, "Thread", PendingThread):
+            response = self.request(
+                "/api/orders/1/payments", "POST", upload,
+                {"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+        self.assertEqual(response.code, 202)
+        upload_id = json.loads(response.read())["upload"]["id"]
+        analysis = {
+            "receipt_date": "2026-12-12", "amount": "900",
+            "currency": "CNY", "payer": "Seller", "payee": "Supplier",
+            "recognized_text": "payment",
+        }
+        db_manager.complete_order_payment_analysis(upload_id, 1, analysis)
+        response = self.request(
+            f"/api/orders/1/payments/{upload_id}", "PATCH",
+            body({key: analysis[key] for key in (
+                "receipt_date", "amount", "currency", "payer", "payee"
+            )}), headers,
+        )
+        self.assertEqual(response.code, 200)
+        listed = json.loads(self.request("/api/orders/1/payments").read())
+        self.assertEqual(listed["payments"][0]["amount"], 900)
+        self.assertEqual(listed["payments"][0]["exchange_rate"], 6.7)
+        self.assertEqual(listed["payments"][0]["order_id"], 1)
+
+    def test_scanned_pdf_receipt_falls_back_to_ocr_for_editable_result(self):
+        with patch("docs_analysis.pdf_analysis.extract_pdf_text", return_value=(1, "")), patch(
+            "docs_analysis.image_analysis.extract_document_ocr_text",
+            return_value="银行回单\n交易日期：2026-12-12\n付款人：Buyer\n收款人：Seller",
+        ):
+            result = receipt_manager.analyze_receipt("receipt.pdf", b"pdf")
+        self.assertEqual(result["receipt_date"], "2026-12-12")
+        self.assertEqual(result["payer"], "Buyer")
+        self.assertEqual(result["payee"], "Seller")
+        self.assertEqual(result["amount"], "")
+
     def test_sales_columns_migrate_legacy_database(self):
         with closing(sqlite3.connect(":memory:")) as connection, connection:
-            connection.execute("CREATE TABLE sales (id INTEGER PRIMARY KEY, price_unit TEXT, quantity TEXT)")
-            connection.execute("INSERT INTO sales VALUES (1, 'LB', '10')")
+            connection.execute(
+                "CREATE TABLE sales (id INTEGER PRIMARY KEY, order_id INTEGER, price_unit TEXT, quantity TEXT)"
+            )
+            connection.execute("INSERT INTO sales VALUES (1, 9, 'LB', '10')")
             db_manager.initialize_sales(connection)
             db_manager.initialize_sales(connection)
             self.assertEqual(
@@ -1675,6 +1977,12 @@ class ApiIntegrationTests(unittest.TestCase):
                     "price_term, delivery_place, delivery_place_zh FROM sales"
                 ).fetchone(),
                 ("LB", "10", None, None, None, None, None, None, None),
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT sale_id, order_id FROM sale_orders"
+                ).fetchall(),
+                [(1, 9)],
             )
 
     def test_auth_manager_preserves_login_and_logout_api_behavior(self):
@@ -2504,11 +2812,11 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertTrue(first["invoice_no"].endswith("-001"))
         self.assertTrue(second["invoice_no"].endswith("-002"))
         self.assertEqual((first["payable_weight_kg"], first["payable_amount"], first["currency"]),
-                         ("300", "600.00", "CNY"))
+                         ("300", "600.01", "CNY"))
         pdf = self.request(f"/api/orders/1/sale-invoices/{first['id']}/invoice")
         self.assertEqual(pdf.headers.get_content_type(), "application/pdf")
         text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf.read())).pages)
-        for expected in ("333.333", "666.67", "300", "600.00", first["invoice_no"]):
+        for expected in ("333.333", "666.68", "300", "600.01", first["invoice_no"]):
             self.assertIn(expected, text)
         pdf = self.request(f"/api/orders/1/sale-invoices/{first['id']}/packing-list")
         text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf.read())).pages)
@@ -2568,6 +2876,67 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(self.request("/api/orders/1/waybills/BL-NEW/sale-invoices", "POST", body(new_request), headers).code, 201)
         self.assertTrue(db_manager.list_sale_invoices(1, 1)[0]["invoice_no"].endswith("-004"))
 
+    def test_cotton_sale_invoice_reads_exchange_rate_from_stored_json(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        self.request("/api/user-profile", "PATCH", body({
+            "company_name": "Seller", "company_address": "Address",
+            "foreign_bank_account": "", "cny_bank_account": "",
+        }), headers)
+        buyer = self.request("/api/suppliers", "POST", body({
+            "short_name": "BUY", "company_name": "Buyer",
+            "company_address": "Address", "bank_account": "",
+        }), headers)
+        buyer_id = str(json.loads(buyer.read())["supplier"]["id"])
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, product, source_quotation_product, benchmark_source,
+                    quantity_tons, supplier_price_usd_per_ton, supplier_quote_basis,
+                    pricing_inputs, pricing_result)
+                   VALUES (1, 'Cotton', 'cotton', 'manual', 1, 1000, 'CIF',
+                           '{"fx_cny_per_usd":"7.1"}', '{}')"""
+            )
+            connection.execute(
+                "INSERT INTO waybills (BL_NUMBER, order_id, BL_NET_WEIGHT, WEIGHT_UNIT) "
+                "VALUES ('BL-FX', 1, '1000', 'KG')"
+            )
+        sale = {
+            "buyer_id": buyer_id, "seller_id": "default", "currency": "USD",
+            "price_currency": "USC", "price_unit": "LB", "unit_price": "75",
+            "quantity": "1000", "quantity_unit": "KG",
+            "delivery_date": "2027-01-10",
+            "waybills": [{"bl_number": "BL-FX", "quantity": "1000", "quantity_unit": "KG"}],
+        }
+        created = self.request("/api/orders/1/sales", "POST", body(sale), headers)
+        sale_id = json.loads(created.read())["sale"]["id"]
+        receipt = {
+            "weight_unit": "KG", "total_net_weight": "1000",
+            "total_gross_weight": "1020", "total_package_count": "20",
+            "containers": [{
+                "container_number": "FX1", "net_weight": "1000",
+                "gross_weight": "1020", "package_count": "20",
+            }],
+        }
+        document = db_manager.create_order_related_document(
+            1, 1, "manifest.xlsx", "application/vnd.ms-excel", b"x"
+        )
+        db_manager.update_order_related_analysis(document["id"], 1, 1, {
+            "category": "warehouse_manifest", "fields": {"BL_NUMBER": "BL-FX"},
+            "waybill": {"BL_NUMBER": "BL-FX", "BL_NET_WEIGHT": "1000", "WEIGHT_UNIT": "KG"},
+            "warehouse_receipt": receipt,
+        })
+        response = self.request(
+            "/api/orders/1/waybills/BL-FX/sale-invoices", "POST",
+            body({"sale_id": str(sale_id), "containers": [{"container_number": "FX1"}]}),
+            headers,
+        )
+        self.assertEqual(response.code, 201)
+        invoice = db_manager.list_sale_invoices(1, 1)[0]
+        self.assertEqual(invoice["currency"], "CNY")
+        self.assertEqual(invoice["payable_amount"], "11739.62")
+
     def test_goods_transfer_product_placeholder_and_legacy_template(self):
         template = Path(self.temp_dir.name) / "transfer.xlsx"
         values = {
@@ -2585,6 +2954,82 @@ Gross/Net Weight: 120000/98500 KGS
                 pdf = goods_transfer._render_pdf(values)
             text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf)).pages)
             self.assertIn("芝麻", text)
+
+    def test_transfer_approval_checks_receipts_and_locks_documents(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, product, source_quotation_product, benchmark_source,
+                    quantity_tons, supplier_price_usd_per_ton, supplier_quote_basis,
+                    pricing_inputs, pricing_result)
+                   VALUES (1, 'Cotton', 'cotton', 'manual', 1, 1000, 'CIF', '{}', '{}')"""
+            )
+            sale_id = connection.execute(
+                """INSERT INTO sales
+                   (order_id, user_id, buyer_id, seller_name, seller_address,
+                    buyer_name, buyer_address, product, currency, price_unit,
+                    unit_price, quantity, delivery_date)
+                   VALUES (1, 1, 1, 'Seller', 'Address', 'Buyer', 'Address',
+                           'Cotton', 'CNY', 'KG', '1', '200', '2027-01-10')"""
+            ).lastrowid
+            document_id = connection.execute(
+                """INSERT INTO order_related_documents
+                   (order_id, user_id, filename, content_type, size_bytes,
+                    category, analysis_status, content)
+                   VALUES (1, 1, 'transfer.pdf', 'application/pdf', 3,
+                           'goods_transfer_notice', 'complete', X'706466')"""
+            ).lastrowid
+            transfer_id = connection.execute(
+                """INSERT INTO goods_transfers
+                   (document_id, order_id, user_id, sale_id, BL_NUMBER, net_weight_kg)
+                   VALUES (?, 1, 1, ?, 'BL-1', '50')""",
+                (document_id, sale_id),
+            ).lastrowid
+            invoice_id = connection.execute(
+                """INSERT INTO sale_invoices
+                   (order_id, user_id, sale_id, buyer_name, BL_NUMBER, invoice_no,
+                    payable_weight_kg, payable_amount, currency, invoice_pdf, packing_pdf)
+                   VALUES (1, 1, ?, 'Buyer', 'BL-1', 'LOCK-INVOICE',
+                           '50', '50', 'CNY', X'00', X'00')""",
+                (sale_id,),
+            ).lastrowid
+            connection.execute(
+                """INSERT INTO sale_invoice_containers
+                   (invoice_id, order_id, BL_NUMBER, container_number)
+                   VALUES (?, 1, 'BL-1', 'BOX1')""",
+                (invoice_id,),
+            )
+            connection.execute(
+                """INSERT INTO goods_transfer_containers
+                   (transfer_id, order_id, BL_NUMBER, container_number)
+                   VALUES (?, 1, 'BL-1', 'BOX1')""",
+                (transfer_id,),
+            )
+            upload_id = connection.execute(
+                """INSERT INTO uploads
+                   (user_id, filename, content_type, size_bytes, content)
+                   VALUES (1, 'receipt.pdf', 'application/pdf', 3, X'706466')"""
+            ).lastrowid
+            connection.execute(
+                """INSERT INTO receipts
+                   (user_id, order_id, sale_id, receipt_date, source_upload_id,
+                    source_filename, amount, currency, payer, payee)
+                   VALUES (1, 1, ?, '2026-12-12', ?, 'receipt.pdf',
+                           49.99, 'CNY', 'Buyer', 'Seller')""",
+                (sale_id, upload_id),
+            )
+        with self.assertRaises(goods_transfer.TransferApprovalError):
+            goods_transfer.approve_transfer(1, 1, transfer_id)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE receipts SET amount = 50 WHERE sale_id = ?", (sale_id,))
+        preview = goods_transfer.approve_transfer(1, 1, transfer_id)
+        self.assertEqual(preview["current_amount"], "50.00")
+        goods_transfer.approve_transfer(1, 1, transfer_id, commit=True)
+        self.assertEqual(
+            db_manager.delete_order_related_document(1, 1, document_id), 0
+        )
+        self.assertEqual(db_manager.delete_sale_invoice(1, 1, invoice_id), 0)
 
     def test_goods_transfer_tracks_delivery_and_rolls_back_on_delete(self):
         headers = {"Content-Type": "application/json"}
@@ -2641,6 +3086,21 @@ Gross/Net Weight: 120000/98500 KGS
         response = self.request("/api/orders/1/sales", "POST", body(second_sale), headers)
         self.assertEqual(response.code, 201)
         other_sale_id = json.loads(response.read())["sale"]["id"]
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            cursor = connection.execute(
+                """INSERT INTO sale_invoices
+                   (order_id, user_id, sale_id, buyer_name, BL_NUMBER, invoice_no,
+                    payable_weight_kg, payable_amount, currency, invoice_pdf, packing_pdf)
+                   VALUES (1, 1, ?, 'Buyer', 'BL-1', 'INV-TRANSFER', '500', '500',
+                           'CNY', X'00', X'00')""",
+                (sale_id,),
+            )
+            connection.executemany(
+                """INSERT INTO sale_invoice_containers
+                   (invoice_id, order_id, BL_NUMBER, container_number)
+                   VALUES (?, 1, 'BL-1', ?)""",
+                [(cursor.lastrowid, "AAA1"), (cursor.lastrowid, "BBB2")],
+            )
         path = "/api/orders/1/waybills/BL-1/goods-transfers"
         request = {"sale_id": str(sale_id), "container_number": "", "custodian": "青岛仓库", "date": "2026-12-06"}
         with self.assertRaises(goods_transfer.TransferError):
@@ -2684,7 +3144,7 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(db_manager.list_waybills(1, 1)[0]["warehouse_receipt"], receipt)
         documents = db_manager.list_order_related_documents(1, 1)
         self.assertEqual(next(d for d in documents if d["id"] == other_doc["id"])["analysis"]["waybill_error"],
-                         "warehouse_transfer_locked")
+                         "warehouse_invoice_locked")
         self.assertEqual(outbound(), 60)
         self.assertEqual(self.request(path, "POST", body(request), headers).code, 400)
         self.assertEqual(self.request(path, "POST", body({**request, "container_number": ""}), headers).code, 400)
@@ -2848,6 +3308,21 @@ Gross/Net Weight: 120000/98500 KGS
                 "delivery_date": "2027-01-10",
                 "waybills": [{"bl_number": "BL-1", "quantity": "510", "quantity_unit": "KG"}]}
         sale_id = json.loads(self.request("/api/orders/1/sales", "POST", body(sale), headers).read())["sale"]["id"]
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            cursor = connection.execute(
+                """INSERT INTO sale_invoices
+                   (order_id, user_id, sale_id, buyer_name, BL_NUMBER, invoice_no,
+                    payable_weight_kg, payable_amount, currency, invoice_pdf, packing_pdf)
+                   VALUES (1, 1, ?, 'Buyer', 'BL-1', 'INV-MULTI', '615', '615',
+                           'CNY', X'00', X'00')""",
+                (sale_id,),
+            )
+            connection.executemany(
+                """INSERT INTO sale_invoice_containers
+                   (invoice_id, order_id, BL_NUMBER, container_number)
+                   VALUES (?, 1, 'BL-1', ?)""",
+                [(cursor.lastrowid, f"BOX{i}") for i in range(6)],
+            )
         path = "/api/orders/1/waybills/BL-1/goods-transfers"
         request = {"sale_id": str(sale_id), "custodian": "青岛仓库", "date": "2026-12-06",
                    "containers": [{"container_number": f"BOX{i}"} for i in range(5)]}

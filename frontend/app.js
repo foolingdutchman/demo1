@@ -24,6 +24,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 			await initOrderDocumentsPage();
 		} else if (page === "new-sale") {
 			await initNewSalePage();
+		} else if (page === "sale-detail") {
+			await initSaleDetailPage();
 		} else if (page === "user-info") {
 			await initUserInfoPage();
 		} else if (page === "supplier") {
@@ -1238,7 +1240,7 @@ async function initLoginPage() {
 				}),
 			});
 			const next = query.get("next") || "assets.html";
-			const safeNext = /^(?:\/?assets\.html|\/?list\.html|\/?quotations\.html|\/?book_order\.html(?:\?product=(?:cotton|sesame|peanut|peanut_meal))?|\/?order\.html|\/?(?:detail|order_detail|new_sale)\.html\?id=\d+|\/?financial_assets_marketing_detail\.html\?asset=(?:gold|btc|eth|ice_cotton|zce_cotton|cc_index_3128b|cc_index_2227b|cc_index_2129b|usd_cny)&return=index|\/product\/cotton\?return=index|\/?product\.html\?product=(?:sesame|peanut|peanut_meal)&return=index)$/.test(next)
+			const safeNext = /^(?:\/?assets\.html|\/?list\.html|\/?quotations\.html|\/?book_order\.html(?:\?product=(?:cotton|sesame|peanut|peanut_meal))?|\/?order\.html|\/?(?:detail|order_detail|sale_detail)\.html\?id=\d+|\/?new_sale\.html(?:\?id=\d+(?:&sale=\d+)?|\?sale=\d+)?|\/?financial_assets_marketing_detail\.html\?asset=(?:gold|btc|eth|ice_cotton|zce_cotton|cc_index_3128b|cc_index_2227b|cc_index_2129b|usd_cny)&return=index|\/product\/cotton\?return=index|\/?product\.html\?product=(?:sesame|peanut|peanut_meal)&return=index)$/.test(next)
 				? next
 				: "assets.html";
 			window.location.href = safeNext;
@@ -1301,7 +1303,7 @@ async function loadAccountsInfo() {
 					sale.product,
 					sale.quantity+""+sale.quantity_unit,
 					sale.unit_price+""+sale.price_currency+"/"+sale.price_unit,
-					sale.total_amount+""+sale.price_currency,];
+					sale.total_amount+""+sale.currency];
 				},"waybill-list-table");
 		}
 	} catch (error) {
@@ -1384,9 +1386,15 @@ async function showAssetMail(id) {
 	}
 }
 
-function setupTransferSelection(section, table, waybill, orderId, onSaved, next, mode = "transfer") {
+function setupTransferSelection(section, table, waybill, orderId, onSaved, next, mode = "transfer", saleId = null) {
 	const entries = waybill.warehouse_receipt?.containers || [];
-	const unavailable = (mode === "transfer" ? waybill.outbound_containers : waybill.invoiced_containers) || [];
+	const outbound = waybill.outbound_containers || [];
+	const invoiced = waybill.invoiced_containers || [];
+	const unavailable = mode === "transfer"
+		? entries.map((entry) => entry.container_number).filter(
+			(number) => outbound.includes(number) || !invoiced.includes(number)
+		)
+		: invoiced;
 	const start = document.createElement("button");
 	start.type = "button";
 	start.textContent = App.t(`${mode}.create`);
@@ -1409,7 +1417,12 @@ function setupTransferSelection(section, table, waybill, orderId, onSaved, next,
 		cell.append(input);
 		if (input.disabled && unavailable.includes(entry.container_number)) {
 			const label = document.createElement("span");
-			label.textContent = App.t(mode === "transfer" ? "transfer.outbound" : "sale_invoice.invoiced");
+			label.textContent = App.t(
+				mode === "transfer"
+					? (outbound.includes(entry.container_number)
+						? "transfer.outbound" : "transfer.invoice_required")
+					: "sale_invoice.invoiced",
+			);
 			cell.append(label);
 		}
 		table.children[1].children[index].append(cell);
@@ -1418,7 +1431,8 @@ function setupTransferSelection(section, table, waybill, orderId, onSaved, next,
 	const available = inputs.filter(({ input }) => !input.disabled);
 	start.disabled = !available.length;
 	const proceed = goodsTransferButton(orderId, waybill,
-		() => available.filter(({ input }) => input.checked).map(({ number }) => number), onSaved, next, mode);
+		() => available.filter(({ input }) => input.checked).map(({ number }) => number), onSaved, next, mode,
+		saleId);
 	proceed.hidden = true;
 	proceed.disabled = true;
 	const cancel = document.createElement("button");
@@ -1457,7 +1471,7 @@ function setupTransferSelection(section, table, waybill, orderId, onSaved, next,
 	section.append(start, proceed, cancel);
 }
 
-function goodsTransferButton(orderId, waybill, getContainers, onSaved, next, mode = "transfer") {
+function goodsTransferButton(orderId, waybill, getContainers, onSaved, next, mode = "transfer", saleId = null) {
 	const button = document.createElement("button");
 	button.type = "button";
 	button.textContent = App.t("transfer.continue");
@@ -1470,7 +1484,8 @@ function goodsTransferButton(orderId, waybill, getContainers, onSaved, next, mod
 			const data = await App.api(`/api/orders/${orderId}/sales`);
 			if (!Array.isArray(data.sales)) throw new Error(App.t("sale.list_invalid"));
 			const sales = data.sales.filter((sale) =>
-				(sale.waybills || []).some((item) => item.bl_number === waybill.BL_NUMBER));
+				(saleId === null || sale.id === saleId)
+				&& (sale.waybills || []).some((item) => item.bl_number === waybill.BL_NUMBER));
 			if (!sales.length) {
 				App.setNotice(App.t("transfer.no_sales"));
 				return;
@@ -1509,6 +1524,7 @@ function goodsTransferButton(orderId, waybill, getContainers, onSaved, next, mod
 				option.textContent = `#${sale.id} · ${sale.buyer_name} · ${allocation.quantity} ${allocation.quantity_unit} · ${App.t("sale.delivered_weight")}: ${sale.delivered_by_waybill_kg?.[waybill.BL_NUMBER] || "0"}`;
 				select.append(option);
 			}
+			if (saleId !== null && sales.length === 1) select.value = String(sales[0].id);
 			field("transfer.select_sale", select);
 			const custodian = document.createElement("input");
 			custodian.required = true;
@@ -1653,6 +1669,7 @@ function renderSaleInvoiceRecords(container, records, orderId, next, onDeleted) 
 			}
 		});
 		actions.append(remove);
+		remove.disabled = Boolean(record.approved);
 		tr.append(actions);
 		tbody.append(tr);
 	}
@@ -1721,7 +1738,38 @@ function renderTransferRecords(container, records, orderId, next, onDeleted) {
 				if (!deleted) remove.disabled = false;
 			}
 		});
-		td.append(download, remove);
+		const approve = document.createElement("button");
+		approve.type = "button";
+		approve.textContent = App.t(record.approved ? "transfer.approved" : "transfer.approve");
+		approve.disabled = Boolean(record.approved);
+		approve.addEventListener("click", async () => {
+			approve.disabled = true;
+			try {
+				const preview = await App.api(
+					`/api/orders/${orderId}/goods-transfers/${record.id}/approve`,
+				);
+				const approval = preview.approval;
+				if (!await App.confirm(App.t("transfer.confirm_approve", {
+					receipts: `${approval.receipt_amount} ${approval.currency}`,
+					previous: `${approval.transferred_amount} ${approval.currency}`,
+					current: `${approval.current_amount} ${approval.currency}`,
+				}))) {
+					approve.disabled = false;
+					return;
+				}
+				await App.api(
+					`/api/orders/${orderId}/goods-transfers/${record.id}/approve`,
+					{ method: "POST" },
+				);
+				await onDeleted();
+				App.setNotice(App.t("transfer.approved_notice"));
+			} catch (error) {
+				handleUnauthorized(error, next);
+				approve.disabled = false;
+			}
+		});
+		remove.disabled = Boolean(record.approved);
+		td.append(download, remove, approve);
 		tr.append(td);
 		tbody.append(tr);
 	}
@@ -1741,9 +1789,9 @@ async function loadSalesList(container, url, next, throwOnError = false) {
 			App.t("sale.delivery"), App.t("site.actions"), App.t("sale.delivered_weight"),
 		], data.sales, (sale) => {
 			const actions = document.createElement("div");
-			const edit = document.createElement("a");
-			edit.href = `new_sale.html?id=${encodeURIComponent(sale.order_id)}&sale=${encodeURIComponent(sale.id)}`;
-			edit.textContent = App.t("sale.edit");
+			const view = document.createElement("a");
+			view.href = `sale_detail.html?id=${encodeURIComponent(sale.id)}`;
+			view.textContent = App.t("sale.view_details");
 			const remove = document.createElement("button");
 			remove.type = "button";
 			remove.className = "delete-button";
@@ -1752,16 +1800,18 @@ async function loadSalesList(container, url, next, throwOnError = false) {
 				if (!await App.confirm(App.t("sale.confirm_delete", { id: sale.id }))) return;
 				remove.disabled = true;
 				try {
-					await App.api(`/api/orders/${sale.order_id}/sales/${sale.id}`, { method: "DELETE" });
+					await App.api(sale.order_id == null
+						? `/api/sales/${sale.id}`
+						: `/api/orders/${sale.order_id}/sales/${sale.id}`, { method: "DELETE" });
 					await loadSalesList(container, url, next);
 				} catch (error) {
 					handleUnauthorized(error, next);
 					remove.disabled = false;
 				}
 			});
-			actions.append(edit, remove);
+			actions.append(view, remove);
 			return [
-				sale.order_id, sale.id, sale.seller_name, sale.buyer_name, sale.product,
+				sale.order_id ?? "—", sale.id, sale.seller_name, sale.buyer_name, sale.product,
 				`${sale.unit_price} ${sale.price_currency || sale.currency}/${sale.price_unit}`,
 				`${sale.quantity} ${sale.quantity_unit}`,
 				(sale.waybills || []).map((item) => `${item.bl_number}: ${item.quantity} ${item.quantity_unit}`).join(", "),
