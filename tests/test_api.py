@@ -2453,6 +2453,40 @@ Gross/Net Weight: 120000/98500 KGS
         )
         self.assertEqual(fumigation["category"], "fumigation_certificate")
 
+    def test_bill_heading_beats_certificate_mentions_in_body(self):
+        result = pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING\nB/L No: BL-12345\n"
+            "A phytosanitary certificate is required for this shipment.\n"
+            "A certificate of origin must be presented."
+        )
+        self.assertEqual(result["category"], "bill_of_lading")
+        self.assertEqual(result["fields"]["BL_NUMBER"], "BL-12345")
+        origin = pdf_analysis.analyze_shipping_document_text(
+            "CERTIFICATE OF ORIGIN\nA phytosanitary certificate is required."
+        )
+        self.assertEqual(origin["category"], "certificate_of_origin")
+
+    def test_unlabeled_ocr_bill_number_is_only_a_suggestion(self):
+        result = pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING NUMBER\nSHIPPING DOCUMENT\nBILL OF LADING\n"
+            "NO ORIGINAL DOCUMENTS ISSUED\nABC1234567\nOTHER-TEXT\nCONSIGNEE"
+        )
+        self.assertNotIn("BL_NUMBER", result["fields"])
+        self.assertEqual(result["suggested_fields"]["BL_NUMBER"], "ABC1234567")
+        self.assertEqual(result["waybill"]["BL_NUMBER"], "")
+        ambiguous = pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING NUMBER\nABC1234567\nXYZ9876543\nCONSIGNEE"
+        )
+        self.assertNotIn("BL_NUMBER", ambiguous.get("suggested_fields", {}))
+        unrelated = pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING NUMBER\nBOOKING NUMBER\nABC1234567\nCONSIGNEE"
+        )
+        self.assertNotIn("BL_NUMBER", unrelated.get("suggested_fields", {}))
+        explicit = pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING\nB/L No: BL-12345"
+        )
+        self.assertNotIn("BL_NUMBER", explicit.get("suggested_fields", {}))
+
     def test_outbound_progress_uses_waybill_receipts_and_transfer_weights(self):
         self.assertEqual(self.register().code, 201)
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:

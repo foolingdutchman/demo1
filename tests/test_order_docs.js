@@ -313,7 +313,7 @@ test("waybill detail table scrolls horizontally instead of wrapping fields", () 
 		page,
 		/\.waybill-table th, \.waybill-table td \{[^}]*white-space: nowrap;/,
 	);
-	assert.match(page, /order_docs\.js\?v=20261206-invoice-delete/);
+	assert.match(page, /order_docs\.js\?v=20261213-mail-recognition/);
 });
 
 test("warehouse receipt details are hidden only in related documents", async () => {
@@ -701,7 +701,13 @@ test("origin certificate results remain available for review", async () => {
 					documents: [], waybills: [],
 					related_documents: [{
 						id: 8, filename: "coo.pdf", analysis_status: "complete",
-						analysis: { coo_parser: {
+						analysis: {
+							document_ai: {
+								classification: { category: "certificate_of_origin", confidence: .9 },
+								layout: { pages: [{ page: 1, blocks: [{}, {}], tables: [], visual_regions: [] }] },
+								ocr: { average_confidence: .91 }, semantic: { fields: {} },
+							},
+							suggested_fields: { BL_NUMBER: "BL-12345" }, coo_parser: {
 							conflicting_fields: ["BL_NUMBER"],
 							pages: [{ certificate: { certificate_no: "COO-123" }, ocr_items_by_region: { hidden: true } }],
 						} },
@@ -720,9 +726,13 @@ test("origin certificate results remain available for review", async () => {
 	assert.equal(button.textContent, "order.document.coo_review");
 	button.events.click();
 	const dialog = document.body.children[0].children[0];
-	assert.match(dialog.children[3].children[0].value, /COO-123/);
-	assert.match(dialog.children[3].children[0].value, /BL_NUMBER/);
-	assert.doesNotMatch(dialog.children[3].children[0].value, /ocr_items_by_region/);
+	assert.equal(dialog.children[3].children[0].value, "BL-12345");
+	assert.equal(dialog.children[3].children[0].readOnly, true);
+	assert.match(dialog.children[4].children[0].value, /certificate_of_origin/);
+	assert.match(dialog.children[4].children[0].value, /0.91/);
+	assert.match(dialog.children[5].children[0].value, /COO-123/);
+	assert.match(dialog.children[5].children[0].value, /BL_NUMBER/);
+	assert.doesNotMatch(dialog.children[5].children[0].value, /ocr_items_by_region/);
 });
 
 test("background recognition closes the loading dialog on failure and retains completed reviews", async () => {

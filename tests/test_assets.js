@@ -154,6 +154,7 @@ test("recognized attachment editor saves corrections and refreshes the current p
 				return options ? { ok: true } : { analysis: {
 					revision: "rev", category: "bill_of_lading", text: "original",
 					fields: { BL_NUMBER: "", BL_NET_WEIGHT: "10" }, warehouse_receipt: null,
+					suggested_fields: { BL_NUMBER: "BL-CORRECTED" },
 				} };
 			},
 		},
@@ -168,7 +169,10 @@ test("recognized attachment editor saves corrections and refreshes the current p
 	const actions = container.children.map((item) => item.textContent);
 	assert.equal(actions.indexOf("mail.view_analysis"), actions.indexOf("mail.associate") + 1);
 	await container.children.find((item) => item.textContent === "mail.view_analysis").click();
-	dialog.children[2].children[0].children[0].value = "BL-CORRECTED";
+	const billInput = dialog.children[2].children[0].children[0];
+	assert.equal(billInput.value, "");
+	dialog.children[2].children[1].children[1].click();
+	assert.equal(billInput.value, "BL-CORRECTED");
 	assert.equal(dialog.children[3].children[0].value, "original");
 	assert.equal(dialog.children[3].children[0].readOnly, true);
 	await dialog.children[5].click();

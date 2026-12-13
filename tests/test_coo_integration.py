@@ -79,11 +79,14 @@ class CooIntegrationTests(unittest.TestCase):
         writer.write(output)
         with patch.object(pdf_analysis, "extract_pdf_text", return_value=(
             1, "CERTIFICATE OF ORIGIN with sufficient searchable text"
-        )), patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()) as parser:
+        )), patch.object(image_analysis, "extract_document_ocr_data", return_value={
+            "text": "CERTIFICATE OF ORIGIN with sufficient searchable text",
+            "pages": [{"page": 1, "items": [], "layout_provider": "PP-StructureV3"}],
+        }), patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()) as parser:
             result = pdf_analysis.analyze_pdf_shipping_document(output.getvalue())
         parser.assert_called_once_with(output.getvalue(), ".pdf")
         self.assertEqual(result["fields"]["BL_NUMBER"], "BL-123")
-        self.assertEqual(result["text_source"], "text")
+        self.assertEqual(result["text_source"], "text_and_pp_structure")
 
     def test_multiple_pages_with_different_bill_numbers_do_not_choose_one(self):
         result = certificate_result()

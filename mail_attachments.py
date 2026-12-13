@@ -15,11 +15,14 @@ import threading
 import db_manager
 from docs_analysis import excel_analysis, image_analysis, pdf_analysis
 import quotation_manager
+from docs_analysis.document_ai import FIELD_PATTERNS
 
 
 DOCUMENT_CATEGORIES = {
     "bill_of_lading", "phytosanitary_certificate", "certificate_of_origin",
-    "warehouse_manifest",
+    "fumigation_certificate", "warehouse_manifest", "warehouse_warrant",
+    "warehouse_receipt", "commercial_invoice", "packing_list",
+    "bank_payment", "payment_receipt",
 }
 PROCESSING_LOCK = threading.Lock()
 LOGGER = logging.getLogger(__name__)
@@ -27,7 +30,10 @@ LOGGER = logging.getLogger(__name__)
 EDITABLE_FIELDS = tuple(
     field for field in db_manager.WAYBILL_FIELDS
     if field not in {"COO_NUMBER", "PHYTOSANITARY_NUMBER"}
-) + ("certificate_number", "document_number")
+) + (
+    "certificate_number", "document_number",
+    *(field for field in FIELD_PATTERNS if field != "bl_number"),
+)
 CONTAINER_FIELDS = (
     "container_number", "gross_weight", "tare_weight", "net_weight",
     "package_count", "package_variance", "net_weight_variance",
@@ -100,14 +106,21 @@ def get_analysis(user_id, email_id, attachment_id):
         fields = analysis.get("fields") or {}
         waybill = analysis.get("waybill") or {}
         values = {
-            field: str(waybill.get(field) or fields.get(field) or fields.get(field.lower()) or "")
+            field: str(waybill.get(field) or fields.get(field) or fields.get(field.lower()) or
+                       (analysis.get("document_ai", {}).get("semantic", {}).get("fields", {}).get(field, "")))
             for field in EDITABLE_FIELDS
         }
         receipt = analysis.get("warehouse_receipt")
+        suggested = analysis.get("suggested_fields") or {}
         return {
             "revision": _revision(attachment["analysis_json"]),
             "category": analysis["category"], "fields": values,
             "warehouse_receipt": receipt, "text": analysis.get("text") or "",
+            "suggested_fields": (
+                {"BL_NUMBER": suggested["BL_NUMBER"]}
+                if not values["BL_NUMBER"] and isinstance(suggested.get("BL_NUMBER"), str)
+                else {}
+            ),
         }
 
 
@@ -164,6 +177,7 @@ def save_analysis(user_id, email_id, attachment_id, revision, fields, receipt):
         elif receipt is not None:
             raise ValueError("Unexpected warehouse receipt")
         stored_fields = analysis.setdefault("fields", {})
+        document_semantic = analysis.setdefault("document_ai", {}).setdefault("semantic", {}).setdefault("fields", {})
         waybill = analysis.get("waybill")
         for field, value in fields.items():
             stored_fields[field] = value
@@ -171,6 +185,8 @@ def save_analysis(user_id, email_id, attachment_id, revision, fields, receipt):
                 stored_fields[field.lower()] = value
             if isinstance(waybill, dict) and field in db_manager.WAYBILL_FIELDS:
                 waybill[field] = value
+            if field in FIELD_PATTERNS:
+                document_semantic[field] = value
         analysis["_manual_reviewed"] = True
         connection.execute(
             """UPDATE received_email_attachments SET analysis_json = ?, processing_status = 'unlinked',
@@ -267,14 +283,35 @@ def analyze(filename, content, content_type=""):
     if extension in excel_analysis.EXCEL_EXTENSIONS:
         manifest = excel_analysis.analyze_warehouse_manifest(content)
         if manifest is not None:
+            text = excel_analysis.extract_excel_text(content)
+            from docs_analysis.document_ai import analyze_document
             return {
                 "category": "warehouse_manifest", "matched": True,
                 "fields": {"BL_NUMBER": manifest["bl_number"]},
                 "warehouse_receipt": manifest,
-                "text": excel_analysis.extract_excel_text(content),
+                "text": text,
+                "document_ai": analyze_document(
+                    text, tables=[{"rows": [
+                        {"text": str(container), "cells": [
+                            {"text": str(value), "bbox": None, "confidence": 1.0}
+                            for value in container.values()
+                        ], "bbox": None}
+                        for container in manifest.get("containers") or []
+                    ], "bbox": None}], category="warehouse_manifest",
+                ),
             }, []
         quotations = excel_analysis.extract_template_quotation_rows(content)
-        return {"category": "quotation" if quotations else None}, quotations
+        if quotations:
+            return {"category": "quotation"}, quotations
+        text = excel_analysis.extract_excel_text(content)
+        from docs_analysis.document_ai import analyze_document
+        document_ai = analyze_document(text)
+        category = document_ai["classification"]["category"]
+        return {
+            "category": category, "matched": category is not None,
+            "fields": document_ai["semantic"]["fields"],
+            "text": text, "document_ai": document_ai,
+        }, []
     if extension == ".pdf":
         return pdf_analysis.analyze_pdf_shipping_document(content), []
     if extension in image_analysis.IMAGE_MIME_TYPES:

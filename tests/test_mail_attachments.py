@@ -172,6 +172,25 @@ class MailAttachmentTests(unittest.TestCase):
         with self.assertRaisesRegex(mail_attachments.AttachmentError, "analysis_unavailable"):
             mail_attachments.get_analysis(1, email_id, attachment_id)
 
+    def test_suggested_bill_number_requires_manual_confirmation(self):
+        email_id, attachment_id = self.save()
+        analysis = mail_attachments.pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING NUMBER\nSHIPPING DOCUMENT\nBILL OF LADING\n"
+            "NO ORIGINAL DOCUMENTS ISSUED\nBL-100\nCONSIGNEE"
+        )
+        self.process(attachment_id, analysis)
+        self.assertEqual(self.scalar("SELECT count(*) FROM order_related_documents"), 0)
+        result = mail_attachments.get_analysis(1, email_id, attachment_id)
+        self.assertEqual(result["fields"]["BL_NUMBER"], "")
+        self.assertEqual(result["suggested_fields"]["BL_NUMBER"], "BL-100")
+        with self.assertRaisesRegex(mail_attachments.AttachmentError, "missing_bl_number"):
+            mail_attachments.associate(1, email_id, attachment_id, 1)
+        result["fields"]["BL_NUMBER"] = result["suggested_fields"]["BL_NUMBER"]
+        mail_attachments.save_analysis(1, email_id, attachment_id, result["revision"], result["fields"], None)
+        self.assertEqual(mail_attachments.get_analysis(1, email_id, attachment_id)["suggested_fields"], {})
+        mail_attachments.associate(1, email_id, attachment_id, 1)
+        self.assertEqual(self.scalar("SELECT count(*) FROM order_related_documents"), 1)
+
     def test_edited_manifest_totals_and_validation(self):
         email_id, attachment_id = self.save("manifest.xlsx")
         analysis = self.analysis("BL-MISSING", "warehouse_manifest")

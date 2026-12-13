@@ -1,6 +1,7 @@
 from pathlib import Path
 from typing import Any, Callable
 import json
+import hashlib
 import os
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ IMAGE_MIME_TYPES = {
 	".tiff": "image/tiff",
 }
 IMAGE_EXTENSIONS = set(IMAGE_MIME_TYPES)
+_LAST_OCR = None
 
 
 def build_image_preview(upload_id: int) -> dict[str, str]:
@@ -32,6 +34,7 @@ def build_image_analysis(locale: str) -> dict[str, str]:
 
 
 def _run_document_ocr(document_bytes, extension, coo=False, red=False):
+	global _LAST_OCR
 	workspace = Path(__file__).resolve().parent.parent
 	python = workspace / ".venv-ocr" / "Scripts" / "python.exe"
 	if not python.is_file():
@@ -61,12 +64,30 @@ def _run_document_ocr(document_bytes, extension, coo=False, red=False):
 			).strip()
 			raise RuntimeError(stderr or "PaddleOCR failed")
 		parsed = json.loads(output_path.read_text(encoding="utf-8"))
+		if not coo and not red:
+			_LAST_OCR = (hashlib.sha256(document_bytes).hexdigest(), extension, parsed)
 	return parsed
 
 
 def extract_document_ocr_text(document_bytes, extension):
 	parsed = _run_document_ocr(document_bytes, extension)
 	return str(parsed.get("text") or "")
+
+
+def extract_document_ocr_data(document_bytes, extension):
+	global _LAST_OCR
+	text = extract_document_ocr_text(document_bytes, extension)
+	key = hashlib.sha256(document_bytes).hexdigest()
+	parsed = _LAST_OCR[2] if _LAST_OCR and _LAST_OCR[:2] == (key, extension) else {"text": text}
+	pages = parsed.get("pages")
+	if not isinstance(pages, list):
+		pages = [{
+			"page": 1, "items": [
+				{"text": line, "bbox": None, "confidence": 0.0, "source": "ocr"}
+				for line in text.splitlines() if line.strip()
+			],
+		}] if text else []
+	return {"text": text, "pages": pages}
 
 
 def extract_coo_document(document_bytes, extension):
@@ -96,10 +117,12 @@ def analyze_image_shipping_document(filename, image_bytes, locale):
 			"status": "unsupported_image",
 		})
 		return analysis
-	text = extract_document_ocr_text(image_bytes, extension)
+	ocr_result = extract_document_ocr_data(image_bytes, extension)
+	text = str(ocr_result.get("text") or "")
+	pages = ocr_result.get("pages") or []
 	if not text.strip():
 		raise RuntimeError("OCR returned no text")
-	analysis = analyze_shipping_document_text(text)
+	analysis = analyze_shipping_document_text(text, pages)
 	if analysis["category"] == "certificate_of_origin":
 		from docs_analysis.pdf_analysis import enrich_origin_certificate
 		analysis = enrich_origin_certificate(

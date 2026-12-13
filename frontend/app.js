@@ -1455,8 +1455,7 @@ function appendMailAttachments(container, emailId, attachments, authorized, refr
 			error.textContent = App.t("mail.process_failed");
 			container.append(error);
 		}
-		if (attachment.processing_allowed !== false && !attachment.order_id && ["bill_of_lading", "certificate_of_origin",
-			"phytosanitary_certificate", "warehouse_manifest"].includes(attachment.category)) {
+		if (attachment.processing_allowed !== false && !attachment.order_id && attachment.category) {
 			const associate = document.createElement("button");
 			associate.type = "button";
 			associate.textContent = App.t("mail.associate");
@@ -1511,7 +1510,11 @@ async function editMailAttachmentAnalysis(endpoint, refresh, next) {
 			PORT_OF_LOADING: "waybill.port_of_loading", PORT_OF_DISCHARGE: "waybill.port_of_discharge",
 			COUNTRY_OF_ORIGIN: "waybill.country_of_origin", ISSUE_DATE: "waybill.issue_date",
 			CONSIGNEE: "waybill.consignee", certificate_number: "mail.certificate_number",
-			document_number: "mail.document_number",
+			document_number: "mail.document_number", invoice_number: "mail.invoice_number",
+			invoice_date: "mail.invoice_date", packing_list_number: "mail.packing_list_number",
+			reference_number: "mail.reference_number", payment_date: "mail.payment_date",
+			receipt_number: "mail.receipt_number", payer: "mail.payer", payee: "mail.payee",
+			currency: "mail.currency", amount: "mail.amount",
 		};
 		const fieldInputs = {};
 		for (const [field, value] of Object.entries(analysis.fields)) {
@@ -1524,6 +1527,20 @@ async function editMailAttachmentAnalysis(endpoint, refresh, next) {
 			label.append(input);
 			fieldGrid.append(label);
 			fieldInputs[field] = input;
+			const suggestion = field === "BL_NUMBER" && !value
+				? analysis.suggested_fields?.BL_NUMBER : null;
+			if (suggestion) {
+				const review = document.createElement("div");
+				review.className = "mail-analysis-suggestion";
+				const description = document.createElement("span");
+				description.textContent = App.t("mail.bl_suggestion", { number: suggestion });
+				const accept = document.createElement("button");
+				accept.type = "button";
+				accept.textContent = App.t("mail.use_suggestion");
+				accept.addEventListener("click", () => { input.value = suggestion; });
+				review.append(description, accept);
+				fieldGrid.append(review);
+			}
 		}
 		dialog.append(title, hint, fieldGrid);
 		let receiptInputs = null;

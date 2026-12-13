@@ -784,6 +784,8 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
         warehouse_manifest = analyze_warehouse_manifest(file_bytes)
         if warehouse_manifest is not None:
             receipt = warehouse_manifest
+            from docs_analysis.document_ai import analyze_document
+            text = extract_excel_text(file_bytes)
             return {
                 "type": "excel",
                 "category": "warehouse_manifest",
@@ -794,7 +796,16 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
                 },
                 "warehouse_receipt": receipt,
                 "matched": True,
-                "text": extract_excel_text(file_bytes),
+                "text": text,
+                "document_ai": analyze_document(
+                    text, tables=[{"rows": [
+                        {"text": str(container), "cells": [
+                            {"text": str(value), "bbox": None, "confidence": 1.0}
+                            for value in container.values()
+                        ], "bbox": None}
+                        for container in receipt.get("containers") or []
+                    ], "bbox": None}], category="warehouse_manifest",
+                ),
             }
         sheets = []
         with pd.ExcelFile(BytesIO(file_bytes)) as workbook:
@@ -833,7 +844,44 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
                     }
                 )
 
-        return {"type": "excel", "sheets": sheets}
+        from docs_analysis.document_ai import analyze_document
+
+        text = "\n\n".join(
+            f"Sheet: {sheet['name']}\n"
+            + "\t".join(str(column) for column in sheet["preview"]["columns"])
+            + "\n"
+            + "\n".join(
+                "\t".join("" if value is None else str(value) for value in row)
+                for row in sheet["preview"]["data"]
+            )
+            for sheet in sheets
+        )
+        tables = [
+            {
+                "rows": [
+                    {
+                        "text": "\t".join(str(value) for value in row),
+                        "cells": [
+                            {"text": "" if value is None else str(value), "bbox": None, "confidence": 1.0}
+                            for value in row
+                        ],
+                        "bbox": None,
+                    }
+                    for row in sheet["preview"]["data"]
+                ],
+                "bbox": None,
+            }
+            for sheet in sheets
+        ]
+        document_ai = analyze_document(text, tables=tables)
+        classification = document_ai["classification"]["category"]
+        return {
+            "type": "excel", "sheets": sheets, "text": text,
+            "category": classification, "category_label": classification,
+            "matched": classification is not None,
+            "fields": document_ai["semantic"]["fields"],
+            "document_ai": document_ai,
+        }
     except (
         ImportError,
         InvalidFileException,

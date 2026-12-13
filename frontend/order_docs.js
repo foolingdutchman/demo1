@@ -146,11 +146,17 @@ async function initOrderDocumentsPage() {
 		function appendRelatedFileActions(item, file) {
 			const fileActions = document.createElement("div");
 			fileActions.className = "actions related-file-actions";
-			if (file.analysis?.coo_parser) {
+			if (file.analysis?.document_ai || file.analysis?.coo_parser || (
+				file.analysis?.suggested_fields?.BL_NUMBER
+				&& !file.analysis?.fields?.BL_NUMBER && !file.analysis?.waybill?.BL_NUMBER
+			)) {
 				const review = document.createElement("button");
 				review.type = "button";
 				review.className = "secondary";
-				review.textContent = App.t("order.document.coo_review");
+				review.textContent = App.t(
+					file.analysis?.coo_parser ? "order.document.coo_review"
+						: "mail.view_analysis",
+				);
 				review.addEventListener("click", () => {
 					if (!reviewOpen) showReviewDialog(file);
 				});
@@ -291,9 +297,9 @@ async function initOrderDocumentsPage() {
 						? "order.document.analysis_pending"
 						: `order.document.category.${file.analysis?.category || "unrecognized"}`;
 					const summaryText = `${App.t("order.document.summary")}: ${file.summary || "—"}`;
-					summary.textContent = /\.(?:xls|xlsx)$/i.test(file.filename || "")
-						? `${App.t(categoryKey)} · ${summaryText}`
-						: summaryText;
+					summary.textContent = file.analysis?.document_ai
+						|| /\.(?:xls|xlsx)$/i.test(file.filename || "")
+						? `${App.t(categoryKey)} · ${summaryText}` : summaryText;
 					const uploadedAt = document.createElement("div");
 					uploadedAt.className = "meta";
 					uploadedAt.textContent = `${App.t("site.uploaded_at")}: ${file.created_at || "—"}`;
@@ -317,6 +323,13 @@ async function initOrderDocumentsPage() {
 						const warning = document.createElement("div");
 						warning.className = "notice";
 						warning.textContent = App.t("order.document.coo_review_warning");
+						item.append(warning);
+					}
+					if (file.analysis?.suggested_fields?.BL_NUMBER
+						&& !file.analysis?.fields?.BL_NUMBER && !file.analysis?.waybill?.BL_NUMBER) {
+						const warning = document.createElement("div");
+						warning.className = "notice";
+						warning.textContent = App.t("order.document.bl_suggestion");
 						item.append(warning);
 					}
 					if (file.analysis_status === "failed") {
@@ -669,6 +682,17 @@ async function initOrderDocumentsPage() {
 		recognized.rows = 2;
 		recognized.value = file.recognized_text || file.analysis?.text || "";
 		textLabel.append(recognized);
+		let suggestionLabel;
+		const suggestedNumber = file.analysis?.suggested_fields?.BL_NUMBER;
+		if (suggestedNumber && !file.analysis?.fields?.BL_NUMBER && !file.analysis?.waybill?.BL_NUMBER) {
+			suggestionLabel = document.createElement("label");
+			suggestionLabel.className = "review-field";
+			suggestionLabel.textContent = App.t("order.document.bl_suggestion");
+			const suggestion = document.createElement("input");
+			suggestion.readOnly = true;
+			suggestion.value = suggestedNumber;
+			suggestionLabel.append(suggestion);
+		}
 		let cooDetails;
 		if (file.analysis?.coo_parser) {
 			cooDetails = document.createElement("label");
@@ -680,6 +704,31 @@ async function initOrderDocumentsPage() {
 			details.value = JSON.stringify(file.analysis.coo_parser, (key, value) =>
 				["raw_ocr_by_region", "ocr_items_by_region"].includes(key) ? undefined : value, 2);
 			cooDetails.append(details);
+		}
+		let documentAiDetails;
+		if (file.analysis?.document_ai) {
+			documentAiDetails = document.createElement("label");
+			documentAiDetails.className = "review-field";
+			documentAiDetails.textContent = App.t("order.document.document_ai");
+			const details = document.createElement("textarea");
+			details.readOnly = true;
+			details.rows = 12;
+			const ai = file.analysis.document_ai;
+			details.value = JSON.stringify({
+				classification: ai.classification,
+				layout: {
+					pages: (ai.layout?.pages || []).map((page) => ({
+						page: page.page, blocks: page.blocks?.length || 0,
+						tables: page.tables?.length || 0,
+						visual_regions: page.visual_regions?.length || 0,
+						layout_provider: page.layout_provider,
+						layout_error: page.layout_error,
+					})),
+				},
+				ocr_average_confidence: ai.ocr?.average_confidence,
+				semantic: ai.semantic,
+			}, null, 2);
+			documentAiDetails.append(details);
 		}
 		const actions = document.createElement("div");
 		actions.className = "app-dialog-actions";
@@ -715,6 +764,8 @@ async function initOrderDocumentsPage() {
 		});
 		actions.append(cancel, save);
 		dialog.append(title, summaryLabel, textLabel);
+		if (suggestionLabel) dialog.append(suggestionLabel);
+		if (documentAiDetails) dialog.append(documentAiDetails);
 		if (cooDetails) dialog.append(cooDetails);
 		dialog.append(actions);
 		overlay.append(dialog);

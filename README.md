@@ -67,13 +67,17 @@ py -3.12 -m venv .venv-ocr
 .\.venv-ocr\Scripts\python.exe -m pip install -r .\docs_analysis\requirements-ocr.txt
 ```
 
+The standard OCR worker uses PP-StructureV3 for layout detection, reading order, text blocks, table cells, and seal/image regions. It analyzes the first PDF page or the uploaded image only. If PP-StructureV3 cannot initialize or process the file, the saved Document AI result explicitly records the error and uses PaddleOCR text recognition as a fallback rather than silently reporting PP-Structure success.
+
 The main API keeps using `.venv` and invokes `.venv-ocr\Scripts\python.exe` for image OCR. OCR models are downloaded and cached on first use. No API key is required for related-document image recognition.
 
 Order-document recognition runs in background tasks, with at most two analyses running at once. Failed recognition is recorded on the documents page, where it can be retried using the stored file. Pending tasks are resumed when the order documents are opened after a server restart.
 
-PDF recognition and analysis, including local OCR, origin-certificate parsing, and AI text extraction, use only the first page. PDF previews, downloads, and the reported total page count still cover the complete file; information on later pages is not analyzed.
+Shipping-document recognition uses a four-layer local Document AI result: classification, layout, OCR, and semantic extraction. It supports certificates of origin, phytosanitary certificates, commercial invoices, packing lists, bills of lading, warehouse manifests and warrants, warehouse receipts, and bank payment/receipt documents. PDF analysis uses only the first page; the reported page count and preview/download still cover the complete file. First-page OCR and layout analysis preserve page number, reading order, bounding boxes, confidence, table cells, and visual-region candidates, while searchable PDF text uses positioned fragments. New analysis and manual retries use this pipeline; existing stored results are preserved.
 
 Related bills of lading, certificates of origin, and phytosanitary certificates are linked to an order's waybill by their recognized bill of lading number. Multiple documents may contribute fields to one waybill; missing fields do not erase earlier recognized values. Documents without a recognized bill number, or with a number already belonging to another order, remain unlinked and show a warning. Deleting a document does not delete the waybill. Bill numbers are globally unique, and may be corrected in the waybill editor. On startup, legacy waybills are migrated with their document links; migration stops without discarding data if a legacy number is blank, belongs to multiple orders, or has conflicting field values.
+
+When OCR separates a waybill-number heading from a nearby possible number, recognition may show one candidate for manual comparison with the source. Candidates are not automatically used or linked; in email attachment review the user can explicitly copy a candidate into the editable field before saving. Conflicting candidates are not suggested. These rules apply to new recognition and manual retries; existing stored results are not changed automatically.
 
 Warehouse manifests store their own weights, units and package counts in the warehouse receipt and never fill or overwrite the waybill's corresponding fields. If the manifest arrives before the bill of lading, those waybill fields remain blank until another document or a manual edit supplies them. Previously overwritten waybill data is not automatically restored; check it against the original bill of lading.
 
