@@ -9,6 +9,7 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import sqlite3
 import threading
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
@@ -25,6 +26,7 @@ import order_progress
 import goods_transfer
 import local_environment
 import mail_manager
+import mail_attachments
 import mail_server.mail_server as mail_server
 import outcall_api
 import docs_analysis.pdf_analysis as pdf_analysis
@@ -279,13 +281,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             message or self.responses.get(code, ("Request failed",))[0],
         )
 
-    def _read_json(self, array_fields=()):
+    def _read_json(self, array_fields=(), object_fields=(), max_bytes=MAX_JSON_BYTES):
         try:
             content_length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             self._send_error_json(400, "invalid_length", self._t("request.invalid_length"))
             return None
-        if content_length <= 0 or content_length > MAX_JSON_BYTES:
+        if content_length <= 0 or content_length > max_bytes:
             self._send_error_json(400, "invalid_size", self._t("request.invalid_form_size"))
             return None
         if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
@@ -303,7 +305,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                     and all(isinstance(item_value, str) for item_value in item.values())
                     for item in value
                 )
-            )
+            ) and not (key in object_fields and isinstance(value, dict))
             for key, value in fields.items()
         ):
             self._send_error_json(400, "invalid_fields", self._t("request.invalid_form_content"))
@@ -436,6 +438,17 @@ class ApiHandler(BaseHTTPRequestHandler):
             order_id = order_manager.create_order(user_id, fields)
         except db_manager.QuotationAlreadyOrdered:
             self._send_error_json(409, "quotation_already_ordered", self._t("order.already_ordered"))
+            return
+        except mail_attachments.AttachmentError as error:
+            self._send_error_json(
+                404 if str(error) == "not_found" else 409, str(error),
+                self._t({
+                    "mail_key_required": "mail.key_required",
+                    "bl_number_conflict": "mail.bl_number_conflict",
+                    "missing_bl_number": "mail.missing_bl_number",
+                    "bl_number_mismatch": "mail.bl_number_mismatch",
+                }.get(str(error), "mail.process_failed")),
+            )
             return
         except (ValueError, OverflowError):
             self._send_error_json(400, "invalid_order", self._t("order.invalid"))
@@ -912,6 +925,28 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_error_json(500, "database_error", self._t("profile.save_failed"))
             return
         self._send_json({"ok": True})
+
+    def _handle_mail_key_view(self, user_id, reveal):
+        fields = self._read_json()
+        if fields is None:
+            return
+        if fields.keys() != ({"code"} if reveal else set()):
+            self._send_error_json(400, "invalid_mail_request", self._t("profile.invalid"))
+            return
+        try:
+            if reveal:
+                key = mail_manager.confirm_key_view(user_id, fields["code"])
+                self._send_json({"mail_read_key": key})
+                return
+            mail_manager.request_key_view(user_id)
+        except mail_manager.MailError as error:
+            self._send_error_json(error.status, error.code, self._t(error.message_key))
+            return
+        except db_manager.DatabaseError:
+            logging.exception("Could not verify mail reading key access")
+            self._send_error_json(500, "database_error", self._t("profile.save_failed"))
+            return
+        self._send_json({"ok": True})
     
     def _handle_accounts(self, user_id):
         try:
@@ -943,6 +978,79 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_error_json(500, "database_error", self._t("request.database_read_error"))
             return
         self._send_error_json(404, "mail_not_found", self._t("mail.not_found"))
+
+    def _handle_mail_analysis(self, user_id, email_id, attachment_id, save=False):
+        fields = self._read_json(object_fields=("fields", "warehouse_receipt"), max_bytes=1024 * 1024) if save else None
+        if save and fields is None:
+            return
+        try:
+            if save:
+                if set(fields) != {"revision", "fields", "warehouse_receipt"}:
+                    raise ValueError("Invalid analysis fields")
+                mail_attachments.save_analysis(
+                    user_id, email_id, attachment_id, fields["revision"],
+                    fields["fields"], fields["warehouse_receipt"] or None,
+                )
+                self._send_json({"ok": True})
+            else:
+                self._send_json({"analysis": mail_attachments.get_analysis(user_id, email_id, attachment_id)})
+        except mail_attachments.AttachmentError as error:
+            self._send_error_json(404 if str(error) == "not_found" else 409, str(error), self._t({
+                "mail_key_required": "mail.key_required",
+                "analysis_changed": "mail.analysis_changed",
+                "analysis_unavailable": "mail.analysis_unavailable",
+            }.get(str(error), "mail.process_failed")))
+        except ValueError:
+            self._send_error_json(400, "invalid_mail_analysis", self._t("mail.analysis_invalid"))
+        except sqlite3.Error:
+            logging.exception("Could not access email attachment analysis")
+            self._send_error_json(500, "database_error", self._t("request.database_read_error"))
+
+    def _handle_mail_attachment(self, user_id, email_id, attachment_id, action):
+        fields = self._read_json()
+        if fields is None:
+            return
+        try:
+            if action == "retry":
+                if fields:
+                    raise ValueError("Invalid retry fields")
+                mail_attachments.retry(user_id, email_id, attachment_id)
+                threading.Thread(
+                    target=mail_attachments.process_one,
+                    args=(db_manager.DATABASE_PATH, attachment_id), daemon=True,
+                ).start()
+            else:
+                if fields.keys() not in ({"order_id"}, {"order_id", "bl_number"}):
+                    raise ValueError("Invalid association fields")
+                order_id = fields["order_id"]
+                number = fields.get("bl_number")
+                if (not re.fullmatch(r"[1-9][0-9]{0,18}", order_id)
+                        or int(order_id) >= 2 ** 63
+                        or (number is not None and not number.strip())):
+                    raise ValueError("Invalid association")
+                mail_attachments.associate(
+                    user_id, email_id, attachment_id, int(order_id),
+                    number.strip() if number is not None else None,
+                )
+        except mail_attachments.AttachmentError as error:
+            self._send_error_json(
+                404 if str(error) == "not_found" else 409, str(error),
+                self._t({
+                    "mail_key_required": "mail.key_required",
+                    "bl_number_conflict": "mail.bl_number_conflict",
+                    "missing_bl_number": "mail.missing_bl_number",
+                    "bl_number_mismatch": "mail.bl_number_mismatch",
+                }.get(str(error), "mail.process_failed")),
+            )
+            return
+        except (ValueError, OverflowError):
+            self._send_error_json(400, "invalid_mail_request", self._t("mail.process_failed"))
+            return
+        except db_manager.DatabaseError:
+            logging.exception("Could not update email attachment")
+            self._send_error_json(500, "database_error", self._t("mail.process_failed"))
+            return
+        self._send_json({"ok": True})
 
     def _handle_change_password(self, user_id, username):
         fields = self._read_json()
@@ -1848,6 +1956,15 @@ class ApiHandler(BaseHTTPRequestHandler):
             if user is not None:
                 self._handle_mail(user[0])
             return
+        mail_analysis_match = re.fullmatch(
+            r"/api/mail/([1-9][0-9]{0,18})/attachments/([1-9][0-9]{0,18})/analysis",
+            parsed.path,
+        )
+        if mail_analysis_match and all(int(value) < 2 ** 63 for value in mail_analysis_match.groups()):
+            user = self._require_user()
+            if user is not None:
+                self._handle_mail_analysis(user[0], int(mail_analysis_match[1]), int(mail_analysis_match[2]))
+            return
         mail_match = re.fullmatch(
             r"/api/mail/([1-9][0-9]{0,18})(?:/attachments/([1-9][0-9]{0,18}))?",
             parsed.path,
@@ -2025,6 +2142,32 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urlsplit(self.path)
+        mail_analysis_match = re.fullmatch(
+            r"/api/mail/([1-9][0-9]{0,18})/attachments/([1-9][0-9]{0,18})/analysis",
+            parsed.path,
+        )
+        if mail_analysis_match and all(int(value) < 2 ** 63 for value in mail_analysis_match.groups()):
+            user = self._require_user()
+            if user is not None:
+                self._handle_mail_analysis(user[0], int(mail_analysis_match[1]), int(mail_analysis_match[2]), save=True)
+            return
+        if parsed.path in {"/api/mail-reading-key", "/api/mail-reading-key/reveal"}:
+            user = self._require_user()
+            if user is not None:
+                self._handle_mail_key_view(user[0], parsed.path.endswith("/reveal"))
+            return
+        mail_attachment_match = re.fullmatch(
+            r"/api/mail/([1-9][0-9]{0,18})/attachments/([1-9][0-9]{0,18})/(associate|retry)",
+            parsed.path,
+        )
+        if mail_attachment_match:
+            user = self._require_user()
+            if user is not None:
+                self._handle_mail_attachment(
+                    user[0], int(mail_attachment_match[1]), int(mail_attachment_match[2]),
+                    mail_attachment_match[3],
+                )
+            return
         order_payments_id = self._order_payments_match(parsed.path)
         if order_payments_id is not None:
             user = self._require_user()

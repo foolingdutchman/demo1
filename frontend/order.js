@@ -167,9 +167,11 @@ async function initBookOrderPage() {
 	const selectedProduct = allowedProducts.find(
 		(product) => queryParts.includes(`product=${product}`),
 	) || "";
-	const authenticatedNext = selectedProduct
+	const mailAttachmentId = /(?:^|[?&])mail_attachment_id=([1-9][0-9]{0,18})(?:&|$)/.exec(locationSearch)?.[1] || "";
+	let authenticatedNext = selectedProduct
 		? `book_order.html?product=${selectedProduct}`
 		: "book_order.html";
+	if (mailAttachmentId) authenticatedNext += `${selectedProduct ? "&" : "?"}mail_attachment_id=${mailAttachmentId}`;
 	if (!await initAuthenticatedPage(authenticatedNext)) return;
 	document.title = `${App.t("order.title")} - ${App.t("site.title")}`;
 	const form = document.getElementById("order-form");
@@ -194,9 +196,11 @@ async function initBookOrderPage() {
 	let draft;
 	try {
 		draft = JSON.parse(sessionStorage.getItem("orderDraft") || "{}");
+		const attachmentId = mailAttachmentId || draft.mailAttachmentId;
 		if (selectedProduct && draft.product !== selectedProduct) {
 			draft = { product: selectedProduct };
 		}
+		draft.mailAttachmentId = attachmentId || "";
 	} catch (error) {
 		App.setNotice(App.t("order.draft_failed"));
 		return;
@@ -323,6 +327,7 @@ async function initBookOrderPage() {
 			productSelect.value,
 		);
 		return {
+			mailAttachmentId: draft.mailAttachmentId,
 			product: productSelect.value,
 			pricing,
 			quotation: Object.fromEntries([...quotationInputs].map(([key, input]) => [key, input.value])),
@@ -589,6 +594,7 @@ async function initBookOrderPage() {
 			delivery_date: data.deliveryDate,
 			package_unit: data.packageUnit,
 		};
+		if (data.mailAttachmentId) fields.mail_attachment_id = data.mailAttachmentId;
 		for (const [key, value] of Object.entries(data.pricing)) fields[`pricing_${key}`] = value;
 		for (const [key, value] of Object.entries(data.quotation)) fields[`quotation_${key}`] = value;
 		App.setNotice("");

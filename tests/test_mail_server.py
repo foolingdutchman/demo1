@@ -63,10 +63,11 @@ class MailServerTests(unittest.TestCase):
             )
             connection.execute("INSERT INTO users VALUES (1, 'sender@example.com', 1)")
             mail_server.initialize_mail_tables(connection)
+            self.read_key = connection.execute("SELECT mail_read_key FROM users WHERE id=1").fetchone()[0]
         message = EmailMessage()
         message["From"] = "Example <sender@example.com>"
         message["Subject"] = "测试邮件"
-        message.set_content("邮件正文")
+        message.set_content("邮件正文\n" + self.read_key)
         message.add_alternative("<p>邮件正文</p>", subtype="html")
         message.add_attachment(
             b"attachment data", maintype="application", subtype="octet-stream",
@@ -97,7 +98,8 @@ class MailServerTests(unittest.TestCase):
         self.assertEqual(row[0], "Example <sender@example.com>")
         self.assertEqual(row[1], "测试邮件")
         self.assertIn("邮件正文", row[2])
-        self.assertIn("<p>邮件正文</p>", row[3])
+        self.assertIsNone(row[3])
+        self.assertNotIn(self.read_key, row[2])
         self.assertEqual(attachment, ("test.bin", "application/octet-stream", b"attachment data"))
 
     def test_identification_failure_stops_before_selecting_inbox(self):
@@ -131,6 +133,51 @@ class MailServerTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM received_emails").fetchone()[0], 0)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM received_email_attachments").fetchone()[0], 0)
 
+    def test_missing_wrong_subject_or_attachment_only_key_never_saves_attachments(self):
+        for label in ("missing", "wrong", "subject", "attachment"):
+            message = EmailMessage()
+            message["From"] = "sender@example.com"
+            message["Subject"] = self.read_key if label == "subject" else label
+            message.set_content("wrong-key" if label == "wrong" else "body")
+            message.add_attachment(
+                self.read_key.encode(), maintype="text", subtype="plain", filename="key.txt",
+            )
+            with patch.object(mail_server, "attachment_parts", side_effect=AssertionError("Must not read attachments")):
+                self.assertTrue(mail_server.save_message(self.db, "inbox", "1", label, message.as_bytes()))
+        with closing(sqlite3.connect(self.db)) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM received_emails").fetchone()[0], 4)
+            self.assertEqual(c.execute("SELECT count(*) FROM received_email_attachments").fetchone()[0], 0)
+            self.assertEqual(c.execute("SELECT sum(attachment_key_verified) FROM received_emails").fetchone()[0], 0)
+
+    def test_html_body_accepts_visible_key_but_redacts_it_from_storage(self):
+        message = EmailMessage()
+        message["From"] = "sender@example.com"
+        encoded_key = "".join(f"&#{ord(char)};" for char in self.read_key)
+        message.set_content(f"<p>body {encoded_key}</p>", subtype="html")
+        message.add_attachment(b"pdf", maintype="application", subtype="pdf", filename="file.pdf")
+        mail_server.save_message(self.db, "inbox", "1", "html", message.as_bytes())
+        with closing(sqlite3.connect(self.db)) as c:
+            body, html, verified = c.execute("SELECT body_text, body_html, attachment_key_verified FROM received_emails").fetchone()
+            self.assertEqual(verified, 1)
+            self.assertNotIn(self.read_key, body)
+            self.assertNotIn(encoded_key, body)
+            self.assertIsNone(html)
+            self.assertEqual(c.execute("SELECT count(*) FROM received_email_attachments").fetchone()[0], 1)
+
+    def test_rejected_email_still_marks_read_and_internal_codes_are_not_saved(self):
+        message = EmailMessage()
+        message["From"] = "sender@example.com"
+        message.set_content("no key")
+        message.add_attachment(b"pdf", maintype="application", subtype="pdf", filename="file.pdf")
+        self.client = FakeIMAP(message.as_bytes())
+        self.poll()
+        self.assertIn(("store", "7", "+FLAGS.SILENT", r"(\Seen)"), self.client.calls)
+        message["X-Demo1-Verification"] = "key_view"
+        self.assertFalse(mail_server.save_message(self.db, "inbox", "1", "code", message.as_bytes()))
+        with closing(sqlite3.connect(self.db)) as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM received_emails").fetchone()[0], 1)
+            self.assertEqual(c.execute("SELECT count(*) FROM received_email_attachments").fetchone()[0], 0)
+
     def test_attachment_write_failure_rolls_back_message(self):
         with closing(sqlite3.connect(self.db)) as connection, connection:
             mail_server.initialize_mail_tables(connection)
@@ -154,10 +201,21 @@ class MailServerTests(unittest.TestCase):
         stop = Mock()
         stop.is_set.side_effect = [False, True]
         with patch.object(mail_server, "poll_mailbox") as poll, \
+             patch("mail_attachments.process_pending") as process, \
              patch.object(mail_server.time, "monotonic", side_effect=[100, 105]):
             mail_server.run_polling("a", "b", self.db, stop)
         poll.assert_called_once_with("a", "b", self.db, stop)
+        process.assert_called_once_with(self.db, stop)
         stop.wait.assert_called_once_with(1795)
+
+    def test_saved_attachments_are_processed_even_when_mailbox_is_unavailable(self):
+        stop = Mock()
+        stop.is_set.side_effect = [False, True]
+        with patch.object(mail_server, "poll_mailbox", side_effect=OSError("offline")), \
+             patch("mail_attachments.process_pending") as process, \
+             self.assertLogs(mail_server.LOGGER, level="ERROR"):
+            mail_server.run_polling("a", "b", self.db, stop)
+        process.assert_called_once_with(self.db, stop)
 
     def test_api_starts_and_stops_mail_worker(self):
         polled = threading.Event()

@@ -33,7 +33,7 @@ test("order page locks an existing quote and converts the supplier price", async
 		benchmarkSource: "cc_index_2227b",
 	})]]);
 	const calls = [];
-	const window = { location: { href: "" } };
+	const window = { location: { href: "", search: "?mail_attachment_id=19" } };
 	const context = vm.createContext({
 		document, Intl, window,
 		sessionStorage: {
@@ -235,6 +235,7 @@ test("order page locks an existing quote and converts the supplier price", async
 	elements.get("order-package-unit").value = "PALLETS";
 	elements.get("order-package-unit").events.change();
 	assert.equal(JSON.parse(values.get("orderDraft")).packageUnit, "PALLETS");
+	assert.equal(JSON.parse(values.get("orderDraft")).mailAttachmentId, "19");
 	find(pricing, "order.price_required").value = "50";
 	assert.equal(find(pricing, "order.quantity_required").value, "100");
 	assert.equal(find(pricing, "order.quantity_required").readOnly, true);
@@ -257,6 +258,7 @@ test("order page locks an existing quote and converts the supplier price", async
 	await elements.get("order-form").events.submit({ preventDefault() {} });
 	const payload = JSON.parse(calls.find((call) => call.url === "/api/orders").options.body);
 	assert.equal(payload.quotation_id, "4");
+	assert.equal(payload.mail_attachment_id, "19");
 	assert.equal(payload.product, "cotton");
 	assert.equal(payload.quotation_batch_number, "original");
 	assert.equal(payload.quotation_origin, "Sudan");

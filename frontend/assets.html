@@ -140,21 +140,26 @@
       .notice:empty {
         display: none;
       }
-      .mail-detail {
-        margin-top: 16px;
-        padding: 16px;
-        background: #f8fafc;
-        border-radius: 10px;
-      }
-      .mail-body {
-        white-space: pre-wrap;
-        overflow-wrap: anywhere;
-      }
       .mail-attachments {
         display: flex;
         flex-wrap: wrap;
         gap: 8px;
       }
+      .mail-attachment-status { align-self: center; color: #087f70; }
+      .mail-association-dialog { max-width: min(600px, 92vw); border: 0; border-radius: 12px; padding: 24px; }
+      .mail-association-dialog::backdrop { background: #23304780; }
+      .mail-association-dialog select { width: 100%; padding: 10px; }
+      .mail-association-dialog button { margin-right: 8px; }
+      .mail-analysis-dialog { width: min(1050px, 94vw); max-height: 90vh; overflow-y: auto; border: 0; border-radius: 12px; padding: 24px; }
+      .mail-analysis-dialog::backdrop { background: #23304780; }
+      .mail-analysis-dialog label { display: block; margin: 8px 0; }
+      .mail-analysis-dialog input, .mail-analysis-dialog select, .mail-analysis-dialog textarea { display: block; width: 100%; padding: 8px; font: inherit; }
+      .mail-analysis-dialog textarea { min-height: 150px; }
+      .mail-analysis-dialog button { margin: 8px 8px 0 0; }
+      .mail-analysis-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 8px 16px; }
+      .mail-analysis-table-wrap { max-width: 100%; overflow-x: auto; }
+      .mail-analysis-table-wrap table { width: max-content; }
+      .mail-analysis-table-wrap input { width: 130px; }
       .view-all {
         display: inline-flex;
         padding: 9px 14px;
@@ -651,7 +656,7 @@
         </div>
         <div id="assets-sales-list" aria-live="polite"></div>
       </section>
-      <section class="records">
+      <section class="records" id="assets-mail">
         <div class="records-heading">
           <h2 data-i18n="mail.title"></h2>
           <button
@@ -661,13 +666,12 @@
           ></button>
         </div>
         <div id="assets-mail-list" aria-live="polite"></div>
-        <div id="assets-mail-detail" class="mail-detail" hidden></div>
       </section>
       <p class="notice" id="notice" role="alert"></p>
       <footer data-i18n="site.footer"></footer>
     </main>
     <script src="api-config.js"></script>
     <script src="client.js"></script>
-    <script src="app.js?v=20261207-mail-attachments"></script>
+    <script src="app.js?v=20261213-mail-analysis"></script>
   </body>
 </html>

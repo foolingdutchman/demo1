@@ -9,6 +9,10 @@ const assetsPage = fs.readFileSync(
 	path.join(__dirname, "..", "frontend", "assets.html"),
 	"utf8",
 );
+const mailDetailPage = fs.readFileSync(
+	path.join(__dirname, "..", "frontend", "mail_detail.html"),
+	"utf8",
+);
 
 function element() {
 	return {
@@ -18,6 +22,205 @@ function element() {
 		addEventListener(name, callback) { this[name] = callback; },
 	};
 }
+
+test("mail attachments show status and support manual links, new orders and retries", async () => {
+	const requests = [];
+	const dialogs = [];
+	const elements = new Map();
+	function node(tag) {
+		const item = element();
+		item.tag = tag;
+		item.setAttribute = () => {};
+		item.showModal = () => { dialogs.push(item); };
+		item.close = () => { item.closed = true; item.closeEvent?.(); };
+		item.remove = () => {};
+		item.addEventListener = (name, callback) => {
+			item[name === "close" ? "closeEvent" : name] = callback;
+		};
+		return item;
+	}
+	let failLink = true;
+	let confirmRetry = false;
+	const context = vm.createContext({
+		window: { location: {} },
+		document: {
+			body: node("body"), documentElement: { lang: "en" },
+			addEventListener() {}, createElement: node,
+			getElementById(id) {
+				if (!elements.has(id)) elements.set(id, node("div"));
+				return elements.get(id);
+			},
+		},
+		App: {
+			t: (key, values = {}) => key + (values.id || ""),
+			async confirm() { return confirmRetry; },
+			async api(url, options) {
+				requests.push({ url, options });
+				if (url === "/api/waybills") return { waybills: [{ order_id: 7, BL_NUMBER: "CHOSEN" }] };
+				if (url === "/api/orders") return { orders: [{ id: 7, product: "cotton", batch_number: "B1" }, { id: 8, product: "sesame" }] };
+				if (url.endsWith("/associate") && failLink) throw new Error("locked");
+				if (url === "/api/mail") return { emails: [] };
+				return { ok: true };
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	const container = node("div");
+	context.container = container;
+	vm.runInContext(`appendMailAttachments(container, 4, [
+		{ id: 8, filename: "linked.pdf", status: "linked", category: "bill_of_lading", order_id: 7 },
+		{ id: 9, filename: "unlinked.pdf", status: "unlinked", category: "bill_of_lading", bl_number: "RECOGNIZED" }
+	])`, context);
+	assert.equal(container.children[1].href, "order_docs.html?id=7");
+	const associate = container.children.find((item) => item.textContent === "mail.associate");
+	await associate.click();
+	const dialog = dialogs[0];
+	const select = dialog.children[1];
+	assert.equal(dialog.children[0].textContent, "mail.select_order");
+	assert.equal(select.children.length, 3);
+	assert.match(select.children[0].textContent, /order.number7 · cotton · B1/);
+	assert.equal(select.children[2].textContent, "mail.new_order_waybill");
+	assert.equal(requests.some((item) => item.url === "/api/waybills"), false);
+	select.value = "0";
+	await dialog.children[3].click();
+	assert.equal(dialog.children[2].textContent, "locked");
+	assert.equal(dialog.closed, undefined);
+	failLink = false;
+	await dialog.children[3].click();
+	assert.equal(dialog.closed, true);
+	assert.deepEqual(JSON.parse(requests.find((item) => item.url.endsWith("/associate")).options.body),
+		{ order_id: "7" });
+	await associate.click();
+	dialogs[1].children[1].value = "new";
+	await dialogs[1].children[3].click();
+	assert.equal(context.window.location.href, "book_order.html?mail_attachment_id=9");
+	await container.children.find((item) => item.textContent === "mail.retry").click();
+	assert.ok(requests.some((item) => item.url === "/api/mail/4/attachments/9/retry" && item.options.body === "{}"));
+	await vm.runInContext(`selectMailAttachmentOrder('/api/mail/4/attachments/10', {
+		id: 10, category: 'certificate_of_origin', bl_number: 'RECOGNIZED'
+	})`, context);
+	assert.equal(dialogs[2].children[0].textContent, "mail.select_waybill");
+	dialogs[2].children[1].value = "0";
+	await dialogs[2].children[3].click();
+	assert.deepEqual(JSON.parse(requests.find((item) => item.url === "/api/mail/4/attachments/10/associate").options.body),
+		{ order_id: "7", bl_number: "CHOSEN" });
+	await vm.runInContext(`selectMailAttachmentOrder('/api/mail/4/attachments/11', {
+		id: 11, category: 'bill_of_lading'
+	})`, context);
+	assert.equal(dialogs[3].children[2].textContent, "mail.missing_bl_number");
+	assert.equal(dialogs[3].children[3].disabled, true);
+	assert.equal(dialogs[3].children[1].children.at(-1).disabled, true);
+	const blocked = node("div");
+	context.blocked = blocked;
+	vm.runInContext(`appendMailAttachments(blocked, 4, [
+		{ id: 8, filename: "legacy.pdf", status: "blocked", category: "bill_of_lading", processing_allowed: false }
+	], false)`, context);
+	assert.equal(blocked.children[0].textContent, "mail.key_required");
+	assert.equal(blocked.children.some((item) => ["mail.retry", "mail.associate"].includes(item.textContent)), false);
+	const edited = node("div");
+	context.edited = edited;
+	vm.runInContext(`appendMailAttachments(edited, 4, [
+		{ id: 12, filename: "edited.pdf", status: "unlinked", manually_reviewed: true }
+	])`, context);
+	const editedRetry = edited.children.find((item) => item.textContent === "mail.retry");
+	await editedRetry.click();
+	assert.equal(requests.some((item) => item.url === "/api/mail/4/attachments/12/retry"), false);
+	confirmRetry = true;
+	await editedRetry.click();
+	assert.equal(requests.some((item) => item.url === "/api/mail/4/attachments/12/retry"), true);
+});
+
+test("recognized attachment editor saves corrections and refreshes the current page", async () => {
+	const requests = [];
+	let dialog;
+	let refreshed = 0;
+	function node() {
+		const item = element();
+		item.setAttribute = () => {};
+		item.showModal = () => { dialog = item; };
+		item.close = () => { item.closed = true; };
+		item.remove = () => {};
+		item.addEventListener = (name, callback) => {
+			item[name === "close" ? "closeEvent" : name] = callback;
+		};
+		return item;
+	}
+	const context = vm.createContext({
+		document: { addEventListener() {}, createElement: node, body: node() },
+		App: {
+			t: (key) => key,
+			async api(url, options) {
+				requests.push([url, options]);
+				return options ? { ok: true } : { analysis: {
+					revision: "rev", category: "bill_of_lading", text: "original",
+					fields: { BL_NUMBER: "", BL_NET_WEIGHT: "10" }, warehouse_receipt: null,
+				} };
+			},
+		},
+		refresh: async () => { refreshed++; },
+	});
+	vm.runInContext(app, context);
+	const container = node();
+	context.container = container;
+	vm.runInContext(`appendMailAttachments(container, 4, [
+		{ id: 8, filename: "bill.pdf", category: "bill_of_lading", status: "unlinked" }
+	], true, refresh, "mail_detail.html?id=4")`, context);
+	const actions = container.children.map((item) => item.textContent);
+	assert.equal(actions.indexOf("mail.view_analysis"), actions.indexOf("mail.associate") + 1);
+	await container.children.find((item) => item.textContent === "mail.view_analysis").click();
+	dialog.children[2].children[0].children[0].value = "BL-CORRECTED";
+	assert.equal(dialog.children[3].children[0].value, "original");
+	assert.equal(dialog.children[3].children[0].readOnly, true);
+	await dialog.children[5].click();
+	assert.deepEqual(JSON.parse(requests[1][1].body), {
+		revision: "rev", fields: { BL_NUMBER: "BL-CORRECTED", BL_NET_WEIGHT: "10" },
+		warehouse_receipt: {},
+	});
+	assert.equal(dialog.closed, true);
+	assert.equal(refreshed, 1);
+});
+
+test("manifest editor submits changed and added container rows", async () => {
+	let dialog;
+	let sent;
+	function node() {
+		const item = element();
+		item.setAttribute = () => {};
+		item.showModal = () => { dialog = item; };
+		item.close = () => {};
+		item.remove = () => {};
+		item.addEventListener = (name, callback) => {
+			item[name === "close" ? "closeEvent" : name] = callback;
+		};
+		return item;
+	}
+	const context = vm.createContext({
+		document: { addEventListener() {}, createElement: node, body: node() },
+		App: {
+			t: (key) => key,
+			async api(url, options) {
+				if (options) { sent = JSON.parse(options.body); return {}; }
+				return { analysis: { revision: "rev", category: "warehouse_manifest", text: "",
+					fields: { BL_NUMBER: "BL-1" }, warehouse_receipt: {
+						weight_unit: "KG", weighing_place: "Port",
+						containers: [{ container_number: "A1", net_weight: "10" }],
+					} } };
+			},
+		},
+		refresh: async () => {},
+	});
+	vm.runInContext(app, context);
+	await vm.runInContext('editMailAttachmentAnalysis("/api/mail/4/attachments/8", refresh, "assets.html")', context);
+	const body = dialog.children[7].children[0].children[1];
+	body.children[0].children[3].children[0].value = "12";
+	dialog.children[8].click();
+	body.children[1].children[0].children[0].value = "B2";
+	body.children[1].children[3].children[0].value = "8";
+	await dialog.children[11].click();
+	assert.equal(sent.warehouse_receipt.containers[0].net_weight, "12");
+	assert.equal(sent.warehouse_receipt.containers[1].container_number, "B2");
+	assert.equal(sent.warehouse_receipt.containers[1].net_weight, "8");
+});
 
 test("waybill list table keeps cells on one line and scrolls horizontally", () => {
 	assert.match(assetsPage, /href="new_sale\.html" data-i18n="sale\.create"/);
@@ -54,6 +257,7 @@ test("assets page renders every user order and waybill", async () => {
 		Intl,
 		App: {
 			t(key, values = {}) { return values.id ? `${key}${values.id}` : key; },
+			setNotice() {},
 			async download(url) { downloads.push(url); },
 			async api(url) {
 				requests.push(url);
@@ -231,11 +435,85 @@ test("assets page renders every user order and waybill", async () => {
 	assert.equal(listedAttachments[1].textContent, "other.pdf");
 	await listedAttachments[1].click();
 	assert.deepEqual(downloads, ["/api/mail/42/attachments/10"]);
-	await mailRow.children[4].children[0].click();
-	const detail = elements.get("assets-mail-detail");
-	assert.equal(detail.hidden, false);
-	assert.equal(detail.children[2].textContent, "<script>unsafe</script>");
-	assert.equal(detail.children[3].children[0].textContent, "file.txt");
-	await detail.children[3].children[0].click();
+	assert.equal(mailRow.children[4].children[0].href, "mail_detail.html?id=42");
+	assert.doesNotMatch(assetsPage, /id="assets-mail-detail"/);
+	assert.match(mailDetailPage, /href="assets\.html#assets-mail"/);
+	await vm.runInContext('showAssetMail(42, "mail_detail.html?id=42")', context);
+	const detail = elements.get("mail-detail");
+	assert.equal(detail.children[3].textContent, "<script>unsafe</script>");
+	assert.equal(detail.children[5].children[0].textContent, "file.txt");
+	await detail.children[5].children[0].click();
 	assert.deepEqual(downloads, ["/api/mail/42/attachments/10", "/api/mail/42/attachments/9"]);
+});
+
+test("mail detail validates ID, preserves login return and refreshes attachment actions", async () => {
+	const requests = [];
+	const notices = [];
+	const elements = new Map([["mail-detail", element()]]);
+	const context = vm.createContext({
+		URLSearchParams,
+		location: { search: "?id=42" },
+		document: {
+			addEventListener() {},
+			createElement: element,
+			getElementById(id) { return elements.get(id); },
+		},
+		App: {
+			t: (key) => key,
+			setNotice: (message) => notices.push(message),
+			async api(url, options) {
+				requests.push([url, options?.method]);
+				if (url === "/api/mail/42") return { email: {
+					sender: "sender@example.com", body: "body",
+					attachments: [{ id: 9, filename: "file.pdf", status: "failed" }],
+				} };
+				if (url === "/api/mail/42/attachments/9/retry") return {};
+				throw new Error(`Unexpected API request: ${url}`);
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext('initAuthenticatedPage = async (next) => { globalThis.loginNext = next; return true; }', context);
+	await vm.runInContext("initMailDetailPage()", context);
+	assert.equal(context.loginNext, "mail_detail.html?id=42");
+	assert.equal(elements.get("mail-detail").children[0].textContent, "mail.no_subject");
+	const attachments = elements.get("mail-detail").children[5];
+	await attachments.children.find((item) => item.textContent === "mail.retry").click();
+	assert.deepEqual(requests, [
+		["/api/mail/42", undefined], ["/api/mail/42/attachments/9/retry", "POST"],
+		["/api/mail/42", undefined],
+	]);
+	context.location.search = "?id=invalid";
+	await vm.runInContext("initMailDetailPage()", context);
+	assert.equal(notices.at(-1), "mail.not_found");
+	assert.equal(requests.length, 3);
+});
+
+test("login returns to the requested mail detail without allowing external redirects", async () => {
+	const elements = new Map();
+	const document = {
+		addEventListener() {},
+		getElementById(id) {
+			if (!elements.has(id)) {
+				const item = element();
+				item.setAttribute = () => {};
+				elements.set(id, item);
+			}
+			return elements.get(id);
+		},
+	};
+	const context = vm.createContext({
+		document, URLSearchParams,
+		location: { search: "?next=mail_detail.html%3Fid%3D42" },
+		window: { location: {} },
+		App: { t: (key) => key, setNotice() {}, async api() { return {}; } },
+	});
+	vm.runInContext(app, context);
+	await vm.runInContext("initLoginPage()", context);
+	await elements.get("auth-form").submit({ preventDefault() {} });
+	assert.equal(context.window.location.href, "mail_detail.html?id=42");
+	context.location.search = "?next=https%3A%2F%2Fexample.com";
+	await vm.runInContext("initLoginPage()", context);
+	await elements.get("auth-form").submit({ preventDefault() {} });
+	assert.equal(context.window.location.href, "assets.html");
 });

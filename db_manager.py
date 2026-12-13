@@ -4,7 +4,9 @@ from email import policy
 from email.parser import HeaderParser
 from pathlib import Path
 import json
+import hashlib
 import logging
+import secrets
 import sqlite3
 
 from openpyxl import load_workbook
@@ -151,6 +153,21 @@ def sender_address(sender):
 
 
 def initialize_mail_tables(connection):
+    user_columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
+    if "mail_read_key" not in user_columns:
+        connection.execute("ALTER TABLE users ADD COLUMN mail_read_key TEXT")
+    for (user_id,) in connection.execute(
+        """SELECT id FROM users WHERE mail_address_verified = 1
+           AND mail_address IS NOT NULL AND mail_address != ''
+           AND (mail_read_key IS NULL OR mail_read_key = '')"""
+    ).fetchall():
+        connection.execute(
+            "UPDATE users SET mail_read_key = ? WHERE id = ?",
+            (secrets.token_urlsafe(32), user_id),
+        )
+    connection.execute(
+        "UPDATE users SET mail_read_key = NULL WHERE mail_address_verified != 1 OR mail_address IS NULL OR mail_address = ''"
+    )
     connection.execute(
         """CREATE TABLE IF NOT EXISTS received_emails (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -172,6 +189,12 @@ def initialize_mail_tables(connection):
     if "sender_address" not in columns:
         connection.execute(
             "ALTER TABLE received_emails ADD COLUMN sender_address TEXT")
+    for column, definition in {
+        "attachment_key_verified": "INTEGER NOT NULL DEFAULT 0",
+        "attachment_key_fingerprint": "TEXT",
+    }.items():
+        if column not in columns:
+            connection.execute(f"ALTER TABLE received_emails ADD COLUMN {column} {definition}")
     for email_id, sender in connection.execute(
         "SELECT id, sender FROM received_emails WHERE sender_address IS NULL"
     ).fetchall():
@@ -199,10 +222,45 @@ def initialize_mail_tables(connection):
             content BLOB NOT NULL
         )"""
     )
+    attachment_columns = {
+        row[1] for row in connection.execute("PRAGMA table_info(received_email_attachments)")
+    }
+    for column, definition in {
+        "owner_user_id": "INTEGER",
+        "processing_status": "TEXT NOT NULL DEFAULT 'pending'",
+        "analysis_json": "TEXT",
+        "processing_error": "TEXT",
+        "related_document_id": "INTEGER",
+        "source_upload_id": "INTEGER",
+    }.items():
+        if column not in attachment_columns:
+            connection.execute(
+                f"ALTER TABLE received_email_attachments ADD COLUMN {column} {definition}"
+            )
+    if "owner_user_id" not in attachment_columns:
+        connection.execute(
+            """UPDATE received_email_attachments SET owner_user_id = (
+               SELECT u.id FROM received_emails e JOIN users u
+                 ON u.mail_address = e.sender_address COLLATE BINARY
+               WHERE e.id = received_email_attachments.email_id
+                 AND u.mail_address_verified = 1)"""
+        )
     connection.execute(
         """CREATE TABLE IF NOT EXISTS mail_verification_codes (
             user_id INTEGER PRIMARY KEY REFERENCES users(id),
             address TEXT NOT NULL,
+            salt BLOB NOT NULL,
+            code_hash BLOB NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0
+        )"""
+    )
+    connection.execute(
+        """CREATE TABLE IF NOT EXISTS mail_key_view_codes (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id),
+            address TEXT NOT NULL,
+            key_fingerprint TEXT NOT NULL,
             salt BLOB NOT NULL,
             code_hash BLOB NOT NULL,
             created_at INTEGER NOT NULL,
@@ -222,6 +280,10 @@ def initialize_mail_tables(connection):
             last_sent_at INTEGER NOT NULL
         )"""
     )
+
+
+def mail_key_fingerprint(key):
+    return hashlib.sha256(key.encode("utf-8")).hexdigest() if key else None
 
 
 def initialize_product_price_tables(connection):
@@ -1049,13 +1111,15 @@ def update_user_profile(user_id, fields):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         cursor = connection.execute(
             f"UPDATE users SET {', '.join(f'{column} = ?' for column in columns)}"
-            f"{', mail_address_verified = 0' if 'mail_address' in fields else ''} "
+            f"{', mail_address_verified = 0, mail_read_key = NULL' if 'mail_address' in fields else ''} "
             "WHERE id = ?",
             (*(fields[column] for column in columns), user_id),
         )
         if "mail_address" in fields:
             connection.execute(
                 "DELETE FROM mail_verification_codes WHERE user_id = ?", (user_id,))
+            connection.execute(
+                "DELETE FROM mail_key_view_codes WHERE user_id = ?", (user_id,))
         return cursor.rowcount
 
 
@@ -2199,9 +2263,15 @@ def create_order_documents(user_id, order_id, documents):
 
 def create_order(user_id, product, supplier_id, intermediary_id, quotation_id, quotation,
                  benchmark_source, delivery_date, pricing_inputs, pricing_result,
-                 quantity_tons, supplier_price, quote_basis, package_unit):
+                 quantity_tons, supplier_price, quote_basis, package_unit, mail_attachment_id=None):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
+        if mail_attachment_id is not None:
+            import mail_attachments
+            attachment = mail_attachments.require_attachment(connection, user_id, mail_attachment_id)
+            existing_order = mail_attachments.linked_order(connection, attachment, user_id)
+            if existing_order is not None:
+                return existing_order
         quote_config = quotation_manager.quotation_config(product)
         if quote_config is None:
             raise ValueError("Invalid product")
@@ -2269,7 +2339,12 @@ def create_order(user_id, product, supplier_id, intermediary_id, quotation_id, q
                 supplier_price, quote_basis, package_unit,
             ),
         )
-        return cursor.lastrowid
+        order_id = cursor.lastrowid
+        if mail_attachment_id is not None:
+            mail_attachments.link_in_transaction(
+                connection, user_id, mail_attachment_id, order_id, new_order=True
+            )
+        return order_id
 
 
 def update_order(user_id, order_id, product, supplier_id, intermediary_id, quotation,

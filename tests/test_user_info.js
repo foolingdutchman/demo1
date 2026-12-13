@@ -25,6 +25,9 @@ function element(tag = "") {
 			return null;
 		},
 		reset() {},
+		contains(target) {
+			return this === target || this.children.some((item) => item.contains?.(target));
+		},
 	};
 	return node;
 }
@@ -118,6 +121,11 @@ test("profile navigation manages account, companies, suppliers and sales custome
 						mail_address_verified: true, pending_mail_address: null };
 					return { ok: true };
 				}
+				if (path === "/api/mail-reading-key" && options.method === "POST") return { ok: true };
+				if (path === "/api/mail-reading-key/reveal" && options.method === "POST") {
+					if (JSON.parse(options.body).code !== "87654321") throw new Error("invalid code");
+					return { mail_read_key: "test-only-reading-key" };
+				}
 				if (path === "/api/user-password" && options.method === "PATCH") return { ok: true };
 				if (path === "/api/user-profile" && options.method === "PATCH") {
 					const values = JSON.parse(options.body);
@@ -148,6 +156,9 @@ test("profile navigation manages account, companies, suppliers and sales custome
 	assert.equal(panel.children[1].className, "fields account-fields");
 	assert.match(page, /\.account-fields\s*\{\s*grid-template-columns:\s*1fr;/);
 	assert.equal(panel.children[1].children[0].children[1].value, "tester");
+	assert.equal(panel.children[1].children[2].children[1].type, "password");
+	assert.equal(panel.children[1].children[2].children[1].value, "********");
+	assert.equal(panel.children[1].children[2].children[2].disabled, true);
 	panel.children[2].children[0].events.click();
 	assert.equal(panel.children.at(-1).className, "editor");
 	await panel.children.at(-1).events.submit({ preventDefault() {} });
@@ -163,6 +174,23 @@ test("profile navigation manages account, companies, suppliers and sales custome
 	verificationEditor.children[1].children[1].value = "12345678";
 	await verificationEditor.events.submit({ preventDefault() {} });
 	assert.equal(panel.children[1].children[1].children[1].value, "new@example.com");
+	const keyInput = panel.children[1].children[2].children[1];
+	const viewKey = panel.children[1].children[2].children[2];
+	assert.equal(viewKey.disabled, false);
+	await viewKey.events.click();
+	assert.equal(keyInput.value, "********");
+	const keyEditor = panel.children.at(-1);
+	keyEditor.children[1].children[1].value = "wrong";
+	await keyEditor.events.submit({ preventDefault() {} });
+	assert.equal(keyInput.value, "********");
+	keyEditor.children[1].children[1].value = "87654321";
+	await keyEditor.events.submit({ preventDefault() {} });
+	assert.equal(keyInput.type, "text");
+	assert.equal(keyInput.value, "test-only-reading-key");
+	assert.equal(keyEditor.removed, true);
+	await viewKey.events.click();
+	assert.equal(keyInput.type, "password");
+	assert.equal(keyInput.value, "********");
 	assert.deepEqual(
 		JSON.parse(calls.find((call) => call.path === "/api/mail-verification").options.body),
 		{ mail_address: "new@example.com" },

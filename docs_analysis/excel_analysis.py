@@ -722,6 +722,50 @@ def extract_cotton_quotation_rows(file_bytes):
     return best_candidate["sheet_name"], records
 
 
+def extract_template_quotation_rows(file_bytes):
+    matches = []
+    cotton = extract_cotton_quotation_rows(file_bytes)
+    if cotton is not None and cotton[1]:
+        matches.append((COTTON_QUOTATION_SHEETS[0], *cotton))
+    with pd.ExcelFile(BytesIO(file_bytes)) as workbook:
+        for config in QUOTATION_SHEETS[1:]:
+            if config["worksheet"] not in workbook.sheet_names:
+                continue
+            data = pd.read_excel(workbook, sheet_name=config["worksheet"], header=None, dtype=object)
+            headers = {
+                normalize_cotton_quotation_header(header): column
+                for column, header, _kind in config["columns"]
+            }
+            for index, row in enumerate(data.iloc[:15].itertuples(index=False, name=None)):
+                mapping = {
+                    position: headers[normalize_cotton_quotation_header(value)]
+                    for position, value in enumerate(row)
+                    if normalize_cotton_quotation_header(value) in headers
+                }
+                if len(set(mapping.values())) < 5 or not {
+                    "batch_number", "price_usc_per_mt"
+                }.issubset(mapping.values()):
+                    continue
+                records = []
+                for row_index in range(index + 1, len(data)):
+                    values = {column: None for column, _header, _kind in config["columns"]}
+                    for position, field in mapping.items():
+                        value = data.iat[row_index, position]
+                        if pd.isna(value):
+                            continue
+                        if hasattr(value, "item"):
+                            value = value.item()
+                        if isinstance(value, float) and value.is_integer():
+                            value = int(value)
+                        values[field] = value
+                    if any(value is not None for value in values.values()):
+                        records.append((row_index + 1, values))
+                if records:
+                    matches.append((config, config["worksheet"], records))
+                break
+    return matches
+
+
 def summarize_sheet(data, locale="zh-CN"):
     missing_summary = pd.DataFrame(
         {

@@ -9,6 +9,11 @@ async function initUserInfoPage() {
 	let suppliers = [];
 	let sales = [];
 	let activeTab = "account";
+	let hideReadKey = () => {};
+	document.addEventListener("visibilitychange", () => {
+		if (document.hidden) hideReadKey();
+	});
+	window.addEventListener?.("pagehide", () => hideReadKey());
 
 	function element(tag, className = "", text = "") {
 		const node = document.createElement(tag);
@@ -92,6 +97,7 @@ async function initUserInfoPage() {
 	}
 
 	function renderAccount() {
+		hideReadKey();
 		panel.replaceChildren();
 		const header = element("div", "profile-panel-header");
 		header.append(element("h2", "", App.t("profile.account")));
@@ -105,6 +111,39 @@ async function initUserInfoPage() {
 		}
 		const details = element("div", "fields account-fields");
 		details.append(username.label, mailAddress.label);
+		const readKey = field("mail.read_key", "mail_read_key", "********", {
+			readonly: true, type: "password", autocomplete: "off",
+		});
+		const viewKey = button(App.t("mail.view_key"), "secondary");
+		viewKey.disabled = !profile.mail_address_verified;
+		hideReadKey = () => {
+			readKey.input.type = "password";
+			readKey.input.value = "********";
+			viewKey.textContent = App.t("mail.view_key");
+		};
+		viewKey.addEventListener("click", async () => {
+			if (readKey.input.type === "text") {
+				hideReadKey();
+				return;
+			}
+			viewKey.disabled = true;
+			resetNotice();
+			try {
+				await App.api("/api/mail-reading-key", {
+					method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+				});
+				status.textContent = App.t("mail.key_code_sent");
+				if (panel.contains(readKey.input) && !document.hidden) {
+					renderKeyVerification(readKey.input, viewKey);
+				}
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				viewKey.disabled = false;
+			}
+		});
+		readKey.label.append(viewKey, element("span", "meta", App.t("mail.read_key_hint")));
+		details.append(readKey.label);
 		const editPassword = button(App.t("profile.change_password"));
 		editPassword.addEventListener("click", renderPasswordEditor);
 		const editMail = button(App.t("profile.edit_mail_address"), "secondary");
@@ -139,6 +178,43 @@ async function initUserInfoPage() {
 			actions.append(unbind);
 		}
 		panel.append(details, actions);
+	}
+
+	function renderKeyVerification(keyInput, viewButton) {
+		panel.querySelector?.(".editor")?.remove();
+		const editor = element("form", "editor");
+		editor.append(element("p", "meta", App.t("mail.code_for", { address: profile.mail_address })));
+		const code = field("mail.key_view_code", "code", "", { required: true, maxLength: 8 });
+		code.input.inputMode = "numeric";
+		code.input.autocomplete = "one-time-code";
+		const { actions, save } = formActions("mail.view_key", renderAccount);
+		editor.append(code.label, actions);
+		editor.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			save.disabled = true;
+			resetNotice();
+			try {
+				const result = await App.api("/api/mail-reading-key/reveal", {
+					method: "POST", headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ code: code.input.value }),
+				});
+				if (typeof result.mail_read_key !== "string" || !result.mail_read_key) {
+					throw new Error(App.t("mail.key_view_failed"));
+				}
+				if (panel.contains(keyInput) && !document.hidden) {
+					keyInput.type = "text";
+					keyInput.value = result.mail_read_key;
+					viewButton.textContent = App.t("mail.hide_key");
+				}
+				code.input.value = "";
+				editor.remove();
+			} catch (error) {
+				handleUnauthorized(error, next);
+			} finally {
+				save.disabled = false;
+			}
+		});
+		panel.append(editor);
 	}
 
 	function renderMailEditor() {
@@ -397,6 +473,7 @@ async function initUserInfoPage() {
 	}
 
 	function render() {
+		hideReadKey();
 		for (const tab of document.querySelectorAll("[data-profile-tab]")) {
 			tab.setAttribute("aria-current", tab.dataset.profileTab === activeTab ? "page" : "false");
 		}

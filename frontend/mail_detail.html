@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>邮件详情</title>
+	<style>
+		* { box-sizing: border-box; }
+		body { margin: 0; color: #233047; background: linear-gradient(145deg, #edf5f3, #f8f5ed); font-family: "Microsoft YaHei", sans-serif; }
+		header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px; padding: 22px 8%; background: #fff; }
+		a { color: #087f70; }
+		.brand { font-size: 20px; font-weight: 700; text-decoration: none; }
+		.account, .language-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+		button { min-height: 38px; padding: 8px 14px; color: #fff; background: #087f70; border: 0; border-radius: 7px; font: inherit; cursor: pointer; }
+		button:disabled { opacity: .6; cursor: default; }
+		.language-switch button { color: #087f70; background: #f1f5f4; border: 1px solid #dfe8e5; }
+		main { width: min(1000px, 100%); margin: 4vh auto; padding: 0 24px; }
+		.card { padding: 28px; background: #fff; border-radius: 16px; box-shadow: 0 12px 35px #24344a12; }
+		.card h3 { overflow-wrap: anywhere; }
+		.mail-body { padding: 16px; background: #f8fafc; border-radius: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+		.mail-attachments { display: flex; flex-wrap: wrap; gap: 8px; }
+		.mail-attachment-status { align-self: center; color: #087f70; }
+		.mail-association-dialog { max-width: min(600px, 92vw); border: 0; border-radius: 12px; padding: 24px; }
+		.mail-association-dialog::backdrop { background: #23304780; }
+		.mail-association-dialog select { width: 100%; padding: 10px; }
+		.mail-association-dialog button { margin-right: 8px; }
+		.mail-analysis-dialog { width: min(1050px, 94vw); max-height: 90vh; overflow-y: auto; border: 0; border-radius: 12px; padding: 24px; }
+		.mail-analysis-dialog::backdrop { background: #23304780; }
+		.mail-analysis-dialog label { display: block; margin: 8px 0; }
+		.mail-analysis-dialog input, .mail-analysis-dialog select, .mail-analysis-dialog textarea { display: block; width: 100%; padding: 8px; font: inherit; }
+		.mail-analysis-dialog textarea { min-height: 150px; }
+		.mail-analysis-dialog button { margin: 8px 8px 0 0; }
+		.mail-analysis-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 8px 16px; }
+		.mail-analysis-table-wrap { max-width: 100%; overflow-x: auto; }
+		.mail-analysis-table-wrap table { width: max-content; border-collapse: collapse; }
+		.mail-analysis-table-wrap input { width: 130px; }
+		.notice { color: #9c2f25; }
+		footer { margin: 28px 0; color: #8792a4; text-align: center; }
+	</style>
+</head>
+<body data-page="mail-detail">
+	<header>
+		<a class="brand" href="assets.html" data-i18n="site.title"></a>
+		<div class="account">
+			<span id="username"></span>
+			<button id="logout-button" type="button" data-i18n="site.logout"></button>
+			<div class="language-switch" id="language-switch"></div>
+		</div>
+	</header>
+	<main>
+		<section class="card">
+			<a href="assets.html#assets-mail" data-i18n="mail.back_to_list"></a>
+			<h1 data-i18n="mail.detail_title"></h1>
+			<p class="notice" id="notice" role="alert"></p>
+			<div id="mail-detail" aria-live="polite"></div>
+		</section>
+		<footer data-i18n="site.footer"></footer>
+	</main>
+	<script src="api-config.js"></script>
+	<script src="client.js"></script>
+	<script src="app.js?v=20261213-mail-analysis"></script>
+</body>
+</html>

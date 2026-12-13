@@ -10,6 +10,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 			await initLoginPage();
 		} else if (page === "assets") {
 			await initAssetsPage();
+		} else if (page === "mail-detail") {
+			await initMailDetailPage();
 		} else if (page === "list") {
 			await initListPage();
 		} else if (page === "quotations") {
@@ -1240,7 +1242,7 @@ async function initLoginPage() {
 				}),
 			});
 			const next = query.get("next") || "assets.html";
-			const safeNext = /^(?:\/?assets\.html|\/?list\.html|\/?quotations\.html|\/?book_order\.html(?:\?product=(?:cotton|sesame|peanut|peanut_meal))?|\/?order\.html|\/?(?:detail|order_detail|sale_detail)\.html\?id=\d+|\/?new_sale\.html(?:\?id=\d+(?:&sale=\d+)?|\?sale=\d+)?|\/?financial_assets_marketing_detail\.html\?asset=(?:gold|btc|eth|ice_cotton|zce_cotton|cc_index_3128b|cc_index_2227b|cc_index_2129b|usd_cny)&return=index|\/product\/cotton\?return=index|\/?product\.html\?product=(?:sesame|peanut|peanut_meal)&return=index)$/.test(next)
+			const safeNext = /^(?:\/?assets\.html|\/?list\.html|\/?quotations\.html|\/?book_order\.html(?:\?product=(?:cotton|sesame|peanut|peanut_meal))?|\/?order\.html|\/?(?:detail|order_detail|sale_detail|mail_detail)\.html\?id=\d+|\/?new_sale\.html(?:\?id=\d+(?:&sale=\d+)?|\?sale=\d+)?|\/?financial_assets_marketing_detail\.html\?asset=(?:gold|btc|eth|ice_cotton|zce_cotton|cc_index_3128b|cc_index_2227b|cc_index_2129b|usd_cny)&return=index|\/product\/cotton\?return=index|\/?product\.html\?product=(?:sesame|peanut|peanut_meal)&return=index)$/.test(next)
 				? next
 				: "assets.html";
 			window.location.href = safeNext;
@@ -1355,36 +1357,20 @@ async function loadAccountsInfo() {
 
 async function loadAssetMail() {
 	const container = document.getElementById("assets-mail-list");
-	const detail = document.getElementById("assets-mail-detail");
 	try {
 		const data = await App.api("/api/mail");
 		if (!Array.isArray(data.emails)) throw new Error(App.t("mail.list_invalid"));
-		detail.hidden = true;
-		detail.replaceChildren();
 		container.dataset.emptyKey = "mail.empty";
 		appendAssetTable(container, [
 			App.t("mail.sender"), App.t("mail.subject"), App.t("mail.date"),
 			App.t("mail.attachment_names"), App.t("site.actions"),
 		], data.emails, (email) => {
-			const view = document.createElement("button");
-			view.type = "button";
+			const view = document.createElement("a");
+			view.href = `mail_detail.html?id=${encodeURIComponent(email.id)}`;
 			view.textContent = App.t("mail.view");
-			view.addEventListener("click", () => showAssetMail(email.id));
 			const attachments = document.createElement("div");
 			attachments.className = "mail-attachments";
-			for (const attachment of email.attachments || []) {
-				const download = document.createElement("button");
-				download.type = "button";
-				download.textContent = attachment.filename || App.t("mail.attachment");
-				download.addEventListener("click", async () => {
-					try {
-						await App.download(`/api/mail/${encodeURIComponent(email.id)}/attachments/${encodeURIComponent(attachment.id)}`);
-					} catch (error) {
-						handleUnauthorized(error, "assets.html");
-					}
-				});
-				attachments.append(download);
-			}
+			appendMailAttachments(attachments, email.id, email.attachments || [], email.attachments_authorized);
 			return [email.sender, email.subject, email.sent_at || email.received_at,
 				attachments, view];
 		});
@@ -1393,38 +1379,352 @@ async function loadAssetMail() {
 	}
 }
 
-async function showAssetMail(id) {
-	const detail = document.getElementById("assets-mail-detail");
+async function initMailDetailPage() {
+	const idText = new URLSearchParams(location.search).get("id") || "";
+	const id = Number(idText);
+	if (!/^[1-9]\d*$/.test(idText) || !Number.isSafeInteger(id)) {
+		App.setNotice(App.t("mail.not_found"));
+		return;
+	}
+	const next = `mail_detail.html?id=${id}`;
+	if (!await initAuthenticatedPage(next)) return;
+	await showAssetMail(id, next);
+}
+
+async function showAssetMail(id, next) {
+	const detail = document.getElementById("mail-detail");
 	try {
 		const { email } = await App.api(`/api/mail/${encodeURIComponent(id)}`);
 		if (!email || !Array.isArray(email.attachments)) throw new Error(App.t("mail.list_invalid"));
+		App.setNotice("");
 		detail.replaceChildren();
 		const title = document.createElement("h3");
 		title.textContent = email.subject || App.t("mail.no_subject");
 		const sender = document.createElement("p");
 		sender.textContent = `${App.t("mail.sender")}: ${email.sender}`;
+		const date = document.createElement("p");
+		date.textContent = `${App.t("mail.date")}: ${email.sent_at || email.received_at || "—"}`;
 		const body = document.createElement("p");
 		body.className = "mail-body";
 		body.textContent = email.body || App.t("mail.no_body");
+		const attachmentTitle = document.createElement("h2");
+		attachmentTitle.textContent = App.t("mail.attachment_names");
 		const attachments = document.createElement("div");
 		attachments.className = "mail-attachments";
-		for (const attachment of email.attachments) {
-			const download = document.createElement("button");
-			download.type = "button";
-			download.textContent = attachment.filename || App.t("mail.attachment");
-			download.addEventListener("click", async () => {
+		appendMailAttachments(attachments, id, email.attachments, email.attachments_authorized,
+			() => showAssetMail(id, next), next);
+		detail.append(title, sender, date, body, attachmentTitle, attachments);
+	} catch (error) {
+		handleUnauthorized(error, next);
+	}
+}
+
+function appendMailAttachments(container, emailId, attachments, authorized, refresh = loadAssetMail, next = "assets.html") {
+	if (authorized === false) {
+		const notice = document.createElement("span");
+		notice.className = "mail-attachment-status";
+		notice.textContent = App.t("mail.key_required");
+		container.append(notice);
+	}
+	for (const attachment of attachments) {
+		const download = document.createElement("button");
+		download.type = "button";
+		download.textContent = attachment.filename || App.t("mail.attachment");
+		const endpoint = `/api/mail/${encodeURIComponent(emailId)}/attachments/${encodeURIComponent(attachment.id)}`;
+		download.addEventListener("click", async () => {
+			try { await App.download(endpoint); }
+			catch (error) { handleUnauthorized(error, next); }
+		});
+		container.append(download);
+		if (!attachment.status) continue;
+		const status = document.createElement(attachment.order_id ? "a" : "span");
+		status.className = "mail-attachment-status";
+		status.textContent = attachment.order_id
+			? App.t("mail.linked_order", { id: attachment.order_id })
+			: App.t(`mail.status.${attachment.status}`);
+		if (attachment.order_id) status.href = `order_docs.html?id=${encodeURIComponent(attachment.order_id)}`;
+		container.append(status);
+		if (attachment.category) {
+			const category = document.createElement("span");
+			category.textContent = App.t(`mail.category.${attachment.category}`);
+			container.append(category);
+		}
+		if (attachment.error) {
+			const error = document.createElement("span");
+			error.className = "notice";
+			error.textContent = App.t("mail.process_failed");
+			container.append(error);
+		}
+		if (attachment.processing_allowed !== false && !attachment.order_id && ["bill_of_lading", "certificate_of_origin",
+			"phytosanitary_certificate", "warehouse_manifest"].includes(attachment.category)) {
+			const associate = document.createElement("button");
+			associate.type = "button";
+			associate.textContent = App.t("mail.associate");
+			associate.addEventListener("click", () => selectMailAttachmentOrder(endpoint, attachment, refresh, next));
+			container.append(associate);
+			const review = document.createElement("button");
+			review.type = "button";
+			review.textContent = App.t("mail.view_analysis");
+			review.addEventListener("click", () => editMailAttachmentAnalysis(endpoint, refresh, next));
+			container.append(review);
+		}
+		if (attachment.processing_allowed !== false && ["failed", "unrecognized", "unlinked"].includes(attachment.status)) {
+			const retry = document.createElement("button");
+			retry.type = "button";
+			retry.textContent = App.t("mail.retry");
+			retry.addEventListener("click", async () => {
+				if (attachment.manually_reviewed && !await App.confirm(App.t("mail.confirm_retry_edited"))) return;
+				retry.disabled = true;
 				try {
-					await App.download(`/api/mail/${encodeURIComponent(id)}/attachments/${encodeURIComponent(attachment.id)}`);
+					await App.api(`${endpoint}/retry`, {
+						method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+					});
+					await refresh();
 				} catch (error) {
-					handleUnauthorized(error, "assets.html");
+					handleUnauthorized(error, next);
+					retry.disabled = false;
 				}
 			});
-			attachments.append(download);
+			container.append(retry);
 		}
-		detail.append(title, sender, body, attachments);
-		detail.hidden = false;
+	}
+}
+
+async function editMailAttachmentAnalysis(endpoint, refresh, next) {
+	try {
+		const { analysis } = await App.api(`${endpoint}/analysis`);
+		const dialog = document.createElement("dialog");
+		dialog.className = "mail-analysis-dialog";
+		const title = document.createElement("h3");
+		title.textContent = App.t("mail.view_analysis");
+		const hint = document.createElement("p");
+		hint.textContent = App.t("mail.analysis_hint");
+		const fieldGrid = document.createElement("div");
+		fieldGrid.className = "mail-analysis-fields";
+		const labels = {
+			BL_NUMBER: "waybill.bl_number", BL_NET_WEIGHT: "waybill.bl_net_weight",
+			GROSS_WEIGHT: "waybill.gross_weight", WEIGHT_UNIT: "waybill.weight_unit",
+			DEPARTURE_DATE: "waybill.departure_date", ARRIVAL_DATE: "waybill.arrival_date",
+			PACK_NUMBER: "waybill.pack_number", PACK_UNIT: "waybill.pack_unit",
+			VOYAGE_NUMBER: "waybill.voyage_number", COO_INOVICE_NUMBER: "waybill.coo_inovice_number",
+			COO_INVOICE_DATE: "waybill.coo_invoice_date", VESSEL: "waybill.vessel",
+			PORT_OF_LOADING: "waybill.port_of_loading", PORT_OF_DISCHARGE: "waybill.port_of_discharge",
+			COUNTRY_OF_ORIGIN: "waybill.country_of_origin", ISSUE_DATE: "waybill.issue_date",
+			CONSIGNEE: "waybill.consignee", certificate_number: "mail.certificate_number",
+			document_number: "mail.document_number",
+		};
+		const fieldInputs = {};
+		for (const [field, value] of Object.entries(analysis.fields)) {
+			if (analysis.category === "warehouse_manifest" && field !== "BL_NUMBER") continue;
+			const label = document.createElement("label");
+			label.textContent = App.t(labels[field] || field);
+			const input = document.createElement("input");
+			input.value = value;
+			input.maxLength = field === "BL_NUMBER" ? 200 : 500;
+			label.append(input);
+			fieldGrid.append(label);
+			fieldInputs[field] = input;
+		}
+		dialog.append(title, hint, fieldGrid);
+		let receiptInputs = null;
+		if (analysis.category === "warehouse_manifest") {
+			const receipt = analysis.warehouse_receipt;
+			if (!receipt || !Array.isArray(receipt.containers)) throw new Error(App.t("mail.analysis_invalid"));
+			const heading = document.createElement("h3");
+			heading.textContent = App.t("warehouse_receipt.title");
+			const summary = document.createElement("p");
+			summary.textContent = App.t("mail.manifest_recalculate");
+			const unitLabel = document.createElement("label");
+			unitLabel.textContent = App.t("waybill.weight_unit");
+			const unit = document.createElement("select");
+			for (const value of ["KG", "KGS", "MT", "TON", "TONS"]) {
+				const option = document.createElement("option");
+				option.value = value;
+				option.textContent = value;
+				unit.append(option);
+			}
+			unit.value = receipt.weight_unit || "KG";
+			unitLabel.append(unit);
+			const placeLabel = document.createElement("label");
+			placeLabel.textContent = App.t("mail.weighing_place");
+			const place = document.createElement("input");
+			place.value = receipt.weighing_place || "";
+			place.maxLength = 500;
+			placeLabel.append(place);
+			const tableWrap = document.createElement("div");
+			tableWrap.className = "mail-analysis-table-wrap";
+			const table = document.createElement("table");
+			const head = document.createElement("tr");
+			const columns = [
+				["container_number", "warehouse_receipt.container_number"],
+				["gross_weight", "warehouse_receipt.gross_weight"],
+				["tare_weight", "warehouse_receipt.tare_weight"],
+				["net_weight", "warehouse_receipt.net_weight"],
+				["package_count", "warehouse_receipt.package_count"],
+				["package_variance", "warehouse_receipt.package_variance"],
+				["net_weight_variance", "warehouse_receipt.net_weight_variance"],
+			];
+			for (const [, label] of columns) {
+				const th = document.createElement("th");
+				th.textContent = App.t(label);
+				head.append(th);
+			}
+			const actionHead = document.createElement("th");
+			actionHead.textContent = App.t("site.actions");
+			head.append(actionHead);
+			const body = document.createElement("tbody");
+			const rows = [];
+			function addRow(entry = {}) {
+				const row = document.createElement("tr");
+				const inputs = {};
+				for (const [field, label] of columns) {
+					const cell = document.createElement("td");
+					const input = document.createElement("input");
+					input.value = entry[field] ?? "";
+					input.maxLength = 200;
+					input.setAttribute("aria-label", App.t(label));
+					cell.append(input);
+					row.append(cell);
+					inputs[field] = input;
+				}
+				const cell = document.createElement("td");
+				const remove = document.createElement("button");
+				remove.type = "button";
+				remove.textContent = App.t("mail.remove_container");
+				remove.addEventListener("click", () => {
+					rows.splice(rows.indexOf(inputs), 1);
+					row.remove();
+				});
+				cell.append(remove);
+				row.append(cell);
+				rows.push(inputs);
+				body.append(row);
+			}
+			for (const row of receipt.containers) addRow(row);
+			table.append(head, body);
+			tableWrap.append(table);
+			const add = document.createElement("button");
+			add.type = "button";
+			add.textContent = App.t("mail.add_container");
+			add.addEventListener("click", () => addRow());
+			dialog.append(heading, summary, unitLabel, placeLabel, tableWrap, add);
+			receiptInputs = { unit, place, rows };
+		}
+		const textLabel = document.createElement("label");
+		textLabel.textContent = App.t("mail.original_text");
+		const text = document.createElement("textarea");
+		text.readOnly = true;
+		text.value = analysis.text;
+		textLabel.append(text);
+		const notice = document.createElement("p");
+		notice.className = "notice";
+		notice.setAttribute("role", "alert");
+		const save = document.createElement("button");
+		save.type = "button";
+		save.textContent = App.t("mail.save_analysis");
+		save.addEventListener("click", async () => {
+			save.disabled = true;
+			const fields = { ...analysis.fields };
+			for (const [field, input] of Object.entries(fieldInputs)) fields[field] = input.value;
+			const warehouseReceipt = receiptInputs ? {
+				weight_unit: receiptInputs.unit.value,
+				weighing_place: receiptInputs.place.value,
+				containers: receiptInputs.rows.map((row) =>
+					Object.fromEntries(Object.entries(row).map(([field, input]) => [field, input.value]))),
+			} : {};
+			try {
+				await App.api(`${endpoint}/analysis`, {
+					method: "POST", headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ revision: analysis.revision, fields, warehouse_receipt: warehouseReceipt }),
+				});
+				dialog.close();
+				await refresh();
+			} catch (error) {
+				if (error.status === 401) handleUnauthorized(error, next);
+				else notice.textContent = error.message || App.t("mail.analysis_invalid");
+				save.disabled = false;
+			}
+		});
+		const cancel = document.createElement("button");
+		cancel.type = "button";
+		cancel.textContent = App.t("mail.cancel");
+		cancel.addEventListener("click", () => dialog.close());
+		dialog.addEventListener("close", () => dialog.remove());
+		dialog.append(textLabel, notice, save, cancel);
+		document.body.append(dialog);
+		dialog.showModal();
 	} catch (error) {
-		handleUnauthorized(error, "assets.html");
+		handleUnauthorized(error, next);
+	}
+}
+
+async function selectMailAttachmentOrder(endpoint, attachment, refresh = loadAssetMail, next = "assets.html") {
+	try {
+		const isBill = attachment.category === "bill_of_lading";
+		const data = await App.api(isBill ? "/api/orders" : "/api/waybills");
+		const choices = isBill ? data.orders : data.waybills;
+		if (!Array.isArray(choices)) throw new Error(App.t(isBill ? "order.list_invalid" : "waybill.list_invalid"));
+		const dialog = document.createElement("dialog");
+		dialog.className = "mail-association-dialog";
+		const title = document.createElement("h3");
+		title.textContent = App.t(isBill ? "mail.select_order" : "mail.select_waybill");
+		const select = document.createElement("select");
+		select.setAttribute("aria-label", title.textContent);
+		for (const [index, choice] of choices.entries()) {
+			const option = document.createElement("option");
+			option.value = String(index);
+			option.textContent = isBill
+				? [App.t("order.number", { id: choice.id }), choice.product, choice.origin, choice.batch_number].filter(Boolean).join(" · ")
+				: `${App.t("order.number", { id: choice.order_id })} · ${choice.BL_NUMBER}`;
+			select.append(option);
+		}
+		const newOption = document.createElement("option");
+		newOption.value = "new";
+		newOption.textContent = App.t(isBill ? "mail.new_order_waybill" : "mail.new_order");
+		newOption.disabled = !attachment.bl_number;
+		select.append(newOption);
+		const notice = document.createElement("p");
+		notice.textContent = isBill
+			? attachment.bl_number
+				? App.t("mail.recognized_waybill", { number: attachment.bl_number })
+				: App.t("mail.missing_bl_number")
+			: App.t("mail.selected_waybill_wins");
+		const save = document.createElement("button");
+		save.type = "button";
+		save.textContent = App.t("mail.associate");
+		save.disabled = isBill ? !attachment.bl_number : !choices.length && !attachment.bl_number;
+		save.addEventListener("click", async () => {
+			if (select.value === "new") {
+				window.location.href = `book_order.html?mail_attachment_id=${encodeURIComponent(attachment.id)}`;
+				return;
+			}
+			const choice = choices[Number(select.value)];
+			if (!choice) return;
+			save.disabled = true;
+			try {
+				await App.api(`${endpoint}/associate`, {
+					method: "POST", headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(isBill
+						? { order_id: String(choice.id) }
+						: { order_id: String(choice.order_id), bl_number: choice.BL_NUMBER }),
+				});
+				dialog.close();
+				await refresh();
+			} catch (error) {
+				notice.textContent = error.message || App.t("mail.process_failed");
+				save.disabled = false;
+			}
+		});
+		const cancel = document.createElement("button");
+		cancel.type = "button";
+		cancel.textContent = App.t("mail.cancel");
+		cancel.addEventListener("click", () => dialog.close());
+		dialog.addEventListener("close", () => dialog.remove());
+		dialog.append(title, select, notice, save, cancel);
+		document.body.append(dialog);
+		dialog.showModal();
+	} catch (error) {
+		handleUnauthorized(error, next);
 	}
 }
 

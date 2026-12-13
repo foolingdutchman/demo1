@@ -50,6 +50,7 @@ def validate_order(fields, allow_quotation_id):
     )
     if allow_quotation_id:
         allowed.add("quotation_id")
+        allowed.add("mail_attachment_id")
     if fields.keys() - allowed or pricing.keys() != PRICING_FIELDS:
         raise ValueError("Invalid order fields")
     if not allow_quotation_id and quotation.keys() != quotation_types.keys() | SOURCE_FIELDS:
@@ -150,8 +151,14 @@ def create_order(user_id, fields):
         quotation_id = int(raw_id)
     else:
         quotation_id = None
+    attachment_id = fields.get("mail_attachment_id")
+    if attachment_id is not None:
+        if not isinstance(attachment_id, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", attachment_id) or int(attachment_id) >= 2 ** 63:
+            raise ValueError("Invalid mail attachment")
+        attachment_id = int(attachment_id)
     return db_manager.create_order(
-        user_id, values[0], values[1], values[2], quotation_id, *values[3:]
+        user_id, values[0], values[1], values[2], quotation_id, *values[3:],
+        mail_attachment_id=attachment_id,
     )
 
 

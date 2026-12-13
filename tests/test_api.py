@@ -2191,6 +2191,151 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(patch_profile({"mail_address": ""}), 200)
         self.assertIsNone(json.loads(self.request("/api/user-profile").read())["profile"]["mail_address"])
 
+    def test_mail_read_key_view_requires_separate_email_code(self):
+        headers = {"Content-Type": "application/json"}
+
+        def post(path, fields):
+            with closing(self.request(path, "POST", json.dumps(fields).encode(), headers)) as response:
+                return response.code, json.loads(response.read()), response.headers.get("Cache-Control")
+
+        self.assertEqual(post("/api/mail-reading-key", {})[0], 401)
+        self.assertEqual(self.register().code, 201)
+        self.assertEqual(post("/api/mail-reading-key", {})[0], 409)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as c, c:
+            c.execute("UPDATE users SET mail_address='key@example.com', mail_address_verified=1 WHERE id=1")
+            db_manager.initialize_mail_tables(c)
+            key = c.execute("SELECT mail_read_key FROM users WHERE id=1").fetchone()[0]
+        profile = json.loads(self.request("/api/user-profile").read())
+        self.assertNotIn("mail_read_key", profile["profile"])
+        self.assertNotIn(key, json.dumps(profile))
+        self.assertEqual(post("/api/mail-reading-key", {"mail_address": "attacker@example.com"})[0], 400)
+        with patch.object(mail_manager, "send_verification_code") as send:
+            status, data, _ = post("/api/mail-reading-key", {})
+        self.assertEqual(status, 200)
+        self.assertNotIn(key, json.dumps(data))
+        self.assertEqual(send.call_args.args[0], "key@example.com")
+        self.assertEqual(send.call_args.kwargs, {"purpose": "key_view"})
+        code = send.call_args.args[1]
+        self.assertEqual(post("/api/mail-reading-key/reveal", {"code": "wrong"})[0], 400)
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        self.assertEqual(post("/api/auth", {
+            "mode": "register", "username": "other_key_user", "password": "SecretPass123",
+            "confirm_password": "SecretPass123",
+        })[0], 201)
+        self.assertEqual(post("/api/mail-reading-key/reveal", {"code": code})[0], 400)
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        self.assertEqual(post("/api/auth", {
+            "mode": "login", "username": "api_test_user", "password": "SecretPass123",
+        })[0], 200)
+        status, data, cache = post("/api/mail-reading-key/reveal", {"code": code})
+        self.assertEqual((status, data, cache), (200, {"mail_read_key": key}, "no-store"))
+        self.assertEqual(post("/api/mail-reading-key/reveal", {"code": code})[0], 400)
+        message = EmailMessage()
+        message["From"] = "key@example.com"
+        message["Subject"] = key
+        message.set_content("body " + key)
+        mail_server.save_message(db_manager.DATABASE_PATH, "inbox", "1", "1", message.as_bytes())
+        self.assertNotIn(key, self.request("/api/mail").read().decode())
+        self.assertNotIn(key, self.request("/api/mail/1").read().decode())
+
+    def test_mail_attachment_routes_and_atomic_order_creation(self):
+        headers = {"Content-Type": "application/json"}
+        post = lambda path, fields: self.request(path, "POST", json.dumps(fields).encode(), headers)
+        endpoint = "/api/mail/1/attachments/1"
+        self.assertEqual(post(endpoint + "/associate", {"order_id": 1, "bl_number": "BL-1"}).code, 401)
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE users SET mail_address='sender@example.com', mail_address_verified=1 WHERE id=1")
+            connection.execute(
+                """INSERT INTO suppliers (id, user_id, short_name, company_name, company_address)
+                   VALUES (1, 1, 'supplier', 'Supplier', 'Address')"""
+            )
+            db_manager.initialize_mail_tables(connection)
+            read_key = connection.execute("SELECT mail_read_key FROM users WHERE id=1").fetchone()[0]
+        message = EmailMessage()
+        message["From"] = "sender@example.com"
+        message.set_content("body\n" + read_key)
+        message.add_attachment(b"pdf", maintype="application", subtype="pdf", filename="bl.pdf")
+        mail_server.save_message(db_manager.DATABASE_PATH, "inbox@example.com", "1", "1", message.as_bytes())
+        analysis = {"category": "bill_of_lading", "fields": {"BL_NUMBER": "BL-MAIL"}}
+        with patch.object(api_server.mail_attachments, "analyze", return_value=(analysis, [])):
+            api_server.mail_attachments.process_one(db_manager.DATABASE_PATH, 1)
+        self.assertEqual(post(endpoint + "/associate", {"order_id": True, "bl_number": "BL-MAIL"}).code, 400)
+        self.assertEqual(post(endpoint + "/associate", {"order_id": "9", "bl_number": "BL-MAIL"}).code, 404)
+        with patch.object(api_server.threading, "Thread") as thread:
+            self.assertEqual(post(endpoint + "/retry", {}).code, 200)
+            thread.return_value.start.assert_called_once()
+        with patch.object(api_server.mail_attachments, "analyze", return_value=(analysis, [])):
+            api_server.mail_attachments.process_one(db_manager.DATABASE_PATH, 1)
+        fields = {f"pricing_{name}": "" for name in order_manager.PRICING_FIELDS}
+        fields.update({
+            "pricing_quantity_tons": "10", "pricing_supplier_quote_usd_per_ton": "1000",
+            "pricing_supplier_quote_basis": "CIF", "supplier_id": "1",
+            "benchmark_source": "manual", "delivery_date": "2026-12-30",
+            "quotation_quotation_date": "2026-12-12", "mail_attachment_id": "1",
+        })
+        created = post("/api/orders", fields)
+        self.assertEqual(created.code, 201)
+        order_id = json.loads(created.read())["order"]["id"]
+        duplicate = post("/api/orders", fields)
+        self.assertEqual(duplicate.code, 201)
+        self.assertEqual(json.loads(duplicate.read())["order"]["id"], order_id)
+        self.assertEqual(post(endpoint + "/associate", {"order_id": str(order_id), "bl_number": "BL-MAIL"}).code, 200)
+        self.assertEqual(post(endpoint + "/retry", {}).code, 409)
+        self.assertEqual(post("/api/mail/2/attachments/1/associate", {"order_id": str(order_id), "bl_number": "BL-MAIL"}).code, 404)
+        docs = json.loads(self.request(f"/api/orders/{order_id}/documents").read())
+        self.assertEqual(len(docs["related_documents"]), 1)
+        self.assertEqual(self.request("/api/logout", "POST").code, 200)
+        other = {"mode": "register", "username": "mail_other_owner", "password": "SecretPass123", "confirm_password": "SecretPass123"}
+        self.assertEqual(post("/api/auth", other).code, 201)
+        self.assertEqual(post(endpoint + "/associate", {"order_id": str(order_id), "bl_number": "BL-MAIL"}).code, 404)
+        self.assertEqual(post("/api/orders", fields).code, 400)
+
+    def test_mail_bill_can_link_to_existing_order_without_waybill(self):
+        headers = {"Content-Type": "application/json"}
+        post = lambda path, fields: self.request(path, "POST", json.dumps(fields).encode(), headers)
+        review = "/api/mail/1/attachments/1/analysis"
+        self.assertEqual(self.request(review).code, 401)
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE users SET mail_address='sender@example.com', mail_address_verified=1 WHERE id=1")
+            db_manager.initialize_mail_tables(connection)
+            key = connection.execute("SELECT mail_read_key FROM users WHERE id=1").fetchone()[0]
+            connection.execute(
+                """INSERT INTO orders (user_id, benchmark_source, quantity_tons,
+                   supplier_price_usd_per_ton, supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, 'manual', 10, 1000, 'CIF', '{}', '{}')"""
+            )
+        message = EmailMessage()
+        message["From"] = "sender@example.com"
+        message.set_content("body\n" + key)
+        message.add_attachment(b"pdf", maintype="application", subtype="pdf", filename="bl.pdf")
+        mail_server.save_message(db_manager.DATABASE_PATH, "inbox", "1", "1", message.as_bytes())
+        analysis = {"category": "bill_of_lading", "fields": {"BL_NUMBER": "BL-NEW"}}
+        with patch.object(api_server.mail_attachments, "analyze", return_value=(analysis, [])):
+            api_server.mail_attachments.process_one(db_manager.DATABASE_PATH, 1)
+        self.assertEqual(self.request("/api/mail/2/attachments/1/analysis").code, 404)
+        reviewed = json.loads(self.request(review).read())["analysis"]
+        reviewed["fields"]["BL_NUMBER"] = "BL-CORRECTED"
+        reviewed["fields"]["BL_NET_WEIGHT"] = "18000"
+        payload = {"revision": reviewed["revision"], "fields": reviewed["fields"], "warehouse_receipt": {}}
+        self.assertEqual(post(review, payload).code, 200)
+        self.assertEqual(post(review, payload).code, 409)
+        endpoint = "/api/mail/1/attachments/1/associate"
+        self.assertEqual(post(endpoint, {"order_id": "1", "bl_number": "FORGED"}).code, 409)
+        self.assertEqual(post(endpoint, {"order_id": "2"}).code, 404)
+        self.assertEqual(post(endpoint, {"order_id": "1"}).code, 200)
+        self.assertEqual(post(endpoint, {"order_id": "1"}).code, 200)
+        documents = json.loads(self.request("/api/orders/1/documents").read())["related_documents"]
+        self.assertEqual(len(documents), 1)
+        self.assertEqual(documents[0]["category"], "bill_of_lading")
+        self.assertEqual(self.request(review).code, 409)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
+            self.assertEqual(connection.execute(
+                "SELECT BL_NET_WEIGHT FROM waybills WHERE BL_NUMBER='BL-CORRECTED' AND order_id=1"
+            ).fetchone()[0], "18000")
+            self.assertEqual(connection.execute("SELECT count(*) FROM waybill_documents").fetchone()[0], 1)
+
     def test_mail_access_requires_verified_matching_sender(self):
         headers = {"Content-Type": "application/json"}
         body = lambda value: json.dumps(value).encode()
@@ -2202,12 +2347,14 @@ class ApiIntegrationTests(unittest.TestCase):
         message = EmailMessage()
         message["From"] = "Example Sender <sender@EXAMPLE.com>"
         message["Subject"] = "A message"
-        message.set_content("private body")
-        message.add_attachment(b"private attachment", maintype="text", subtype="plain", filename="file.txt")
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             connection.execute(
                 "INSERT INTO users (username, password_salt, password_hash, mail_address, mail_address_verified) VALUES ('temporary_sender', X'01', X'02', 'sender@example.com', 1)"
             )
+            db_manager.initialize_mail_tables(connection)
+            read_key = connection.execute("SELECT mail_read_key FROM users WHERE username='temporary_sender'").fetchone()[0]
+        message.set_content("private body\n" + read_key)
+        message.add_attachment(b"private attachment", maintype="text", subtype="plain", filename="file.txt")
         mail_server.save_message(db_manager.DATABASE_PATH, "inbox@example.com", "1", "1", message.as_bytes())
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             connection.execute("DELETE FROM users WHERE username = 'temporary_sender'")
@@ -2219,6 +2366,11 @@ class ApiIntegrationTests(unittest.TestCase):
             attachment_id = connection.execute("SELECT id FROM received_email_attachments").fetchone()[0]
         self.assertEqual(status("/api/mail"), 401)
         self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """UPDATE received_email_attachments SET owner_user_id =
+                   (SELECT id FROM users WHERE username = 'api_test_user')"""
+            )
         self.assertEqual(json.loads(self.request("/api/mail").read())["emails"], [])
         self.assertEqual(status(f"/api/mail/{email_id}"), 404)
         with patch.object(mail_manager, "send_verification_code") as send:

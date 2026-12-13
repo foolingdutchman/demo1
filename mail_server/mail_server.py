@@ -14,6 +14,7 @@ import time
 
 import db_manager
 import local_environment
+import mail_manager
 
 
 LOGGER = logging.getLogger(__name__)
@@ -36,13 +37,15 @@ def attachment_parts(message):
 
 def save_message(database_path, mailbox, uid_validity, uid, raw_message):
     message = BytesParser(policy=policy.default).parsebytes(raw_message)
+    if message.get("X-Demo1-Verification"):
+        return False
     from_headers = message.get_all("From", [])
     sender = str(from_headers[0]) if len(from_headers) == 1 else ""
     address = db_manager.sender_address(sender)
     with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         owner = connection.execute(
-            """SELECT id FROM users
+            """SELECT id, mail_read_key FROM users
                WHERE mail_address = ? COLLATE BINARY AND mail_address_verified = 1""",
             (address,),
         ).fetchone()
@@ -50,19 +53,39 @@ def save_message(database_path, mailbox, uid_validity, uid, raw_message):
             return False
         text = message.get_body(preferencelist=("plain",))
         html = message.get_body(preferencelist=("html",))
+        if text is not None and text.get_filename():
+            text = None
+        if html is not None and html.get_filename():
+            html = None
+        body_text = text.get_content() if text else None
+        body_html = html.get_content() if html else None
+        key = owner[1]
+        verified = bool(key) and any(
+            key in body for body in (
+                body_text or "", mail_manager.plain_mail_body(None, body_html),
+            )
+        )
+        subject = str(message.get("Subject", ""))
+        if key:
+            subject = subject.replace(key, "[REDACTED]")
+        if verified:
+            body_text = mail_manager.plain_mail_body(body_text, body_html).replace(key, "[REDACTED]")
+            body_html = None
         cursor = connection.execute(
             """INSERT INTO received_emails
-                (mailbox, uid_validity, uid, sender, sender_address, subject, sent_at, body_text, body_html)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (mailbox, uid_validity, uid, sender, sender_address, subject, sent_at, body_text, body_html,
+                 attachment_key_verified, attachment_key_fingerprint)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(mailbox, uid_validity, uid) DO NOTHING""",
             (
                 mailbox, uid_validity, uid, sender, address,
-                str(message.get("Subject", "")), str(message.get("Date", "")),
-                text.get_content() if text else None,
-                html.get_content() if html else None,
+                subject, str(message.get("Date", "")), body_text, body_html,
+                int(verified), db_manager.mail_key_fingerprint(key) if verified else None,
             ),
         )
         if not cursor.rowcount:
+            return True
+        if not verified:
             return True
         for part in attachment_parts(message):
             payload = part.get_payload(decode=True)
@@ -74,8 +97,8 @@ def save_message(database_path, mailbox, uid_validity, uid, raw_message):
                 raise ValueError("Cannot decode email attachment")
             connection.execute(
                 """INSERT INTO received_email_attachments
-                    (email_id, filename, content_type, content) VALUES (?, ?, ?, ?)""",
-                (cursor.lastrowid, part.get_filename(), part.get_content_type(), payload),
+                    (email_id, filename, content_type, content, owner_user_id) VALUES (?, ?, ?, ?, ?)""",
+                (cursor.lastrowid, part.get_filename(), part.get_content_type(), payload, owner[0]),
             )
         return True
 
@@ -130,6 +153,11 @@ def run_polling(address, password, database_path, stop_event):
             poll_mailbox(address, password, database_path, stop_event)
         except (imaplib.IMAP4.error, OSError, sqlite3.Error, ValueError, RuntimeError, LookupError, MessageError):
             LOGGER.exception("Mailbox polling failed; will retry next cycle")
+        try:
+            import mail_attachments
+            mail_attachments.process_pending(database_path, stop_event)
+        except sqlite3.Error:
+            LOGGER.exception("Could not process saved email attachments")
         stop_event.wait(max(0, INTERVAL_SECONDS - (time.monotonic() - start)))
 
 
