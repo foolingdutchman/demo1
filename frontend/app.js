@@ -1527,13 +1527,14 @@ async function editMailAttachmentAnalysis(endpoint, refresh, next) {
 			label.append(input);
 			fieldGrid.append(label);
 			fieldInputs[field] = input;
-			const suggestion = field === "BL_NUMBER" && !value
-				? analysis.suggested_fields?.BL_NUMBER : null;
+			const suggestion = !value ? analysis.suggested_fields?.[field] : null;
 			if (suggestion) {
 				const review = document.createElement("div");
 				review.className = "mail-analysis-suggestion";
 				const description = document.createElement("span");
-				description.textContent = App.t("mail.bl_suggestion", { number: suggestion });
+				description.textContent = App.t("mail.field_suggestion", {
+					number: suggestion, field: App.t(labels[field] || field),
+				});
 				const accept = document.createElement("button");
 				accept.type = "button";
 				accept.textContent = App.t("mail.use_suggestion");

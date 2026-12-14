@@ -32,7 +32,7 @@ EDITABLE_FIELDS = tuple(
     if field not in {"COO_NUMBER", "PHYTOSANITARY_NUMBER"}
 ) + (
     "certificate_number", "document_number",
-    *(field for field in FIELD_PATTERNS if field != "bl_number"),
+    *(field for field in FIELD_PATTERNS if field != "BL_NUMBER"),
 )
 CONTAINER_FIELDS = (
     "container_number", "gross_weight", "tare_weight", "net_weight",
@@ -116,11 +116,12 @@ def get_analysis(user_id, email_id, attachment_id):
             "revision": _revision(attachment["analysis_json"]),
             "category": analysis["category"], "fields": values,
             "warehouse_receipt": receipt, "text": analysis.get("text") or "",
-            "suggested_fields": (
-                {"BL_NUMBER": suggested["BL_NUMBER"]}
-                if not values["BL_NUMBER"] and isinstance(suggested.get("BL_NUMBER"), str)
-                else {}
-            ),
+            "suggested_fields": {
+                field: value
+                for field in EDITABLE_FIELDS
+                if not values.get(field) and isinstance(value := suggested.get(field), str)
+            },
+            "vision_review": analysis.get("vision_review"),
         }
 
 

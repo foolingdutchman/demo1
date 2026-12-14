@@ -106,8 +106,10 @@ class PdfOcrDocumentAiTests(unittest.TestCase):
             class FakeStructure:
                 calls = 0
 
-                def predict(self, image):
+                def predict(self, image, **kwargs):
                     self.calls += 1
+                    assert kwargs["use_ocr_results_with_table_cells"] is True
+                    assert kwargs["use_e2e_wireless_table_rec_model"] is True
                     return [FakeResult()]
 
             for arguments in ([], ["--red"]):
@@ -134,6 +136,8 @@ class PdfOcrDocumentAiTests(unittest.TestCase):
                         self.assertEqual(result["pages"][0]["layout_provider"], "PP-StructureV3")
                         self.assertEqual(result["pages"][0]["blocks"][0]["role"], "title")
                         self.assertEqual(result["pages"][0]["tables"][0]["rows"][1]["cells"][0]["text"], "Cotton")
+                        self.assertGreaterEqual(len(result["pages"][0]["review_crops"]), 1)
+                        self.assertTrue(result["pages"][0]["review_crops"][0]["image_base64"])
                         self.assertAlmostEqual(
                             result["pages"][0]["tables"][0]["rows"][1]["cells"][1]["confidence"], .93,
                         )
@@ -164,6 +168,34 @@ class PdfOcrDocumentAiTests(unittest.TestCase):
             self.assertEqual(page["layout_provider"], "PaddleOCR")
             self.assertIn("layout failed", page["layout_error"])
             self.assertEqual(page["items"][0]["text"], "FALLBACK")
+
+
+class PdfTextMergeTests(unittest.TestCase):
+    def test_layout_text_keeps_table_rows_and_deduplicates_native_items(self):
+        from docs_analysis.pdf_analysis import _layout_document_text, _merge_document_items
+
+        ocr_items = [{
+            "text": "BILL OF LADING",
+            "bbox": [10, 10, 100, 25], "confidence": .9,
+        }]
+        native_items = [
+            {"text": "BILL OF LADING", "bbox": [11, 11, 99, 24], "confidence": 1},
+            {"text": "BL-123", "bbox": [10, 30, 80, 45], "confidence": 1},
+        ]
+        merged = _merge_document_items(ocr_items, native_items)
+        self.assertEqual([item["text"] for item in merged], ["BILL OF LADING", "BL-123"])
+        text = _layout_document_text({
+            "blocks": [
+                {"role": "title", "text": "BILL OF LADING", "reading_order": 0},
+                {"role": "table", "text": "<table>...", "reading_order": 1},
+            ],
+            "tables": [{"rows": [
+                {"cells": [{"text": "BL NUMBER"}, {"text": "BL-123"}]},
+            ]}],
+            "items": merged,
+        })
+        self.assertLess(text.index("BILL OF LADING"), text.index("BL NUMBER"))
+        self.assertEqual(text.count("BL-123"), 2)
 
 
 if __name__ == "__main__":

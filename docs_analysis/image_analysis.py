@@ -5,6 +5,7 @@ import hashlib
 import os
 import subprocess
 import tempfile
+import threading
 
 IMAGE_MIME_TYPES = {
 	".jpg": "image/jpeg",
@@ -17,7 +18,21 @@ IMAGE_MIME_TYPES = {
 	".tiff": "image/tiff",
 }
 IMAGE_EXTENSIONS = set(IMAGE_MIME_TYPES)
-_LAST_OCR = None
+_LAST_OCR = threading.local()
+DOCUMENT_OCR_TIMEOUT_SECONDS = 900
+COO_OCR_TIMEOUT_SECONDS = 1200
+
+
+def ocr_timeout_seconds(coo=False):
+	name = "COO_OCR_TIMEOUT_SECONDS" if coo else "DOCUMENT_OCR_TIMEOUT_SECONDS"
+	default = COO_OCR_TIMEOUT_SECONDS if coo else DOCUMENT_OCR_TIMEOUT_SECONDS
+	try:
+		timeout = int(os.environ.get(name, str(default)))
+	except ValueError as error:
+		raise RuntimeError(f"Invalid {name}") from error
+	if timeout <= 0:
+		raise RuntimeError(f"Invalid {name}")
+	return timeout
 
 
 def build_image_preview(upload_id: int) -> dict[str, str]:
@@ -53,7 +68,7 @@ def _run_document_ocr(document_bytes, extension, coo=False, red=False):
 		result = subprocess.run(
 			command,
 			capture_output=True,
-			timeout=900 if coo else 300,
+			timeout=ocr_timeout_seconds(coo),
 			check=False,
 			cwd=workspace,
 			env={**os.environ, "PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK": "True"},
@@ -65,7 +80,7 @@ def _run_document_ocr(document_bytes, extension, coo=False, red=False):
 			raise RuntimeError(stderr or "PaddleOCR failed")
 		parsed = json.loads(output_path.read_text(encoding="utf-8"))
 		if not coo and not red:
-			_LAST_OCR = (hashlib.sha256(document_bytes).hexdigest(), extension, parsed)
+			_LAST_OCR.value = (hashlib.sha256(document_bytes).hexdigest(), extension, parsed)
 	return parsed
 
 
@@ -78,7 +93,8 @@ def extract_document_ocr_data(document_bytes, extension):
 	global _LAST_OCR
 	text = extract_document_ocr_text(document_bytes, extension)
 	key = hashlib.sha256(document_bytes).hexdigest()
-	parsed = _LAST_OCR[2] if _LAST_OCR and _LAST_OCR[:2] == (key, extension) else {"text": text}
+	cached = getattr(_LAST_OCR, "value", None)
+	parsed = cached[2] if cached and cached[:2] == (key, extension) else {"text": text}
 	pages = parsed.get("pages")
 	if not isinstance(pages, list):
 		pages = [{
@@ -133,6 +149,8 @@ def analyze_image_shipping_document(filename, image_bytes, locale):
 		analysis = apply_red_certificate_number(
 			analysis, extract_red_document_text(image_bytes, extension)
 		)
+	from docs_analysis.vision_analysis import review_missing_fields
+	analysis = review_missing_fields(analysis, pages)
 	analysis.update({
 		"source": "image",
 		"status": "recognized" if analysis["matched"] else "unrecognized",

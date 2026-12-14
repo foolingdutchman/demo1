@@ -78,7 +78,7 @@ FIELD_PATTERNS = {
         r"(?:REFERENCE|REF\.?)[ \t]*(?:NO\.?|NUMBER)?[ \t]*[:：]?[ \t]*"
         r"([A-Z0-9][A-Z0-9/_.-]{2,39})"
     ),
-    "bl_number": (
+    "BL_NUMBER": (
         r"(?:(?:B/?L|BL)[ \t]*\.?[ \t]*(?:NO\.?|NUMBER)[ \t]*|"
         r"BILL[ \t]+OF[ \t]+LADING[ \t]+(?:NO\.?|NUMBER)[ \t]*)"
         r"[:：]?[ \t]*([A-Z0-9][A-Z0-9/_.-]{2,})"

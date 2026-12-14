@@ -104,6 +104,83 @@ def extract_pdf_document(pdf_bytes, locale="zh-CN"):
             translate(locale, "pdf.read_error", error=error)) from error
 
 
+def _normalize_document_text(value):
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def _boxes_overlap(left, right):
+    if not left or not right:
+        return False
+    return (
+        min(left[2], right[2]) > max(left[0], right[0])
+        and min(left[3], right[3]) > max(left[1], right[1])
+    )
+
+
+def _merge_document_items(primary, secondary):
+    merged = list(primary or [])
+    for candidate in secondary or []:
+        candidate_text = _normalize_document_text(candidate.get("text")).casefold()
+        candidate_box = candidate.get("bbox")
+        duplicate = any(
+            _normalize_document_text(existing.get("text")).casefold() == candidate_text
+            and (
+                existing.get("bbox") == candidate_box
+                or _boxes_overlap(existing.get("bbox"), candidate_box)
+            )
+            for existing in merged
+        )
+        if not duplicate:
+            merged.append(candidate)
+    return merged
+
+
+def _layout_document_text(page):
+    blocks = sorted(
+        page.get("blocks") or [],
+        key=lambda block: (
+            block.get("reading_order") if isinstance(block.get("reading_order"), int) else 10 ** 9,
+            (block.get("bbox") or [0, 10 ** 9])[1],
+            (block.get("bbox") or [0, 0])[0],
+        ),
+    )
+    sections = []
+    for block in blocks:
+        role = str(block.get("role") or "").casefold()
+        text = str(block.get("text") or "").strip()
+        if not text:
+            continue
+        if role == "table":
+            continue
+        sections.append(text)
+    tables = []
+    for table in page.get("tables") or []:
+        for row in table.get("rows") or []:
+            line = " | ".join(
+                _normalize_document_text(cell.get("text"))
+                for cell in row.get("cells") or []
+                if _normalize_document_text(cell.get("text"))
+            )
+            if line:
+                tables.append(line)
+    if tables:
+        sections.extend(tables)
+    block_text = "\n".join(sections).strip()
+    item_text = "\n".join(
+        item["text"] for item in page.get("items") or [] if item.get("text")
+    ).strip()
+    combined = "\n".join(part for part in (block_text, item_text) if part)
+    seen = set()
+    lines = []
+    for line in combined.splitlines():
+        normalized = _normalize_document_text(line)
+        key = normalized.casefold()
+        if normalized and key not in seen:
+            seen.add(key)
+            lines.append(normalized)
+    return "\n".join(lines)
+
+
 def build_pdf_analysis(pdf_bytes, locale="zh-CN"):
     page_count, text = extract_pdf_text(pdf_bytes, locale)
     word_count = len(re.findall(r"\b[\w'-]+\b", text))
@@ -204,6 +281,223 @@ def _suggest_waybill_number(text):
                 continue
             candidates.setdefault(compact.upper(), value)
     return next(iter(candidates.values())) if len(candidates) == 1 else None
+
+
+def _table_field_candidates(pages):
+    candidates = {}
+    if not pages:
+        return candidates
+    label_patterns = {
+        "BL_NUMBER": re.compile(
+            r"(?:\bB\s*/\s*L\b|\bBL\b|BILL\s*(?:OF)?\s*LADING\s*(?:NO\.?|NUMBER)?|提单号)",
+            re.IGNORECASE,
+        ),
+        "BL_NET_WEIGHT": re.compile(r"\bNET\s*(?:WEIGHT|WT\.?)\b|净重", re.IGNORECASE),
+        "GROSS_WEIGHT": re.compile(r"\bGROSS\s*(?:WEIGHT|WT\.?)\b|毛重", re.IGNORECASE),
+        "WEIGHT_UNIT": re.compile(r"\bWEIGHT\s*UNIT\b|重量单位", re.IGNORECASE),
+        "PACK_NUMBER": re.compile(r"(?:NO\.?\s+OF\s+)?PACKAGES?|BALES?|BAGS?", re.IGNORECASE),
+        "port_of_loading": re.compile(r"PORT\s+OF\s+LOADING", re.IGNORECASE),
+        "port_of_discharge": re.compile(r"PORT\s+OF\s+DISCHARGE", re.IGNORECASE),
+        "vessel": re.compile(r"\bVESSEL\b|船名", re.IGNORECASE),
+        "consignee": re.compile(r"\bCONSIGNEE\b|收货人", re.IGNORECASE),
+    }
+    validators = {
+        "BL_NUMBER": lambda value: bool(re.fullmatch(
+            r"(?=[A-Z0-9/_.-]{4,35}$)(?=.*[A-Z])(?=.*\d)[A-Z0-9/_.-]+",
+            value.upper(),
+        )) and not re.search(r"(?:BILL|LADING|NUMBER|BOOKING|REFERENCE)", value, re.IGNORECASE),
+        "BL_NET_WEIGHT": lambda value: bool(re.search(r"\d[\d,.]*(?:\s*(?:KG|KGS|MT|TONS?))?\b", value, re.IGNORECASE)),
+        "GROSS_WEIGHT": lambda value: bool(re.search(r"\d[\d,.]*(?:\s*(?:KG|KGS|MT|TONS?))?\b", value, re.IGNORECASE)),
+        "WEIGHT_UNIT": lambda value: bool(re.fullmatch(r"\s*(?:KG|KGS|MT|TONS?)\s*", value, re.IGNORECASE)),
+        "PACK_NUMBER": lambda value: bool(re.fullmatch(r"\d[\d,]*(?:\.\d+)?", value)),
+        "port_of_loading": lambda value: bool(re.fullmatch(
+            r"[A-Z][A-Z ]{2,40}", re.sub(r"\s+", " ", value.upper()),
+        )) and not re.search(r"\d|PORT\s+OF\s+LOADING", value, re.IGNORECASE),
+        "port_of_discharge": lambda value: bool(re.fullmatch(
+            r"[A-Z][A-Z ]{2,40}", re.sub(r"\s+", " ", value.upper()),
+        )) and not re.search(r"\d|PORT\s+OF\s+DISCHARGE", value, re.IGNORECASE),
+        "vessel": lambda value: bool(re.fullmatch(
+            r"[A-Z][A-Z0-9 /-]{2,40}", re.sub(r"\s+", " ", value.upper()),
+        )) and (" " in value.strip() or value.upper().isalpha())
+        and not re.search(r"\b(?:VESSEL|VOYAGE|PORT|CONSIGNEE|SHIPPER)\b", value, re.IGNORECASE),
+        "consignee": lambda value: bool(re.fullmatch(
+            r"[A-Z][A-Z0-9 ,.&/-]{3,80}", re.sub(r"\s+", " ", value.upper()),
+        )) and not re.search(
+            r"\b(?:SHIPPER|CONSIGNEE|NOTIFY|PORT|VESSEL|VOYAGE|NUMBER)\b",
+            value, re.IGNORECASE,
+        ),
+    }
+
+    def add(field, value):
+        value = re.sub(r"\s+", " ", str(value or "")).strip(" :\t")
+        if (
+            not value
+            or any(pattern.search(value) for pattern in label_patterns.values())
+            or (field in validators and not validators[field](value))
+        ):
+            return
+        values = candidates.setdefault(field, set())
+        if len(values) < 8:
+            values.add(value)
+
+    def inline_bl_number(cell):
+        match = re.search(
+            r"(?:BILL|BIL|[A-Z]{1,8}\s+OF\s+LADING|B\s*/\s*L|BL)"
+            r"\s*(?:NO\.?|NUMBER)?\s*[:：]?\s*"
+            r"([A-Z0-9][A-Z0-9/_.-]{3,34})",
+            cell,
+            re.IGNORECASE,
+        )
+        return match.group(1) if match and validators["BL_NUMBER"](match.group(1)) else ""
+
+    for page in pages or []:
+        for table in page.get("tables") or []:
+            rows = table.get("rows") or []
+            grid = [
+                [str(cell.get("text") or "") for cell in row.get("cells") or []]
+                for row in rows
+            ]
+            for row_index, row in enumerate(grid):
+                for column_index, cell in enumerate(row):
+                    add("BL_NUMBER", inline_bl_number(cell))
+                    for field, label_pattern in label_patterns.items():
+                        if not label_pattern.search(cell):
+                            continue
+                        nearby = []
+                        for delta in (-1, 1):
+                            target = column_index + delta
+                            if 0 <= target < len(row):
+                                nearby.append(row[target])
+                        for delta in (1, -1):
+                            target = row_index + delta
+                            if 0 <= target < len(grid):
+                                target_row = grid[target]
+                                if column_index < len(target_row):
+                                    nearby.append(target_row[column_index])
+                        for value in nearby:
+                            add(field, value)
+    return {
+        field: next(iter(values))
+        for field, values in candidates.items()
+        if len(values) == 1
+    }
+
+
+def _split_line_field_candidates(text):
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    labels = {
+        "BL_NUMBER": re.compile(
+            r"(?:B\s*/?\s*L|BL|BIL{1,2}\s*OF\s+LADING)\s*(?:NO\.?|NUMBER)?\s*[:：]?$",
+            re.IGNORECASE,
+        ),
+        "BL_NET_WEIGHT": re.compile(
+            r"NET\s+(?:WEIGHT|WT\.?)\s*[:：]?$", re.IGNORECASE,
+        ),
+        "WEIGHT_UNIT": re.compile(
+            r"WEIGHT\s*UNIT\s*[:：]?$", re.IGNORECASE,
+        ),
+        "GROSS_WEIGHT": re.compile(
+            r"GROSS\s+(?:WEIGHT|WT\.?)\s*[:：]?$", re.IGNORECASE,
+        ),
+        "PACK_NUMBER": re.compile(
+            r"(?:NO\.?\s+OF\s+)?PACKAGES?\s*[:：]?$", re.IGNORECASE,
+        ),
+    }
+    known_labels = re.compile(
+        r"(?:SHIPPER|CONSIGNEE|NOTIFY|VESSEL|VOYAGE|PORT\s+OF\s+"
+        r"LOADING|PORT\s+OF\s+DISCHARGE|NET\s+WEIGHT|GROSS\s+WEIGHT|PACKAGES?|"
+        r"BILL\s+OF\s+LADING|B/L|BL|PLACE\s+OF|NUMBER)\b",
+        re.IGNORECASE,
+    )
+    validators = {
+        "BL_NUMBER": lambda value: bool(re.fullmatch(
+            r"(?=[A-Z0-9/_.-]{4,35}$)(?=.*[A-Z])(?=.*\d)[A-Z0-9/_.-]+",
+            re.sub(r"\s+", "", value).upper(),
+        )),
+        "BL_NET_WEIGHT": lambda value: bool(re.fullmatch(
+            r"\d[\d,.]*(?:\.\d+)?(?:\s*(?:KG|KGS|MT|TONS?))?", value, re.IGNORECASE,
+        )),
+        "GROSS_WEIGHT": lambda value: bool(re.fullmatch(
+            r"\d[\d,.]*(?:\.\d+)?(?:\s*(?:KG|KGS|MT|TONS?))?", value, re.IGNORECASE,
+        )),
+        "WEIGHT_UNIT": lambda value: bool(re.fullmatch(
+            r"(?:KG|KGS|MT|TONS?)", value, re.IGNORECASE,
+        )),
+        "PACK_NUMBER": lambda value: bool(re.fullmatch(
+            r"\d[\d,]*(?:\.\d+)?", value,
+        )),
+    }
+    result = {}
+    for index, line in enumerate(lines):
+        inline_match = re.search(
+            r"(?:BILL|BIL|[A-Z]{1,8}\s+OF\s+LADING|B\s*/\s*L|BL)"
+            r"\s*(?:NO\.?|NUMBER)?\s*[:：]?\s*"
+            r"([A-Z0-9][A-Z0-9/_.-]{3,34})",
+            line,
+            re.IGNORECASE,
+        )
+        if (
+            inline_match
+            and validators["BL_NUMBER"](inline_match.group(1))
+            and "BL_NUMBER" not in result
+        ):
+            result["BL_NUMBER"] = re.sub(r"\s+", "", inline_match.group(1))
+        for field, label in labels.items():
+            if field in result or not label.fullmatch(line):
+                continue
+            for value in lines[index + 1:index + 2]:
+                if known_labels.search(value):
+                    break
+                candidate = value.strip(" :\t")
+                if field in {"BL_NET_WEIGHT", "GROSS_WEIGHT"}:
+                    candidate = re.sub(r"[Oo]", "0", candidate)
+                if validators[field](candidate):
+                    result[field] = re.sub(r"\s+", " ", candidate)
+                    break
+    return result
+
+
+def _certificate_number_from_context(text, category):
+    if category not in {"phytosanitary_certificate", "certificate_of_origin"}:
+        return ""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    patterns = (
+        re.compile(
+            r"(?:CERTIFICATE|PHYTOSANITARY|PLANT\s+QUARANTINE)"
+            r"[^\n]{0,35}?\b(?:NO\.?|NUMBER)\s*[:：]?\s*"
+            r"([A-Z0-9][A-Z0-9/_.-]{4,})",
+            re.IGNORECASE,
+        ),
+        re.compile(r"\bNO\.?\s*[:：]?\s*([A-Z0-9][A-Z0-9/_.-]{4,})", re.IGNORECASE),
+    )
+    context_pattern = re.compile(
+        r"PHYTOSANITARY|PLANT\s+QUARANTINE|CERTIFICATE\s+OF\s+ORIGIN|ORIGIN\s+CERTIFICATE",
+        re.IGNORECASE,
+    )
+    values = set()
+    for index, line in enumerate(lines):
+        contextual = context_pattern.search(line) or any(
+            context_pattern.search(previous) for previous in lines[max(0, index - 3):index]
+        )
+        if not contextual:
+            continue
+        for pattern in patterns:
+            for match in pattern.finditer(line):
+                value = match.group(1).upper()
+                if len(re.sub(r"\D", "", value)) >= 4 or "/" in value:
+                    values.add(value)
+    return next(iter(values)) if len(values) == 1 else ""
+
+
+def _weight_units_from_context(text):
+    return {
+        match.group(1).upper()
+        for match in re.finditer(
+            r"(?:NET|GROSS)\s+(?:WEIGHT|WT\.?)[^\r\n]{0,40}?\b(KGS?|MTS?|TONS?)\b",
+            text or "",
+            re.IGNORECASE,
+        )
+    }
 
 
 def analyze_shipping_document_text(text, pages=None):
@@ -343,6 +637,45 @@ def analyze_shipping_document_text(text, pages=None):
     analysis["fields"].update({
         key: value for key, value in document_ai["semantic"]["fields"].items()
     })
+    table_fields = _table_field_candidates(pages)
+    split_fields = _split_line_field_candidates(text)
+    table_fields = {**split_fields, **table_fields}
+    for field, value in table_fields.items():
+        previous = analysis["fields"].get(field)
+        replace_weak_weight = (
+            field in {"BL_NET_WEIGHT", "GROSS_WEIGHT"}
+            and previous is not None
+            and len(re.sub(r"\D", "", str(previous))) < 4
+            and len(re.sub(r"\D", "", value)) >= 4
+        )
+        if previous is None or replace_weak_weight:
+            analysis["fields"][field] = value
+        if analysis.get("waybill") is not None and field in analysis["waybill"]:
+            if not analysis["waybill"].get(field) or replace_weak_weight:
+                analysis["waybill"][field] = value
+    if analysis["fields"].get("BL_NET_WEIGHT"):
+        unit_match = re.search(
+            r"\b(KG|KGS|MT|TONS?)\b",
+            str(analysis["fields"]["BL_NET_WEIGHT"]), re.IGNORECASE,
+        )
+        if unit_match:
+            analysis["fields"].setdefault("WEIGHT_UNIT", unit_match.group(1).upper())
+            if analysis.get("waybill") is not None:
+                analysis["waybill"].setdefault("WEIGHT_UNIT", unit_match.group(1).upper())
+    if not analysis["fields"].get("certificate_number"):
+        certificate_number = _certificate_number_from_context(text or "", category)
+        if certificate_number:
+            analysis["fields"]["certificate_number"] = certificate_number
+    weight_units = _weight_units_from_context(text or "")
+    if len(weight_units) == 1:
+        weight_unit = next(iter(weight_units))
+        analysis["fields"].setdefault("WEIGHT_UNIT", weight_unit)
+        if analysis.get("waybill") is not None:
+            analysis["waybill"].setdefault("WEIGHT_UNIT", weight_unit)
+    elif len(weight_units) > 1:
+        analysis["fields"].pop("WEIGHT_UNIT", None)
+        if analysis.get("waybill") is not None:
+            analysis["waybill"]["WEIGHT_UNIT"] = ""
     if category in {"bill_of_lading", "certificate_of_origin", "phytosanitary_certificate"} and not fields.get("BL_NUMBER"):
         suggested = _suggest_waybill_number(text or "")
         if suggested:
@@ -448,7 +781,6 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
         raise PdfAnalysisError("OCR returned no text")
     combined_pages = []
     for index, native_page in enumerate(pages):
-        native_text = native_texts[index]
         ocr_page = next((
             page for page in ocr_pages
             if int(page.get("page") or 0) == int(native_page.get("page") or 0)
@@ -460,13 +792,13 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
             **ocr_page,
             **{key: value for key, value in native_page.items() if key in {"width", "height"}},
         }
-        if native_text.strip():
-            combined_page["items"] = native_page.get("items") or ocr_page.get("items") or []
+        combined_page["items"] = _merge_document_items(
+            ocr_page.get("items"), native_page.get("items"),
+        )
         combined_pages.append(combined_page)
     text = "\n".join(native_texts).strip()
     combined_text = "\n".join(
-        "\n".join(item["text"] for item in page.get("items", []))
-        for page in combined_pages
+        _layout_document_text(page) for page in combined_pages
     ).strip()
     analysis = analyze_shipping_document_text(combined_text, combined_pages)
     if analysis["category"] == "certificate_of_origin":
@@ -481,6 +813,8 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
         analysis = apply_red_certificate_number(
             analysis, extract_red_document_text(pdf_bytes, ".pdf")
         )
+    from docs_analysis.vision_analysis import review_missing_fields
+    analysis = review_missing_fields(analysis, combined_pages)
     analysis["source"] = "pdf"
     analysis["page_count"] = total_page_count
     analysis["text_source"] = "text_and_pp_structure" if text and ocr_text else (

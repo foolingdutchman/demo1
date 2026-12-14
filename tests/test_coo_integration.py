@@ -48,6 +48,10 @@ class CooIntegrationTests(unittest.TestCase):
         self.assertEqual(command[1:3], ["-m", "docs_analysis.paddleocr_worker"])
         self.assertEqual(command[-1], "--red")
         self.assertEqual(options["cwd"], project)
+        self.assertEqual(
+            options["timeout"],
+            image_analysis.ocr_timeout_seconds(command[-1] == "--coo"),
+        )
 
     def test_image_origin_uses_parser_and_preserves_structured_results(self):
         with patch.object(image_analysis, "extract_document_ocr_text", return_value="CERTIFICATE OF ORIGIN"), \

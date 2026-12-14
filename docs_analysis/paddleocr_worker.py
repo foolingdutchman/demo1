@@ -1,5 +1,7 @@
 import json
 import os
+import base64
+from io import BytesIO
 from pathlib import Path
 import sys
 import tempfile
@@ -10,6 +12,7 @@ os.environ.setdefault("FLAGS_use_mkldnn", "0")
 from paddleocr import PaddleOCR, PPStructureV3
 import cv2
 import numpy as np
+from PIL import Image
 
 
 def _bbox(value):
@@ -100,8 +103,41 @@ def _table_rows(table_result):
     return rows
 
 
+def _review_crop(image, bbox, label, text=""):
+    if image is None or image.size == 0 or bbox is None:
+        return None
+    height, width = image.shape[:2]
+    left, top, right, bottom = [int(value) for value in bbox]
+    padding_x = max(12, int((right - left) * .08))
+    padding_y = max(12, int((bottom - top) * .08))
+    left, top = max(0, left - padding_x), max(0, top - padding_y)
+    right, bottom = min(width, right + padding_x), min(height, bottom + padding_y)
+    if right <= left or bottom <= top:
+        return None
+    crop = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_BGR2RGB)
+    picture = Image.fromarray(crop)
+    picture.thumbnail((1600, 1600))
+    output = BytesIO()
+    picture.save(output, format="JPEG", quality=88, optimize=True)
+    encoded = output.getvalue()
+    if len(encoded) > 1200 * 1024:
+        return None
+    return {
+        "type": label,
+        "source_bbox": [float(left), float(top), float(right), float(bottom)],
+        "original_bbox": [float(value) for value in bbox],
+        "text": str(text or "")[:2000],
+        "mime_type": "image/jpeg",
+        "image_base64": base64.b64encode(encoded).decode("ascii"),
+    }
+
+
 def _structure_page(engine, image_path, page_number):
-    results = list(engine.predict(str(image_path)))
+    results = list(engine.predict(
+        str(image_path),
+        use_ocr_results_with_table_cells=True,
+        use_e2e_wireless_table_rec_model=True,
+    ))
     if not results:
         raise RuntimeError("PP-StructureV3 returned no result")
     raw = results[0].json["res"]
@@ -155,6 +191,24 @@ def _structure_page(engine, image_path, page_number):
             ),
         })
     image = cv2.imread(str(image_path))
+    review_crops = []
+    for table_index, table in enumerate(tables):
+        crop = _review_crop(
+            image, table.get("bbox"), "table",
+            "\n".join(row.get("text", "") for row in table.get("rows") or []),
+        )
+        if crop:
+            crop["table_index"] = table_index
+            review_crops.append(crop)
+    for block in blocks:
+        if block.get("role") not in {"text", "paragraph", "title", "table", "seal", "figure"}:
+            continue
+        if block.get("role") == "table":
+            continue
+        crop = _review_crop(image, block.get("bbox"), "layout_block", block.get("text"))
+        if crop:
+            review_crops.append(crop)
+    review_crops = review_crops[:6]
     regions = _visual_regions(image, [item["bbox"] for item in items if item["bbox"]])
     regions.extend({
         "type": block["role"], "bbox": block["bbox"],
@@ -167,7 +221,8 @@ def _structure_page(engine, image_path, page_number):
         "width": int(raw.get("width") or (image.shape[1] if image is not None else 0)) or None,
         "height": int(raw.get("height") or (image.shape[0] if image is not None else 0)) or None,
         "items": items, "blocks": blocks, "tables": tables,
-        "visual_regions": regions, "layout_provider": "PP-StructureV3",
+        "visual_regions": regions, "review_crops": review_crops,
+        "layout_provider": "PP-StructureV3",
     }
 
 
@@ -320,8 +375,13 @@ def main():
         structure = PPStructureV3(
             lang="ch", use_doc_orientation_classify=False,
             use_doc_unwarping=False, use_textline_orientation=True,
-            use_seal_recognition=True, use_table_recognition=True,
+            use_seal_recognition=False, use_table_recognition=True,
             use_chart_recognition=False, use_formula_recognition=False,
+            use_region_detection=True, layout_threshold=0.25,
+            layout_nms=True, layout_unclip_ratio=1.0,
+            text_det_limit_side_len=1920, text_det_limit_type="max",
+            text_det_thresh=0.2, text_det_box_thresh=0.4,
+            text_det_unclip_ratio=1.5, text_rec_score_thresh=0.3,
         )
         analyze_page = lambda path, number: _structure_page(structure, path, number)
     except Exception as error:

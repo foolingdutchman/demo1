@@ -2487,6 +2487,55 @@ Gross/Net Weight: 120000/98500 KGS
         )
         self.assertNotIn("BL_NUMBER", explicit.get("suggested_fields", {}))
 
+    def test_split_labels_and_layout_cells_fill_missing_shipping_fields(self):
+        text = (
+            "BILL OF LADING NUMBER\nPSN0116980\n"
+            "NET WEIGHT\n10O,0OO KGS\n"
+            "PACKAGES\n550\nWEIGHT UNIT\nKGS"
+        )
+        table = {"rows": [
+            {"cells": [
+                {"text": "BILL OF LADING NUMBER"},
+                {"text": "PSN0116980"},
+            ]},
+            {"cells": [
+                {"text": "PORT OF LOADING"},
+                {"text": "PORT SUDAN"},
+            ]},
+        ]}
+        result = pdf_analysis.analyze_shipping_document_text(text, [{
+            "page": 1, "items": [], "tables": [table],
+            "layout_provider": "PP-StructureV3",
+        }])
+        self.assertEqual(result["fields"]["BL_NUMBER"], "PSN0116980")
+        self.assertEqual(result["fields"]["BL_NET_WEIGHT"], "100,000 KGS")
+        self.assertEqual(result["fields"]["WEIGHT_UNIT"], "KGS")
+        self.assertEqual(result["fields"]["PACK_NUMBER"], "550")
+        self.assertEqual(result["fields"]["port_of_loading"], "PORT SUDAN")
+        self.assertNotIn("bl_number", result["fields"])
+
+    def test_certificate_number_uses_nearby_document_context_only(self):
+        analysis = pdf_analysis.analyze_shipping_document_text(
+            "PLANT QUARANTINE CERTIFICATE\nMINISTRY OF AGRICULTURE\n"
+            "NO: 0123456/PQ\nFUMIGATION CERTIFICATE"
+        )
+        self.assertEqual(analysis["category"], "phytosanitary_certificate")
+        self.assertEqual(analysis["fields"]["certificate_number"], "0123456/PQ")
+        unrelated = pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING\nNO: 0123456/PQ"
+        )
+        self.assertNotIn("certificate_number", unrelated["fields"])
+
+    def test_weight_unit_is_inferred_from_weight_context_only_when_unique(self):
+        result = pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING\nNET WEIGHT 100,000 KGS\nGROSS WEIGHT 105000 KGS"
+        )
+        self.assertEqual(result["fields"]["WEIGHT_UNIT"], "KGS")
+        ambiguous = pdf_analysis.analyze_shipping_document_text(
+            "BILL OF LADING\nNET WEIGHT 100 MT\nGROSS WEIGHT 105000 KGS"
+        )
+        self.assertNotIn("WEIGHT_UNIT", ambiguous["fields"])
+
     def test_outbound_progress_uses_waybill_receipts_and_transfer_weights(self):
         self.assertEqual(self.register().code, 201)
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
@@ -4134,6 +4183,19 @@ DATE: 11/5/2026
         ):
             with self.assertRaises(subprocess.TimeoutExpired):
                 image_analysis.analyze_image_shipping_document("bill.png", b"image", "en")
+
+    def test_document_ocr_timeout_reads_environment_at_request_time(self):
+        with patch.dict(image_analysis.os.environ, {
+            "DOCUMENT_OCR_TIMEOUT_SECONDS": "321",
+            "COO_OCR_TIMEOUT_SECONDS": "654",
+        }):
+            self.assertEqual(image_analysis.ocr_timeout_seconds(), 321)
+            self.assertEqual(image_analysis.ocr_timeout_seconds(True), 654)
+        with patch.dict(image_analysis.os.environ, {
+            "DOCUMENT_OCR_TIMEOUT_SECONDS": "invalid",
+        }):
+            with self.assertRaisesRegex(RuntimeError, "DOCUMENT_OCR_TIMEOUT_SECONDS"):
+                image_analysis.ocr_timeout_seconds()
 
     def test_coo_package_fields_are_written_to_linked_waybill(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
