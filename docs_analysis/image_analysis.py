@@ -48,7 +48,7 @@ def build_image_analysis(locale: str) -> dict[str, str]:
 	}
 
 
-def _run_document_ocr(document_bytes, extension, coo=False, red=False):
+def _run_document_ocr(document_bytes, extension, coo=False, red=False, phyto=False):
 	global _LAST_OCR
 	workspace = Path(__file__).resolve().parent.parent
 	python = workspace / ".venv-ocr" / "Scripts" / "python.exe"
@@ -65,6 +65,8 @@ def _run_document_ocr(document_bytes, extension, coo=False, red=False):
 			command.append("--coo")
 		elif red:
 			command.append("--red")
+		elif phyto:
+			command.append("--phyto")
 		result = subprocess.run(
 			command,
 			capture_output=True,
@@ -79,7 +81,7 @@ def _run_document_ocr(document_bytes, extension, coo=False, red=False):
 			).strip()
 			raise RuntimeError(stderr or "PaddleOCR failed")
 		parsed = json.loads(output_path.read_text(encoding="utf-8"))
-		if not coo and not red:
+		if not coo and not red and not phyto:
 			_LAST_OCR.value = (hashlib.sha256(document_bytes).hexdigest(), extension, parsed)
 	return parsed
 
@@ -108,6 +110,10 @@ def extract_document_ocr_data(document_bytes, extension):
 
 def extract_coo_document(document_bytes, extension):
 	return _run_document_ocr(document_bytes, extension, coo=True)
+
+
+def extract_phytosanitary_document(document_bytes, extension):
+	return _run_document_ocr(document_bytes, extension, phyto=True)
 
 
 def extract_red_document_text(document_bytes, extension):
@@ -145,9 +151,9 @@ def analyze_image_shipping_document(filename, image_bytes, locale):
 			analysis, extract_coo_document(image_bytes, extension)
 		)
 	elif analysis["category"] == "phytosanitary_certificate":
-		from docs_analysis.phytosanitary_ocr import apply_red_certificate_number
-		analysis = apply_red_certificate_number(
-			analysis, extract_red_document_text(image_bytes, extension)
+		from docs_analysis.phytosanitary_ocr import enrich_phytosanitary_certificate
+		analysis = enrich_phytosanitary_certificate(
+			analysis, extract_phytosanitary_document(image_bytes, extension)
 		)
 	from docs_analysis.vision_analysis import review_missing_fields
 	analysis = review_missing_fields(analysis, pages)

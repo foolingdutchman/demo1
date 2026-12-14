@@ -16,3 +16,7 @@ def extract_package_pairs(description):
             unit += "S"
         pairs.add((str(int(number)), unit))
     return pairs
+
+
+def coo_package_pairs(marks, description):
+    return extract_package_pairs(marks) | extract_package_pairs(description)

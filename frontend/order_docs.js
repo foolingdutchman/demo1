@@ -103,6 +103,7 @@ async function initOrderDocumentsPage() {
 	const next = `order_docs.html?id=${id}`;
 	document.title = `${App.t("order.documents_title")} - ${App.t("site.title")}`;
 	const list = document.getElementById("order-docs-list");
+	const relatedList = document.getElementById("order-related-docs");
 	const status = document.getElementById("order-docs-status");
 	let currentHasIntermediary = false;
 	let currentDocuments = [];
@@ -143,10 +144,69 @@ async function initOrderDocumentsPage() {
 				...ORDER_DOCUMENT_TYPES.slice(1),
 			]
 			: ORDER_DOCUMENT_TYPES;
+		function appendWaybillBinding(item, file) {
+			const recognized = file.analysis?.waybill?.BL_NUMBER || file.analysis?.fields?.BL_NUMBER || "";
+			const label = document.createElement("div");
+			label.className = "notice";
+			label.textContent = App.t("waybill.pending_binding", { number: recognized || "—" });
+			const controls = document.createElement("div");
+			controls.className = "actions waybill-binding";
+			const select = document.createElement("select");
+			select.setAttribute("aria-label", App.t("waybill.choose"));
+			function option(value, text) {
+				const entry = document.createElement("option");
+				entry.value = value;
+				entry.textContent = text;
+				select.append(entry);
+			}
+			if (waybills.length) option("", App.t("waybill.choose"));
+			for (const bill of waybills) option(`existing:${bill.BL_NUMBER}`, bill.BL_NUMBER);
+			option("create", App.t("waybill.create"));
+			select.value = waybills.length ? "" : "create";
+			const input = document.createElement("input");
+			input.placeholder = App.t("waybill.bl_number");
+			input.setAttribute("aria-label", input.placeholder);
+			input.value = recognized;
+			const bind = document.createElement("button");
+			bind.type = "button";
+			function update() {
+				input.hidden = select.value !== "create";
+				bind.textContent = App.t(input.hidden ? "waybill.bind" : "waybill.create_bind");
+				bind.disabled = !select.value || (!input.hidden && !input.value.trim());
+			}
+			select.addEventListener("change", update);
+			input.addEventListener("input", update);
+			update();
+			bind.addEventListener("click", async () => {
+				const create = select.value === "create";
+				const number = create ? input.value.trim() : select.value.slice("existing:".length);
+				if (!number || !await App.confirm(App.t(create ? "waybill.confirm_create" : "waybill.confirm_bind", {
+					filename: file.filename, number,
+				}))) return;
+				bind.disabled = true;
+				App.setNotice("");
+				try {
+					await App.api(`/api/orders/${id}/related-documents/${file.id}/waybill`, {
+						method: "PATCH",
+						headers: { "Content-Type": "application/json" },
+						body: JSON.stringify({ mode: create ? "create" : "existing", BL_NUMBER: number }),
+					});
+					analysisGeneration += 1;
+					await load();
+					status.textContent = App.t("waybill.bound", { number });
+				} catch (error) {
+					handleUnauthorized(error, next);
+					update();
+				}
+			});
+			controls.append(select, input, bind);
+			item.append(label, controls);
+		}
+
 		function appendRelatedFileActions(item, file) {
 			const fileActions = document.createElement("div");
 			fileActions.className = "actions related-file-actions";
-			if (file.analysis?.document_ai || file.analysis?.coo_parser || (
+			if (file.analysis?.document_ai || file.analysis?.coo_parser || file.analysis?.phyto_parser || (
 				file.analysis?.suggested_fields?.BL_NUMBER
 				&& !file.analysis?.fields?.BL_NUMBER && !file.analysis?.waybill?.BL_NUMBER
 			)) {
@@ -154,7 +214,8 @@ async function initOrderDocumentsPage() {
 				review.type = "button";
 				review.className = "secondary";
 				review.textContent = App.t(
-					file.analysis?.coo_parser ? "order.document.coo_review"
+					file.analysis?.phyto_parser ? "order.document.phyto_review"
+						: file.analysis?.coo_parser ? "order.document.coo_review"
 						: "mail.view_analysis",
 				);
 				review.addEventListener("click", () => {
@@ -212,7 +273,8 @@ async function initOrderDocumentsPage() {
 			remove.textContent = App.t("order.document.delete");
 			remove.addEventListener("click", async () => {
 				const confirmKey = file.category === "goods_transfer_notice"
-					? "transfer.confirm_delete" : "order.document.confirm_delete";
+					? "transfer.confirm_delete" : file.category === "certificate_of_origin"
+						? "waybill.confirm_delete_coo" : "order.document.confirm_delete";
 				if (!await App.confirm(App.t(confirmKey, {
 					filename: file.filename,
 				}))) return;
@@ -221,6 +283,7 @@ async function initOrderDocumentsPage() {
 					await App.api(`/api/orders/${id}/related-documents/${file.id}`, {
 						method: "DELETE",
 					});
+					analysisGeneration += 1;
 					await load();
 					if (file.category === "goods_transfer_notice") {
 						await loadSalesList(document.getElementById("order-sales-list"), `/api/orders/${id}/sales`, next);
@@ -325,6 +388,14 @@ async function initOrderDocumentsPage() {
 						warning.textContent = App.t("order.document.coo_review_warning");
 						item.append(warning);
 					}
+					const phyto = file.analysis?.phyto_parser;
+					if (phyto && (!phyto.template || phyto.conflicting_fields?.length)) {
+						const warning = document.createElement("div");
+						warning.className = "notice";
+						warning.textContent = App.t(phyto.template
+							? "order.document.phyto_conflict" : "order.document.phyto_fallback");
+						item.append(warning);
+					}
 					if (file.analysis?.suggested_fields?.BL_NUMBER
 						&& !file.analysis?.fields?.BL_NUMBER && !file.analysis?.waybill?.BL_NUMBER) {
 						const warning = document.createElement("div");
@@ -337,6 +408,14 @@ async function initOrderDocumentsPage() {
 						warning.className = "notice";
 						warning.textContent = App.t("order.document.analysis_failed");
 						item.append(warning);
+					}
+					if (file.binding_status === "pending") {
+						appendWaybillBinding(item, file);
+					} else if (file.bound_waybill) {
+						const bound = document.createElement("div");
+						bound.className = "status";
+						bound.textContent = App.t("waybill.bound", { number: file.bound_waybill });
+						item.append(bound);
 					}
 					if (file.analysis?.waybill_error) {
 						const warning = document.createElement("div");
@@ -478,7 +557,8 @@ async function initOrderDocumentsPage() {
 			}
 
 			row.append(title, detail, actions);
-			list.append(row);
+			if (type === "related_documents") relatedList.replaceChildren(row);
+			else list.append(row);
 		}
 		if (waybills.length) {
 			const section = document.createElement("section");
@@ -562,6 +642,29 @@ async function initOrderDocumentsPage() {
 						documentButton("invoices", "waybill.create_invoice", "waybill.invoice_generating", "waybill.invoice_generated"),
 						documentButton("packing-lists", "waybill.create_packing", "waybill.packing_generating", "waybill.packing_generated"),
 					);
+					const remove = document.createElement("button");
+					remove.type = "button";
+					remove.className = "delete";
+					remove.textContent = App.t("waybill.delete");
+					remove.addEventListener("click", async () => {
+						const number = waybill.BL_NUMBER;
+						if (!await App.confirm(App.t("waybill.confirm_delete", {
+							number, count: sourceIds.filter(Boolean).length,
+						}))) return;
+						remove.disabled = true;
+						App.setNotice("");
+						try {
+							await App.api(`/api/orders/${id}/waybills/${encodeURIComponent(number)}`, {
+								method: "DELETE",
+							});
+							analysisGeneration += 1;
+							await refreshTransferData();
+						} catch (error) {
+							handleUnauthorized(error, next);
+							remove.disabled = false;
+						}
+					});
+					actionCell.append(remove);
 					displayRow.append(actionCell);
 					wrapper.scrollLeft = scrollLeft;
 				}
@@ -694,15 +797,16 @@ async function initOrderDocumentsPage() {
 			suggestionLabel.append(suggestion);
 		}
 		let cooDetails;
-		if (file.analysis?.coo_parser) {
+		if (file.analysis?.coo_parser || file.analysis?.phyto_parser) {
+			const phyto = file.analysis.phyto_parser;
 			cooDetails = document.createElement("label");
 			cooDetails.className = "review-field";
-			cooDetails.textContent = App.t("order.document.coo_fields");
+			cooDetails.textContent = App.t(phyto ? "order.document.phyto_fields" : "order.document.coo_fields");
 			const details = document.createElement("textarea");
 			details.readOnly = true;
 			details.rows = 12;
-			details.value = JSON.stringify(file.analysis.coo_parser, (key, value) =>
-				["raw_ocr_by_region", "ocr_items_by_region"].includes(key) ? undefined : value, 2);
+			details.value = JSON.stringify(phyto || file.analysis.coo_parser, (key, value) =>
+				!phyto && ["raw_ocr_by_region", "ocr_items_by_region"].includes(key) ? undefined : value, 2);
 			cooDetails.append(details);
 		}
 		let documentAiDetails;

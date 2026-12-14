@@ -794,6 +794,52 @@ def create_sale(user_id, order_id, fields):
     return save_sale(user_id, order_id, fields)
 
 
+def remove_waybill_allocations(connection, user_id, order_id, number):
+    sales = connection.execute(
+        """SELECT s.id, s.unit_price, s.price_unit, COALESCE(s.quantity_unit, s.price_unit),
+                  COALESCE(s.price_currency, s.currency)
+           FROM sales s JOIN sale_waybills sw ON sw.sale_id = s.id
+           WHERE s.user_id = ? AND sw.BL_NUMBER = ?""",
+        (user_id, number),
+    ).fetchall()
+    for sale_id, price, price_unit, unit, currency in sales:
+        connection.execute(
+            "DELETE FROM sale_waybills WHERE sale_id = ? AND BL_NUMBER = ?", (sale_id, number)
+        )
+        remaining = connection.execute(
+            """SELECT sw.quantity, sw.quantity_unit, w.order_id
+               FROM sale_waybills sw JOIN waybills w ON w.BL_NUMBER = sw.BL_NUMBER
+               WHERE sw.sale_id = ?""",
+            (sale_id,),
+        ).fetchall()
+        if not remaining:
+            # An unallocated sale retains its original order, quantity and amount.
+            continue
+        with localcontext() as context:
+            context.prec = 100
+            kg = sum(Decimal(qty) * WEIGHT_IN_KG[u] for qty, u, _ in remaining)
+            quantity = kg / WEIGHT_IN_KG[unit]
+            # Avoid rounding a mixed-unit allocation to a different weight.
+            if quantity != quantity.quantize(Decimal("0.000001")):
+                unit, quantity = "KG", kg
+            total = _sale_total(price, price_unit, quantity, unit, currency)
+            quantity_text = format(quantity.normalize(), "f")
+        other_orders = {row[2] for row in remaining}
+        if order_id not in other_orders:
+            connection.execute(
+                "DELETE FROM sale_orders WHERE sale_id = ? AND order_id = ?", (sale_id, order_id)
+            )
+            connection.execute(
+                "UPDATE sales SET order_id = ? WHERE id = ? AND order_id = ?",
+                (min(other_orders), sale_id, order_id),
+            )
+        connection.execute(
+            """UPDATE sales SET quantity = ?, quantity_unit = ?, total_amount = ?
+               WHERE id = ? AND user_id = ?""",
+            (quantity_text, unit, total, sale_id, user_id),
+        )
+
+
 def delete_sale(user_id, order_id, sale_id):
     with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")

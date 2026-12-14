@@ -5,7 +5,7 @@ from io import BytesIO
 
 from i18n import translate
 from docs_analysis.document_ai import analyze_document
-from docs_analysis.package_extraction import extract_package_pairs
+from docs_analysis.package_extraction import coo_package_pairs
 
 
 PDF_EXTENSIONS = {".pdf"}
@@ -283,6 +283,15 @@ def _suggest_waybill_number(text):
     return next(iter(candidates.values())) if len(candidates) == 1 else None
 
 
+# Require a label separator so address text such as BLOCK58 cannot supply a bill number.
+_INLINE_BL_NUMBER = re.compile(
+    r"\b(?:BIL{1,2}\s*OF\s*LADING|BIL{1,2}|B\s*/?\s*L)"
+    r"(?:\s*\.?\s*(?:NUMBER|NO\.?)\s*[:：]?\s*|\s*[:：]\s*|\s+)"
+    r"([A-Z0-9][A-Z0-9/_.-]{3,34})(?![A-Z0-9/_.-])",
+    re.IGNORECASE,
+)
+
+
 def _table_field_candidates(pages):
     candidates = {}
     if not pages:
@@ -332,7 +341,8 @@ def _table_field_candidates(pages):
         value = re.sub(r"\s+", " ", str(value or "")).strip(" :\t")
         if (
             not value
-            or any(pattern.search(value) for pattern in label_patterns.values())
+            or any(pattern.search(value) for key, pattern in label_patterns.items()
+                   if not (field == key == "BL_NUMBER" and re.match(r"BL[-/]", value, re.I)))
             or (field in validators and not validators[field](value))
         ):
             return
@@ -341,13 +351,7 @@ def _table_field_candidates(pages):
             values.add(value)
 
     def inline_bl_number(cell):
-        match = re.search(
-            r"(?:BILL|BIL|[A-Z]{1,8}\s+OF\s+LADING|B\s*/\s*L|BL)"
-            r"\s*(?:NO\.?|NUMBER)?\s*[:：]?\s*"
-            r"([A-Z0-9][A-Z0-9/_.-]{3,34})",
-            cell,
-            re.IGNORECASE,
-        )
+        match = _INLINE_BL_NUMBER.search(cell)
         return match.group(1) if match and validators["BL_NUMBER"](match.group(1)) else ""
 
     for page in pages or []:
@@ -359,8 +363,11 @@ def _table_field_candidates(pages):
             ]
             for row_index, row in enumerate(grid):
                 for column_index, cell in enumerate(row):
-                    add("BL_NUMBER", inline_bl_number(cell))
+                    inline_number = inline_bl_number(cell)
+                    add("BL_NUMBER", inline_number)
                     for field, label_pattern in label_patterns.items():
+                        if field == "BL_NUMBER" and inline_number:
+                            continue
                         if not label_pattern.search(cell):
                             continue
                         nearby = []
@@ -429,13 +436,7 @@ def _split_line_field_candidates(text):
     }
     result = {}
     for index, line in enumerate(lines):
-        inline_match = re.search(
-            r"(?:BILL|BIL|[A-Z]{1,8}\s+OF\s+LADING|B\s*/\s*L|BL)"
-            r"\s*(?:NO\.?|NUMBER)?\s*[:：]?\s*"
-            r"([A-Z0-9][A-Z0-9/_.-]{3,34})",
-            line,
-            re.IGNORECASE,
-        )
+        inline_match = _INLINE_BL_NUMBER.search(line)
         if (
             inline_match
             and validators["BL_NUMBER"](inline_match.group(1))
@@ -536,14 +537,14 @@ def analyze_shipping_document_text(text, pages=None):
             r"([A-Z0-9][A-Z0-9/_.-]{2,})"
         ),
         "BL_NET_WEIGHT": (
-            r"(?:NET\s+WEIGHT|NET\s+WT\.?)\s*[:：]?\s*([\d,.]+)|"
+            r"(?:NET\s+WEIGHT|NET\s+WT\.?)\s*[:：]?\s*(\d[\d,.]*)|"
             r"GROSS\s*/\s*NET(?:\s+WEIGHT)?\s*[:：]?\s*"
             r"[\d,.]+\s*/\s*([\d,.]+)"
         ),
         "GROSS_WEIGHT": (
             r"(?:GROSS\s+WEIGHT|GROSS\s+WT\.?|"
             r"GROSS\s*/\s*NET(?:\s+WEIGHT)?)"
-            r"\s*[:：]?\s*([\d,.]+)"
+            r"\s*[:：]?\s*(\d[\d,.]*)"
         ),
         "WEIGHT_UNIT": (
             r"(?:NET\s+WEIGHT|NET\s+WT\.?|GROSS\s+WEIGHT|GROSS\s+WT\.?|"
@@ -692,7 +693,8 @@ def enrich_origin_certificate(analysis, result):
         "certificate_number": ("certificate", "certificate_no"),
         "COUNTRY_OF_ORIGIN": ("certificate", "country"),
         "DEPARTURE_DATE": ("transport", "departure_date_raw"),
-        "VOYAGE_NUMBER": ("transport", "vessel"),
+        "VOYAGE_NUMBER": ("transport", "voyage_number"),
+        "VESSEL": ("transport", "vessel"),
         "PORT_OF_LOADING": ("transport", "port_of_loading"),
         "PORT_OF_DISCHARGE": ("transport", "port_of_discharge"),
         "COO_INOVICE_NUMBER": ("goods", "invoice_no"),
@@ -713,6 +715,11 @@ def enrich_origin_certificate(analysis, result):
             for group in groups:
                 if isinstance(group, dict):
                     value = group.get(key)
+                    # Older parser results store the combined vessel/voyage line in vessel.
+                    if field == "VOYAGE_NUMBER" and not value:
+                        value = group.get("vessel")
+                    if field == "VESSEL" and not group.get("voyage_number"):
+                        continue
                     if isinstance(value, str) and value.strip():
                         candidates[field].append(" ".join(value.split()))
         goods_items = page.get("goods")
@@ -721,7 +728,11 @@ def enrich_origin_certificate(analysis, result):
             if not isinstance(goods, dict):
                 continue
             description = goods.get("description_raw")
-            pairs = extract_package_pairs(description if isinstance(description, str) else "")
+            marks = goods.get("marks_raw")
+            pairs = coo_package_pairs(
+                marks if isinstance(marks, str) else "",
+                description if isinstance(description, str) else "",
+            )
             if len(pairs) > 1:
                 ambiguous_packages = True
             elif len(pairs) == 1:
@@ -807,11 +818,11 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
             analysis, extract_coo_document(pdf_bytes, ".pdf")
         )
     elif analysis["category"] == "phytosanitary_certificate":
-        from docs_analysis.image_analysis import extract_red_document_text
-        from docs_analysis.phytosanitary_ocr import apply_red_certificate_number
+        from docs_analysis.image_analysis import extract_phytosanitary_document
+        from docs_analysis.phytosanitary_ocr import enrich_phytosanitary_certificate
 
-        analysis = apply_red_certificate_number(
-            analysis, extract_red_document_text(pdf_bytes, ".pdf")
+        analysis = enrich_phytosanitary_certificate(
+            analysis, extract_phytosanitary_document(pdf_bytes, ".pdf")
         )
     from docs_analysis.vision_analysis import review_missing_fields
     analysis = review_missing_fields(analysis, combined_pages)

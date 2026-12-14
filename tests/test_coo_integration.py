@@ -31,6 +31,39 @@ def certificate_result():
 
 
 class CooIntegrationTests(unittest.TestCase):
+    def test_address_block_does_not_conflict_with_bill_number_in_goods(self):
+        address = "BLOCK58BUILDING63OFFICE11"
+        goods = "COMPRESSED BILLOF LADING NO: BL-123 DATED: 11/5/2030"
+        pages = [{"items": [], "tables": [{"rows": [
+            {"cells": [{"text": address}]}, {"cells": [{"text": goods}]},
+        ]}]}]
+        self.assertNotIn("BL_NUMBER", pdf_analysis._split_line_field_candidates(address))
+        self.assertEqual(pdf_analysis._table_field_candidates(pages)["BL_NUMBER"], "BL-123")
+        analysis = pdf_analysis.analyze_shipping_document_text(
+            f"CERTIFICATE OF ORIGIN\n{address}\n{goods}", pages
+        )
+        result = pdf_analysis.enrich_origin_certificate(analysis, certificate_result())
+        self.assertEqual(result["fields"]["BL_NUMBER"], "BL-123")
+        self.assertNotIn("BL_NUMBER", result["coo_parser"]["conflicting_fields"])
+
+    def test_column_weights_and_route_survive_full_text_headers(self):
+        result = certificate_result()
+        page = result["pages"][0]
+        page["transport"].update(vessel="FOLK YANBU", voyage_number="OP215E1MA")
+        page["goods"][0].update(marks_raw="862\nBALES", description_raw="8\nCONTAINERS\nCOTTON BALES")
+        analysis = pdf_analysis.enrich_origin_certificate(
+            pdf_analysis.analyze_shipping_document_text("CERTIFICATE OF ORIGIN\n11. Net weight, quantity"),
+            result,
+        )
+        fields = analysis["fields"]
+        self.assertEqual(fields["BL_NET_WEIGHT"], "100,000")
+        self.assertEqual((fields["VESSEL"], fields["VOYAGE_NUMBER"]), ("FOLK YANBU", "OP215E1MA"))
+        self.assertEqual((fields["PACK_NUMBER"], fields["PACK_UNIT"]), ("862", "BALES"))
+        page["goods"][0]["description_raw"] = "865 BALES"
+        fields = pdf_analysis.enrich_origin_certificate({"fields": {}}, result)["fields"]
+        self.assertNotIn("PACK_NUMBER", fields)
+        self.assertNotIn("PACK_UNIT", fields)
+
     def test_ocr_worker_uses_project_environment_and_package_root(self):
         project = Path(image_analysis.__file__).resolve().parent.parent
         calls = []

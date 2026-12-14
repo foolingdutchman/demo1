@@ -32,6 +32,8 @@
 		.actions { display: flex; flex-wrap: wrap; gap: 8px; }
 		.actions.related-actions { grid-column: 2 / -1; display: flex; gap: 8px; }
 		.related-file-actions { margin-top: 8px; }
+		.waybill-binding { margin-top: 8px; flex-wrap: wrap; }
+		.waybill-binding select, .waybill-binding input { max-width: 100%; padding: 8px; border: 1px solid #cbd6d3; border-radius: 7px; font: inherit; }
 		.related-upload-row { display: flex; padding-top: 4px; border-top: 1px solid #e7eceb; }
 		.related-upload-row .upload-row { margin-top: 8px; }
 		.delete { color: #a33b31; background: #fff0ed; border: 1px solid #f2d3ce; }
@@ -85,11 +87,6 @@
 					<div class="actions"><button type="button" data-i18n="order.contract"></button></div>
 				</div>
 				<div class="document-row">
-					<div class="document-title" data-i18n="order.document.related_documents"></div>
-					<div class="empty" data-i18n="order.document.empty"></div>
-					<div class="actions"><button type="button" data-i18n="order.document.upload"></button></div>
-				</div>
-				<div class="document-row">
 					<div class="document-title" data-i18n="order.document.sales_contract"></div>
 					<div class="empty" data-i18n="order.document.empty"></div>
 					<div class="actions"><button type="button" data-i18n="sale.create_contract"></button></div>
@@ -101,12 +98,19 @@
 			<div class="waybill-editor" id="order-invoice-list" aria-live="polite"></div>
 			<h2 data-i18n="sale.existing"></h2>
 			<div class="waybill-editor" id="order-sales-list" aria-live="polite"></div>
+			<div class="document-list" id="order-related-docs" aria-live="polite">
+				<div class="document-row">
+					<div class="document-title" data-i18n="order.document.related_documents"></div>
+					<div class="empty" data-i18n="order.document.empty"></div>
+					<div class="actions"><button type="button" data-i18n="order.document.upload"></button></div>
+				</div>
+			</div>
 		</section>
 		<footer data-i18n="site.footer"></footer>
 	</main>
 	<script src="api-config.js"></script>
 	<script src="client.js"></script>
-	<script src="order_docs.js?v=20261213-mail-recognition"></script>
+	<script src="order_docs.js?v=20261214-related-docs"></script>
 	<script src="app.js?v=20261206-invoice-delete"></script>
 </body>
 </html>

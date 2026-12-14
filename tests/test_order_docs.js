@@ -9,6 +9,10 @@ const app = fs.readFileSync(path.join(frontend, "app.js"), "utf8");
 const docs = fs.readFileSync(path.join(frontend, "order_docs.js"), "utf8");
 const page = fs.readFileSync(path.join(frontend, "order_docs.html"), "utf8");
 
+function relatedDocumentRow(elements) {
+	return elements.get("order-related-docs").children[0];
+}
+
 function element() {
 	return {
 		children: [], events: {}, dataset: {}, textContent: "", className: "", href: "", hidden: false,
@@ -313,7 +317,61 @@ test("waybill detail table scrolls horizontally instead of wrapping fields", () 
 		page,
 		/\.waybill-table th, \.waybill-table td \{[^}]*white-space: nowrap;/,
 	);
-	assert.match(page, /order_docs\.js\?v=20261213-mail-recognition/);
+	assert.match(page, /order_docs\.js\?v=20261214-related-docs/);
+	assert.match(page, /id="order-sales-list"[^>]*><\/div>\s*<div[^>]*id="order-related-docs"/);
+});
+
+test("pending documents require confirmation to select or create a waybill", async () => {
+	const elements = new Map();
+	const document = {
+		addEventListener() {}, createElement: element,
+		getElementById(id) {
+			if (!elements.has(id)) elements.set(id, element());
+			return elements.get(id);
+		},
+	};
+	const calls = [];
+	let confirmed = false;
+	const file = {
+		id: 42, filename: "origin.pdf", analysis_status: "complete", binding_status: "pending",
+		analysis: { category: "certificate_of_origin", fields: { BL_NUMBER: "OCR" } },
+	};
+	const context = vm.createContext({
+		document, window: { document, location: {} }, location: { search: "?id=5" }, URLSearchParams,
+		App: {
+			t(key) { return key; }, setNotice() {}, async confirm() { return confirmed; },
+			async api(url, options = {}) {
+				if (options.method === "PATCH") calls.push([url, JSON.parse(options.body)]);
+				return { documents: [], related_documents: [file], waybills: [{ BL_NUMBER: "BL/1" }], sales: [] };
+			},
+		},
+	});
+	vm.runInContext(app, context);
+	vm.runInContext(docs, context);
+	vm.runInContext("initAuthenticatedPage = async () => true", context);
+	await vm.runInContext("initOrderDocumentsPage()", context);
+	const controls = () => relatedDocumentRow(elements).children[1].children[0]
+		.children.find(child => child.className.includes("waybill-binding")).children;
+	const [select, input, bind] = controls();
+	assert.equal(bind.disabled, true);
+	select.value = "existing:BL/1";
+	select.events.change();
+	assert.equal(input.hidden, true);
+	await bind.events.click();
+	assert.equal(calls.length, 0);
+	confirmed = true;
+	await bind.events.click();
+	const [choice, number, create] = controls();
+	choice.value = "create";
+	choice.events.change();
+	assert.equal(number.value, "OCR");
+	number.value = " NEW ";
+	number.events.input();
+	await create.events.click();
+	assert.deepEqual(calls, [
+		["/api/orders/5/related-documents/42/waybill", { mode: "existing", BL_NUMBER: "BL/1" }],
+		["/api/orders/5/related-documents/42/waybill", { mode: "create", BL_NUMBER: "NEW" }],
+	]);
 });
 
 test("warehouse receipt details are hidden only in related documents", async () => {
@@ -371,7 +429,7 @@ test("warehouse receipt details are hidden only in related documents", async () 
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
 	const list = elements.get("order-docs-list");
-	const item = list.children[1].children[1].children[0];
+	const item = relatedDocumentRow(elements).children[1].children[0];
 	assert.equal(item.children[0].textContent, "warehouse.xlsx");
 	assert.match(item.children[1].textContent, /recognized/);
 	assert.equal(item.children.some((child) => child.className === "warehouse-receipt"), false);
@@ -424,7 +482,7 @@ test("related document upload accepts Excel workbooks", async () => {
 	vm.runInContext(docs, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
-	const relatedRow = elements.get("order-docs-list").children[1];
+	const relatedRow = relatedDocumentRow(elements);
 	const input = relatedRow.children[2].children[0].children[0];
 	assert.equal(input.accept, ".pdf,.xls,.xlsx,image/*");
 });
@@ -450,7 +508,10 @@ test("recognized phytosanitary documents show uploaded status and red-number war
 					related_documents: [
 						{ id: 1, filename: "plant.pdf", analysis_status: "complete",
 							category: "phytosanitary_certificate",
-							analysis: { red_certificate_status: "ambiguous" } },
+							analysis: { red_certificate_status: "ambiguous", phyto_parser: {
+								template: "sudan_phyto_v1", conflicting_fields: ["BL_NUMBER"],
+								raw_ocr_by_region: { manifest: "BL.NO:PSN0116984" },
+							} } },
 						{ id: 2, filename: "bill.pdf", analysis_status: "complete",
 							category: "bill_of_lading" },
 					],
@@ -462,10 +523,17 @@ test("recognized phytosanitary documents show uploaded status and red-number war
 	vm.runInContext(docs, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
-	const items = elements.get("order-docs-list").children[1].children[1].children;
+	const items = relatedDocumentRow(elements).children[1].children;
 	assert.equal(items[0].children[0].textContent, "plant.pdf");
 	assert.equal(items[0].children[3].textContent, "order.document.phytosanitary_uploaded");
 	assert.equal(items[0].children[4].textContent, "order.document.red_certificate_ambiguous");
+	assert.equal(items[0].children[5].textContent, "order.document.phyto_conflict");
+	const review = items[0].children.at(-1).children[0];
+	assert.equal(review.textContent, "order.document.phyto_review");
+	review.events.click();
+	const dialog = document.body.children.at(-1).children[0];
+	const details = dialog.children.find(child => child.textContent === "order.document.phyto_fields");
+	assert.equal(JSON.parse(details.children[0].value).raw_ocr_by_region.manifest, "BL.NO:PSN0116984");
 	assert.equal(items[1].children.length, 4);
 });
 
@@ -510,7 +578,7 @@ test("sales contracts show every order sale and download its PDF", async () => {
 	vm.runInContext(docs, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
-	const salesRow = elements.get("order-docs-list").children[2];
+	const salesRow = elements.get("order-docs-list").children[1];
 	assert.equal(salesRow.children[1].children.length, 2);
 	assert.match(salesRow.children[1].children[0].children[0].textContent, /#7/);
 	assert.match(salesRow.children[1].children[1].children[0].textContent, /#8/);
@@ -626,7 +694,7 @@ test("waybill invoice button saves the selected bill and reloads documents", asy
 	await row.children[21].children[1].events.click();
 	assert.deepEqual(calls[2], ["/api/orders/5/waybills/BL%2F42/invoices", "POST"]);
 	assert.equal(elements.get("order-docs-status").textContent, "waybill.invoice_generated");
-	assert.equal(elements.get("order-docs-list").children[1].children[1]
+	assert.equal(relatedDocumentRow(elements).children[1]
 		.children[0].children[0].textContent, "invoice.pdf");
 	row = elements.get("order-docs-list").children.at(-1).children[1]
 		.children[1].children[1].children[0];
@@ -677,7 +745,7 @@ test("waybill packing list button saves and reloads the selected bill", async ()
 	await row.children[21].children[2].events.click();
 	assert.deepEqual(calls[2], ["/api/orders/5/waybills/BL%2F42/packing-lists", "POST"]);
 	assert.equal(elements.get("order-docs-status").textContent, "waybill.packing_generated");
-	assert.equal(elements.get("order-docs-list").children[1].children[1]
+	assert.equal(relatedDocumentRow(elements).children[1]
 		.children[0].children[0].textContent, "packing.pdf");
 });
 
@@ -720,7 +788,7 @@ test("origin certificate results remain available for review", async () => {
 	vm.runInContext(docs, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
-	const related = elements.get("order-docs-list").children[1];
+	const related = relatedDocumentRow(elements);
 	assert.equal(related.children[1].children[0].children[3].textContent, "order.document.coo_review_warning");
 	const button = related.children[1].children[0].children.at(-1).children[0];
 	assert.equal(button.textContent, "order.document.coo_review");
@@ -787,7 +855,7 @@ test("background recognition closes the loading dialog on failure and retains co
 	vm.runInContext(docs, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
-	const input = elements.get("order-docs-list").children[1].children[2].children[0].children[0];
+	const input = relatedDocumentRow(elements).children[2].children[0].children[0];
 	input.files = [{ name: "good.pdf" }, { name: "bad.png" }, { name: "other.pdf" }];
 	await input.events.change();
 	assert.ok(document.getElementById("document-analysis-loading"));
@@ -804,7 +872,7 @@ test("background recognition closes the loading dialog on failure and retains co
 	assert.equal(document.getElementById("document-analysis-loading"), null);
 	assert.equal(typeof timer, "function");
 	assert.equal(notice, "order.document.analysis_failed_files:bad.png");
-	const failedInfo = elements.get("order-docs-list").children[1].children[1].children[1];
+	const failedInfo = relatedDocumentRow(elements).children[1].children[1];
 	assert.equal(failedInfo.children[3].textContent, "order.document.analysis_failed");
 	files = [files[0], files[1], { ...pending[2], analysis_status: "complete", analysis: { text: "recognized" } }];
 	await timer();
@@ -897,8 +965,8 @@ test("failed recognition retries the stored document and supports another retry"
 	vm.runInContext(docs, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
-	const retryButton = () => elements.get("order-docs-list")
-		.children[1].children[1].children[0].children.at(-1).children[0];
+	const retryButton = () => relatedDocumentRow(elements)
+		.children[1].children[0].children.at(-1).children[0];
 	assert.equal(retryButton().textContent, "order.document.retry_analysis");
 	await retryButton().events.click();
 	assert.equal(typeof timer, "function");
@@ -968,13 +1036,13 @@ test("stale polling responses do not restore failure after a retry", async () =>
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
 	const oldPoll = timer();
-	const retry = elements.get("order-docs-list")
-		.children[1].children[1].children[1].children.at(-1).children[0];
+	const retry = relatedDocumentRow(elements)
+		.children[1].children[1].children.at(-1).children[0];
 	await retry.events.click();
 	resolveOldPoll({ documents: [], related_documents: [pending, failed], waybills: [] });
 	await oldPoll;
-	const row = elements.get("order-docs-list")
-		.children[1].children[1].children[1].children.at(-1);
+	const row = relatedDocumentRow(elements)
+		.children[1].children[1].children.at(-1);
 	assert.equal(row.children[0].textContent, "order.document.download");
 	assert.ok(document.getElementById("document-analysis-loading"));
 	await timer();
@@ -1028,16 +1096,16 @@ test("order documents lists categories, generates, and downloads purchase contra
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
 	const list = elements.get("order-docs-list");
-	assert.equal(list.children.length, 3);
+	assert.equal(list.children.length, 2);
 	assert.equal(list.children[0].children[2].children[0].textContent, "order.contract");
 	assert.equal(
-		list.children[1].children[2].children[0].children[1].textContent,
+		relatedDocumentRow(elements).children[2].children[0].children[1].textContent,
 		"order.document.upload",
 	);
-	assert.equal(list.children[2].children[0].textContent, "order.document.sales_contract");
-	assert.equal(list.children[2].children[1].children[0].textContent, "order.document.empty");
-	assert.equal(list.children[2].children[2].children[0].textContent, "sale.create_contract");
-	list.children[2].children[2].children[0].events.click();
+	assert.equal(list.children[1].children[0].textContent, "order.document.sales_contract");
+	assert.equal(list.children[1].children[1].children[0].textContent, "order.document.empty");
+	assert.equal(list.children[1].children[2].children[0].textContent, "sale.create_contract");
+	list.children[1].children[2].children[0].events.click();
 	assert.equal(window.location.href, "new_sale.html?id=5");
 	await list.children[0].children[2].children[0].events.click();
 	assert.equal(calls[2].options.method, "POST");
@@ -1045,9 +1113,9 @@ test("order documents lists categories, generates, and downloads purchase contra
 		list.children[0].children[1].children[0].children[0].textContent,
 		"purchase-contract-5.pdf",
 	);
-	assert.equal(list.children.length, 3);
-	assert.equal(list.children[2].children[1].children[0].textContent, "order.document.empty");
-	assert.equal(list.children[2].children[2].children[0].textContent, "sale.create_contract");
+	assert.equal(list.children.length, 2);
+	assert.equal(list.children[1].children[1].children[0].textContent, "order.document.empty");
+	assert.equal(list.children[1].children[2].children[0].textContent, "sale.create_contract");
 	await list.children[0].children[2].children[0].events.click();
 	assert.deepEqual(
 		downloads,
@@ -1100,7 +1168,7 @@ test("intermediary documents display two generated contracts", async () => {
 		},
 	});
 
-	test("related documents align filename download and delete with upload below", async () => {
+	await test("related documents and waybill deletion refresh the order and sales", async () => {
 		const elements = new Map();
 		const document = {
 			documentElement: { lang: "zh-CN" },
@@ -1159,9 +1227,8 @@ test("intermediary documents display two generated contracts", async () => {
 		vm.runInContext(docs, context);
 		vm.runInContext("initAuthenticatedPage = async () => true", context);
 		await vm.runInContext("initOrderDocumentsPage()", context);
-		const relatedActions = elements.get("order-docs-list").children[1].children[2];
-		const relatedFileInfo = elements.get("order-docs-list")
-			.children[1].children[1].children[0];
+		const relatedActions = relatedDocumentRow(elements).children[2];
+		const relatedFileInfo = relatedDocumentRow(elements).children[1].children[0];
 		assert.equal(relatedFileInfo.children.length, 4);
 		assert.equal(relatedFileInfo.children[0].textContent, "bill.pdf");
 		assert.equal(
@@ -1193,15 +1260,31 @@ test("intermediary documents display two generated contracts", async () => {
 		displayRow.children[21].children[0].children[1].events.click();
 		assert.equal(displayRow.children[2].textContent, "BL-777");
 		assert.equal(displayRow.children[21].children[0].textContent, "waybill.edit");
+		const remove = displayRow.children[21].children.at(-1);
+		assert.equal(remove.textContent, "waybill.delete");
+		const calls = [];
+		context.App.api = async (url, options = {}) => {
+			calls.push([url, options.method]);
+			return { documents: [], sales: [] };
+		};
+		await remove.events.click();
+		assert.equal(calls.length, 0);
+		context.App.confirm = async () => true;
+		await remove.events.click();
+		assert.deepEqual(calls, [
+			["/api/orders/5/waybills/BL-777", "DELETE"],
+			["/api/orders/5/documents", undefined],
+			["/api/orders/5/sales", undefined],
+		]);
 	});
 	vm.runInContext(app, context);
 	vm.runInContext(docs, context);
 	vm.runInContext("initAuthenticatedPage = async () => true", context);
 	await vm.runInContext("initOrderDocumentsPage()", context);
 	const list = elements.get("order-docs-list");
-	assert.equal(list.children.length, 4);
-	assert.equal(list.children[3].children[0].textContent, "order.document.sales_contract");
-	assert.equal(list.children[3].children[2].children[0].textContent, "sale.create_contract");
+	assert.equal(list.children.length, 3);
+	assert.equal(list.children[2].children[0].textContent, "order.document.sales_contract");
+	assert.equal(list.children[2].children[2].children[0].textContent, "sale.create_contract");
 	await list.children[0].children[2].children[0].events.click();
 	assert.equal(
 		list.children[0].children[1].children[0].children[0].textContent,

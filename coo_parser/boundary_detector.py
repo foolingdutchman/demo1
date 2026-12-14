@@ -155,3 +155,64 @@ def rectify_document(image, output_path=None):
         cv2.imwrite(str(output_path), rectified)
 
     return rectified, confidence
+
+
+def _snap_line(strip, expected):
+    """Find a ruling running across the strip near the expected row."""
+    height, width = strip.shape
+    center = round(expected * height)
+    radius = round(0.03 * height)
+    start = max(0, center - radius)
+    band = strip[start:center + radius + 1]
+    # Allow slight residual skew, but reject short strokes and text.
+    ink = cv2.dilate(band, np.ones((max(3, height // 400), 1), np.uint8))
+    lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(1, width // 12)), np.uint8))
+    coverage = np.count_nonzero(lines, axis=1) / width
+    rows = np.flatnonzero(coverage >= 0.65)
+    if not rows.size:
+        return expected
+    groups = np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1)
+    nearest = min(groups, key=lambda group: abs(start + group.mean() - center))
+    return (start + float(nearest.mean())) / height
+
+
+def _ink_mask(image):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    return cv2.threshold(gray, 200, 255, cv2.THRESH_BINARY_INV)[1]
+
+
+def align_regions(image, regions):
+    """Snap shared V2 edges once, independently for each section of the form."""
+    mask = _ink_mask(image)
+    h, w = mask.shape
+    _, top, _, bottom = regions["goods_table"]
+    table_top = _snap_line(mask, top)
+    table_bottom = _snap_line(mask, bottom)
+    middle = regions["exporter"][2]
+    split = _snap_line(mask[:int(table_top * h)].T, middle)
+    left = mask[:, :int(split * w)]
+    right = mask[:, int(split * w):]
+    footer = mask[int(table_bottom * h):].T
+    xs = {0: 0, 1: 1, middle: split}
+    ys = {0: 0, 1: 1, top: table_top, bottom: table_bottom}
+    for x1, y1, x2, y2 in regions.values():
+        if y1 == bottom and x2 < 1:
+            xs[x2] = _snap_line(footer, x2)
+        if y2 < top:
+            ys[y2] = _snap_line(left if x1 == 0 else right, y2)
+    return {
+        name: (xs[x1], ys[y1], xs[x2], ys[y2])
+        for name, (x1, y1, x2, y2) in regions.items()
+    }
+
+
+def align_columns(table, columns):
+    mask = _ink_mask(table).T
+    edges = {0: 0, 1: 1}
+    for _, _, x2, _ in columns.values():
+        if x2 < 1:
+            edges[x2] = _snap_line(mask, x2)
+    return {
+        name: (edges[x1], y1, edges[x2], y2)
+        for name, (x1, y1, x2, y2) in columns.items()
+    }

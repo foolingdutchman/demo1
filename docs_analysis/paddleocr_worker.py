@@ -322,11 +322,11 @@ def _ocr_page(ocr, image_path, page_number):
 
 
 def main():
-    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in ("--coo", "--red")):
-        raise SystemExit("Usage: paddleocr_worker.py IMAGE OUTPUT [--coo|--red]")
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in ("--coo", "--phyto", "--red")):
+        raise SystemExit("Usage: paddleocr_worker.py IMAGE OUTPUT [--coo|--phyto|--red]")
     source_path = Path(sys.argv[1])
     output_path = Path(sys.argv[2])
-    if len(sys.argv) == 4 and sys.argv[3] == "--coo":
+    if len(sys.argv) == 4 and sys.argv[3] in ("--coo", "--phyto"):
         ocr = PaddleOCR(
             lang="ch", use_doc_orientation_classify=False,
             use_doc_unwarping=False, use_textline_orientation=False,
@@ -337,6 +337,12 @@ def main():
 
         pages = load_pages(str(source_path))
         engine = PaddleOCREngine(engine=ocr)
+        if sys.argv[3] == "--phyto":
+            from docs_analysis.phytosanitary_ocr import parse_phytosanitary_document
+
+            result = parse_phytosanitary_document(pages[0], engine)
+            output_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            return
         results = [parse_sudan_coo(page, engine) for page in pages]
         if not any(
             text.strip()

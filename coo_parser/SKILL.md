@@ -10,9 +10,9 @@ This skill is designed first for a Sudan Certificate of Origin layout. It is a t
 
 1. Render PDF pages to images using pypdfium2.
 2. Detect and perspective-correct the certificate border with OpenCV for the V2 template.
-3. Run PaddleOCR and retain text, confidence, and bounding boxes.
-4. For the Sudan COO template, crop known page regions and OCR them independently to reduce cross-column reading-order errors.
-5. Parse known labels and the goods table into a stable JSON schema.
+3. On the rectified V2 image, align the 11 regions to nearby long table rules. Align the seven columns within the adjusted goods table. Each missing rule retains its template position.
+4. Run PaddleOCR independently on the crops and retain text, confidence, and crop-local bounding boxes.
+5. Parse known labels and the goods table. For V2, a complete unlabeled sea route can supply the date, vessel, voyage and ports. Check both marks and description for package counts, and the description for a labeled bill number. Preserve wrapped invoice references with a space between prefix and suffix.
 6. Preserve raw OCR text and raw date/HS-code values. Never silently infer ambiguous values.
 7. Export the structured result to JSON and Excel.
 8. Flag low-confidence or missing fields for human review.

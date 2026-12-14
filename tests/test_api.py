@@ -1530,6 +1530,14 @@ class ApiIntegrationTests(unittest.TestCase):
             json.loads(oversold_response.read())["error"]["code"],
             "insufficient_waybill_stock",
         )
+        self.assertEqual(self.request("/api/orders/2/waybills/BL-OTHER", "DELETE").code, 404)
+        self.assertEqual(self.request("/api/orders/1/waybills/BL-NEW", "DELETE").code, 200)
+        unassigned, reduced = json.loads(self.request("/api/orders/1/sales").read())["sales"]
+        self.assertEqual(unassigned["waybills"], [])
+        self.assertEqual((unassigned["quantity"], unassigned["total_amount"]), ("453.59237", "45.36"))
+        self.assertEqual(reduced["waybills"], allocations[1:])
+        self.assertEqual((reduced["quantity"], reduced["quantity_unit"], reduced["total_amount"]),
+                         ("500", "KG", "50.00"))
         self.assertEqual(self.request("/api/orders/1", "DELETE").code, 200)
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM sale_waybills").fetchone()[0], 0)
@@ -1753,6 +1761,11 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(json.loads(
             self.request("/api/orders/2/sales").read()
         )["sales"][0]["id"], sale_id)
+        self.assertEqual(self.request("/api/orders/1/waybills/BL-A", "DELETE").code, 200)
+        remaining = json.loads(self.request("/api/orders/2/sales").read())["sales"][0]
+        self.assertEqual((remaining["order_id"], remaining["order_ids"]), (2, [2]))
+        self.assertEqual(remaining["total_amount"], "100.00")
+        self.assertEqual(json.loads(self.request("/api/orders/1/sales").read())["sales"], [deferred])
 
     def test_sale_can_be_created_edited_and_deleted_without_an_order(self):
         headers = {"Content-Type": "application/json"}
@@ -2727,7 +2740,11 @@ Gross/Net Weight: 120000/98500 KGS
         with patch.object(api_server.threading, "Thread", ImmediateThread), patch.object(
             pdf_analysis, "extract_pdf_text", return_value=(1, text)
         ), patch.object(image_analysis, "extract_document_ocr_text", return_value=text), patch.object(
-            image_analysis, "extract_red_document_text", return_value=["PHY-456"]
+            image_analysis, "extract_phytosanitary_document", return_value={
+                "lines": ["PHY-456"], "phyto_parser": {
+                    "template": "sudan_phyto_v1", "fields": {"bl_no": "BL-123"},
+                },
+            }
         ):
             response = self.request(
                 "/api/orders/1/documents/related_documents", "POST", body,
@@ -2742,6 +2759,55 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(waybills["BL-123"]["COO_INOVICE_NUMBER"], "INV-ORIGINAL")
         self.assertTrue(uploaded_ids.issubset(waybills["BL-123"]["related_document_ids"]))
         self.assertFalse(waybills["BL-OTHER"]["PHYTOSANITARY_NUMBER"])
+
+    def test_order_upload_requires_explicit_waybill_binding_without_local_match(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.executemany(
+                """INSERT INTO orders (user_id, benchmark_source, quantity_tons,
+                   supplier_price_usd_per_ton, supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (?, '', 1, 1, '', '{}', '{}')""", [(1,), (1,), (2,)]
+            )
+            connection.executemany("INSERT INTO waybills (BL_NUMBER, order_id) VALUES (?, ?)",
+                                   [("OTHER", 2), ("PRIVATE", 3)])
+
+        def upload(category, fields):
+            doc = db_manager.create_order_related_document(1, 1, "file.pdf", "application/pdf", b"pdf")
+            db_manager.update_order_related_analysis(doc["id"], 1, 1, {"category": category, "fields": fields})
+            return doc["id"]
+
+        def bind(doc_id, mode, number, order=1):
+            return self.request(
+                f"/api/orders/{order}/related-documents/{doc_id}/waybill", "PATCH",
+                json.dumps({"mode": mode, "BL_NUMBER": number}).encode(),
+                {"Content-Type": "application/json"},
+            )
+
+        origin = upload("certificate_of_origin", {"BL_NUMBER": "OTHER", "certificate_number": "C-123"})
+        plant = upload("phytosanitary_certificate", {"certificate_number": "PHY-123"})
+        invoice = upload("commercial_invoice", {"BL_NUMBER": "WRONG"})
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(details["waybills"], [])
+        self.assertEqual([d["binding_status"] for d in details["related_documents"]], ["pending"] * 3)
+        self.assertEqual(bind(origin, "existing", "OTHER", 2).code, 404)
+        for number in ("OTHER", "PRIVATE"):
+            self.assertEqual(bind(origin, "existing", number).code, 409)
+            self.assertEqual(bind(origin, "create", number).code, 409)
+        self.assertEqual(bind(plant, "create", " ").code, 400)
+        self.assertEqual(bind(origin, "existing", "NEW").code, 409)
+        self.assertEqual(db_manager.list_waybills(1, 1), [])
+        self.assertEqual(bind(plant, "create", " BL/42 ").code, 200)
+        self.assertEqual(bind(origin, "create", "BL/42").code, 409)
+        self.assertEqual(bind(origin, "existing", "BL/42").code, 200)
+        self.assertEqual(bind(invoice, "existing", "BL/42").code, 200)
+        self.assertEqual(bind(origin, "create", "DUPLICATE").code, 409)
+        details = json.loads(self.request("/api/orders/1/documents").read())
+        self.assertEqual(len(details["waybills"]), 1)
+        waybill = details["waybills"][0]
+        self.assertEqual((waybill["COO_NUMBER"], waybill["PHYTOSANITARY_NUMBER"]), ("C-123", "PHY-123"))
+        for doc in details["related_documents"]:
+            self.assertEqual((doc["binding_status"], doc["bound_waybill"]), ("bound", "BL/42"))
+            self.assertNotIn("waybill_error", doc["analysis"])
 
     def test_phytosanitary_document_before_bill_and_missing_fields(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
@@ -2764,11 +2830,50 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(missing["waybill_error"], "missing_bl_number")
         self.assertEqual(db_manager.list_waybills(1, 1), [])
         save("PHYTOSANITARY CERTIFICATE\nCertificate No: PHY-456\nB/L No: BL-123")
+        self.assertEqual(db_manager.list_waybills(1, 1), [])
+        pending = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(pending["binding_status"], "pending")
         save("BILL OF LADING\nB/L No: BL-123\nNet Weight: 100 KGS")
+        db_manager.bind_order_document(1, 1, pending["id"], "existing", "BL-123")
         save("PHYTOSANITARY CERTIFICATE\nB/L No: BL-123")
         waybill = db_manager.list_waybills(1, 1)[0]
         self.assertEqual(waybill["PHYTOSANITARY_NUMBER"], "PHY-456")
         self.assertEqual(waybill["BL_NET_WEIGHT"], "100")
+
+    def test_coo_cleanup_and_manual_waybill_file_deletion(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders (user_id, benchmark_source, quantity_tons,
+                   supplier_price_usd_per_ton, supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+            connection.execute("INSERT INTO waybills (BL_NUMBER, order_id) VALUES ('EXISTING', 1)")
+
+        def certificate(number):
+            doc = db_manager.create_order_related_document(1, 1, "coo.pdf", "application/pdf", b"pdf")
+            db_manager.update_order_related_analysis(doc["id"], 1, 1, {
+                "category": "certificate_of_origin", "fields": {"BL_NUMBER": number},
+            })
+            if number != "EXISTING":
+                db_manager.bind_order_document(1, 1, doc["id"], "create", number)
+            return doc["id"]
+
+        for number in ("NEW", "EXISTING"):
+            doc_id = certificate(number)
+            self.assertEqual(self.request(f"/api/orders/1/related-documents/{doc_id}", "DELETE").code, 200)
+        self.assertEqual([w["BL_NUMBER"] for w in db_manager.list_waybills(1)], ["EXISTING"])
+        self.assertEqual(self.request("/api/orders/1/waybills/EXISTING", "DELETE").code, 200)
+        keep = certificate("KEEP")
+        certificate("BL/42")
+        db_manager.create_waybill_generated_documents(
+            1, 1, "BL/42", [("invoice.pdf", b"pdf"), ("packing.pdf", b"pdf")], "commercial_invoice"
+        )
+        path = "/api/orders/1/waybills/BL%2F42"
+        self.assertEqual(self.request(path, "DELETE").code, 200)
+        self.assertEqual(self.request(path, "DELETE").code, 404)
+        self.assertEqual([doc["id"] for doc in db_manager.list_order_related_documents(1, 1)], [keep])
+        self.assertEqual([w["BL_NUMBER"] for w in db_manager.list_waybills(1)], ["KEEP"])
 
     def test_waybill_documents_merge_and_preserve_order_ownership(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
@@ -2793,6 +2898,7 @@ Gross/Net Weight: 120000/98500 KGS
             "Bill of Lading No: BL-123\nInvoice No: INV-123\nCountry of Origin: Sudan"
         ))
         self.assertEqual(origin["category"], "certificate_of_origin")
+        db_manager.bind_order_document(1, 1, origin_id, "create", "BL-123")
         bill_id, _ = analyze(1, 1, (
             "BILL OF LADING\nB/L No: BL-123\nNet Weight: 100 KGS\nVessel: COTTON STAR"
         ))
@@ -2955,6 +3061,8 @@ Gross/Net Weight: 120000/98500 KGS
         }
         manifest = db_manager.create_order_related_document(1, 1, "manifest.xlsx", "application/vnd.ms-excel", b"x")
         db_manager.update_order_related_analysis(manifest["id"], 1, 1, legacy)
+        self.assertEqual(db_manager.list_waybills(1, 1), [])
+        db_manager.bind_order_document(1, 1, manifest["id"], "create", "BL-FIRST")
         waybill = db_manager.list_waybills(1, 1)[0]
         for field in ("BL_NET_WEIGHT", "GROSS_WEIGHT", "WEIGHT_UNIT", "PACK_NUMBER", "PACK_UNIT"):
             self.assertFalse(waybill[field])
@@ -3034,6 +3142,7 @@ Gross/Net Weight: 120000/98500 KGS
             self.assertEqual(self.request(path, "POST", body(request), headers).code, 500)
         self.assertEqual(db_manager.list_waybills(1, 1)[0]["invoiced_containers"], [])
         self.assertEqual(self.request(path, "POST", body(request), headers).code, 201)
+        self.assertEqual(self.request("/api/orders/1/waybills/BL-1", "DELETE").code, 409)
         self.assertEqual(self.request(path, "POST", body(request), headers).code, 400)
         self.assertEqual(self.request(path, "POST", body({
             **request, "sale_id": str(other_sale_id),
@@ -3350,6 +3459,7 @@ Gross/Net Weight: 120000/98500 KGS
         response = self.request(path, "POST", body(request), headers)
         self.assertEqual(response.code, 201)
         full_over_sale = json.loads(response.read())["document_id"]
+        self.assertEqual(self.request("/api/orders/1/waybills/BL-1", "DELETE").code, 409)
         details = json.loads(self.request("/api/orders/1/documents").read())
         self.assertEqual(next(item for item in details["sales"] if item["id"] == sale_id)["delivered_weight_kg"], "500")
         self.assertEqual(outbound(), 100)
@@ -3771,6 +3881,7 @@ DATE: 11/5/2026
             "fields": {"BL_NUMBER": "BL-OLD-COO", "VOYAGE_NUMBER": "MV"},
             "text": text,
         })
+        db_manager.bind_order_document(1, 1, document["id"], "create", "BL-OLD-COO")
         db_manager.update_waybill(1, 1, "BL-OLD-COO", {
             "VOYAGE_NUMBER": "old", "COO_INOVICE_NUMBER": "old",
             "COO_INVOICE_DATE": "old", "BL_NET_WEIGHT": "500",
@@ -3859,6 +3970,15 @@ DATE: 11/5/2026
         documents = json.loads(response.read())["documents"]
         details = json.loads(self.request("/api/orders/1/documents").read())
         self.assertEqual(len(details["waybills"]), 1)
+        origin = next(d for d in details["related_documents"] if d["filename"] == "origin.pdf")
+        self.assertEqual(origin["binding_status"], "pending")
+        self.assertFalse(details["waybills"][0]["COO_NUMBER"])
+        self.assertEqual(self.request(
+            f"/api/orders/1/related-documents/{origin['id']}/waybill", "PATCH",
+            json.dumps({"mode": "existing", "BL_NUMBER": "BL-101"}).encode(),
+            {"Content-Type": "application/json"},
+        ).code, 200)
+        details = json.loads(self.request("/api/orders/1/documents").read())
         self.assertEqual(details["waybills"][0]["COO_NUMBER"], "COO-1")
         self.assertEqual(details["waybills"][0]["BL_NET_WEIGHT"], "100")
         for document in documents:
@@ -4070,7 +4190,9 @@ DATE: 11/5/2026
                 "Certificate No: PSC-2026-11"
             ),
         ), patch.object(
-            image_analysis, "extract_red_document_text", return_value=["PSC-2026-11"]
+            image_analysis, "extract_phytosanitary_document", return_value={
+                "lines": ["PSC-2026-11"], "phyto_parser": {"template": None},
+            }
         ):
             analysis = pdf_analysis.analyze_pdf_shipping_document(pdf_bytes)
         self.assertEqual(analysis["category"], "phytosanitary_certificate")
@@ -4212,8 +4334,13 @@ DATE: 11/5/2026
             pdf_analysis.analyze_shipping_document_text("CERTIFICATE OF ORIGIN"), result
         )
         db_manager.update_order_related_analysis(document["id"], 1, 1, analysis)
+        db_manager.bind_order_document(1, 1, document["id"], "create", "BL-123")
         waybill = db_manager.list_waybills(1, 1)[0]
         self.assertEqual((waybill["PACK_NUMBER"], waybill["PACK_UNIT"]), ("600", "BALES"))
+        self.assertEqual(
+            (waybill["COO_NUMBER"], waybill["COO_INOVICE_NUMBER"], waybill["COO_INVOICE_DATE"]),
+            ("COO-123", "INV/123", "11/5/2030"),
+        )
         self.assertIn(document["id"], waybill["related_document_ids"])
 
     def test_existing_coo_reanalysis_runs_once_and_retains_link(self):
@@ -4230,6 +4357,7 @@ DATE: 11/5/2026
             "fields": {"BL_NUMBER": "BL-123", "VOYAGE_NUMBER": "old"},
             "text": "old reviewed text",
         })
+        db_manager.bind_order_document(1, 1, document["id"], "create", "BL-123")
         jobs = db_manager.prepare_origin_certificate_reanalysis()
         self.assertEqual(jobs, [(1, 1, document["id"])])
         pending = db_manager.list_order_related_documents(1, 1)[0]
@@ -4261,6 +4389,8 @@ DATE: 11/5/2026
             "BL_NUMBER": "BL-OLD", "VOYAGE_NUMBER": "original"
         }, "text": "old text"}
         db_manager.update_order_related_analysis(doc["id"], 1, 1, original)
+        db_manager.bind_order_document(1, 1, doc["id"], "create", "BL-OLD")
+        original = db_manager.list_order_related_documents(1, 1)[0]["analysis"]
         jobs = db_manager.prepare_origin_certificate_reanalysis()
         with patch.object(api_server, "analyze_image_shipping_document", side_effect=RuntimeError("test failure")):
             api_server.resume_pending_document_analysis(jobs, "en")

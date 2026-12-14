@@ -1340,10 +1340,17 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             if number is not None:
                 waybill = db_manager.update_waybill(user_id, order_id, number, fields)
+            elif fields.keys() == {"mode", "BL_NUMBER"}:
+                waybill = db_manager.bind_order_document(
+                    user_id, order_id, document_id, fields["mode"], fields["BL_NUMBER"]
+                )
             else:
                 waybill = db_manager.upsert_waybill(
                     user_id, order_id, document_id, fields
                 )
+        except db_manager.WaybillBindingError as exc:
+            self._send_error_json(409, str(exc), self._t(f"waybill.{exc}"))
+            return
         except ValueError:
             self._send_error_json(
                 400, "invalid_waybill", self._t("waybill.invalid")
@@ -1520,6 +1527,20 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._send_error_json(404, "invoice_not_found", self._t("sale_invoice.not_found"))
             return
         self._send_json({"ok": True})
+
+    def _handle_delete_waybill(self, user_id, order_id, number):
+        try:
+            deleted = db_manager.delete_waybill(user_id, order_id, number)
+        except db_manager.DatabaseError:
+            logging.exception("Could not delete waybill for order %s", order_id)
+            self._send_error_json(500, "database_error", self._t("request.delete_failed"))
+            return
+        if deleted is None:
+            self._send_error_json(404, "waybill_not_found", self._t("waybill.not_found"))
+        elif not deleted:
+            self._send_error_json(409, "waybill_in_use", self._t("waybill.in_use"))
+        else:
+            self._send_json({"ok": True})
 
     def _handle_delete_related_document(self, user_id, order_id, document_id):
         try:
@@ -2371,7 +2392,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             r"([1-9][0-9]*)/waybill",
             parsed.path,
         )
-        if waybill_match is not None:
+        if waybill_match is not None and all(int(value) < 2 ** 63 for value in waybill_match.groups()):
             user = self._require_user()
             if user is not None:
                 self._handle_update_waybill(
@@ -2423,6 +2444,16 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         parsed = urlsplit(self.path)
+        number_match = re.fullmatch(
+            r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)", parsed.path
+        )
+        if number_match is not None and int(number_match.group(1)) < 2 ** 63:
+            user = self._require_user()
+            if user is not None:
+                self._handle_delete_waybill(
+                    user[0], int(number_match.group(1)), unquote(number_match.group(2))
+                )
+            return
         invoice_match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/sale-invoices/([1-9][0-9]{0,18})", parsed.path
         )

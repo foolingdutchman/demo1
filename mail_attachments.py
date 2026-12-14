@@ -244,7 +244,9 @@ def link_in_transaction(connection, user_id, attachment_id, order_id, number=Non
          attachment["content_type"], len(attachment["content"]), attachment["content"]),
     )
     document_id = cursor.lastrowid
-    db_manager._merge_recognized_waybill(connection, user_id, order_id, document_id, analysis)
+    db_manager._merge_recognized_waybill(
+        connection, user_id, order_id, document_id, analysis, allow_create=new_order
+    )
     if analysis.get("waybill_error"):
         raise AttachmentError(analysis["waybill_error"])
     connection.execute(

@@ -787,6 +787,10 @@ def initialize_waybills(connection):
         connection.execute(
             "ALTER TABLE waybills ADD COLUMN updated_sequence INTEGER NOT NULL DEFAULT 0"
         )
+    if "created_by_coo" not in columns:
+        connection.execute(
+            "ALTER TABLE waybills ADD COLUMN created_by_coo INTEGER NOT NULL DEFAULT 0"
+        )
     connection.execute(
         """CREATE TABLE IF NOT EXISTS waybill_documents (
             related_document_id INTEGER NOT NULL PRIMARY KEY,
@@ -1419,8 +1423,9 @@ def list_order_related_documents(user_id, order_id):
         rows = connection.execute(
             """SELECT id, filename, content_type, size_bytes, category,
                       analysis_json, analysis_status, summary, recognized_text,
-                      created_at
-               FROM order_related_documents
+                      created_at, wd.BL_NUMBER
+               FROM order_related_documents d
+               LEFT JOIN waybill_documents wd ON wd.related_document_id = d.id
                WHERE user_id = ? AND order_id = ?
                ORDER BY id DESC""",
             (user_id, order_id),
@@ -1439,6 +1444,7 @@ def list_order_related_documents(user_id, order_id):
                 "summary",
                 "recognized_text",
                 "created_at",
+                "bound_waybill",
             ),
             row,
         ))
@@ -1451,6 +1457,11 @@ def list_order_related_documents(user_id, order_id):
         except json.JSONDecodeError:
             document["analysis"] = None
             document.pop("analysis_json", None)
+        if document["analysis_status"] == "complete" and document["analysis"] is not None:
+            if document["bound_waybill"]:
+                document["binding_status"] = "bound"
+            elif document["category"] != "bill_of_lading":
+                document["binding_status"] = "pending"
         documents.append(document)
     return documents
 
@@ -1478,13 +1489,9 @@ WAYBILL_FIELDS = (
 )
 
 
-def _merge_recognized_waybill(connection, user_id, order_id, document_id, analysis):
+def _merge_recognized_waybill(connection, user_id, order_id, document_id, analysis, *, allow_create=False):
     category = analysis.get("category")
-    if category not in (
-        "bill_of_lading", "certificate_of_origin", "phytosanitary_certificate",
-        "fumigation_certificate", "warehouse_manifest",
-    ):
-        return
+    analysis.pop("waybill_error", None)
     fields = analysis.get("fields") or {}
     recognized = analysis.get("waybill") or fields
     number = str(recognized.get("BL_NUMBER")
@@ -1492,12 +1499,22 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
     if not number:
         analysis["waybill_error"] = "missing_bl_number"
         return
+    linked = connection.execute(
+        "SELECT BL_NUMBER FROM waybill_documents WHERE related_document_id = ?",
+        (document_id,),
+    ).fetchone()
+    if linked and linked[0] != number:
+        analysis["waybill_error"] = "bl_number_conflict"
+        return
     existing = connection.execute(
         "SELECT order_id, WAREHOUSE_RECEIPT_JSON FROM waybills WHERE BL_NUMBER = ?", (
             number,)
     ).fetchone()
     if existing and existing[0] != order_id:
         analysis["waybill_error"] = "bl_number_conflict"
+        return
+    if not existing and category != "bill_of_lading" and not allow_create:
+        analysis["waybill_error"] = "unmatched_number"
         return
     if category == "warehouse_manifest" and existing and existing[1] and (
         json.loads(existing[1]) != analysis.get("warehouse_receipt")
@@ -1514,13 +1531,6 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
         ).fetchone():
             analysis["waybill_error"] = "warehouse_transfer_locked"
             return
-    linked = connection.execute(
-        "SELECT BL_NUMBER FROM waybill_documents WHERE related_document_id = ?",
-        (document_id,),
-    ).fetchone()
-    if category == "certificate_of_origin" and linked and linked[0] != number:
-        analysis["waybill_error"] = "bl_number_conflict"
-        return
     order = connection.execute(
         "SELECT product, origin FROM orders WHERE id = ? AND user_id = ?",
         (order_id, user_id),
@@ -1539,7 +1549,7 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
         values = {
             "PHYTOSANITARY_NUMBER": str(fields.get("certificate_number") or "").strip()
         }
-    else:
+    elif category in ("bill_of_lading", "certificate_of_origin", "fumigation_certificate"):
         values = {
             field: str(
                 recognized.get(field) or fields.get(
@@ -1550,18 +1560,23 @@ def _merge_recognized_waybill(connection, user_id, order_id, document_id, analys
         if category == "certificate_of_origin":
             values["COO_NUMBER"] = str(fields.get(
                 "certificate_number") or "").strip()
-    names = tuple(values)
+    else:
+        # Other uploads can be linked without importing unrelated fields.
+        values = {}
+    insert = {
+        "BL_NUMBER": number, "order_id": order_id, "product": order[0], "origin": order[1],
+        "created_by_coo": category == "certificate_of_origin", **values,
+    }
+    updates = [f"{field} = COALESCE(NULLIF(excluded.{field}, ''), waybills.{field})" for field in values]
+    updates.extend(["updated_at = CURRENT_TIMESTAMP", "updated_sequence = excluded.updated_sequence"])
     connection.execute(
         f"""INSERT INTO waybills
-            (BL_NUMBER, order_id, product, origin, {', '.join(names)}, updated_sequence)
-            VALUES (?, ?, ?, ?, {', '.join('?' for _ in names)},
+            ({', '.join(insert)}, updated_sequence)
+            VALUES ({', '.join('?' for _ in insert)},
                     (SELECT COALESCE(MAX(updated_sequence), 0) + 1
                      FROM waybills WHERE order_id = ?))
-            ON CONFLICT(BL_NUMBER) DO UPDATE SET
-            {', '.join(f"{field} = COALESCE(NULLIF(excluded.{field}, ''), waybills.{field})" for field in names)},
-            updated_at = CURRENT_TIMESTAMP, updated_sequence = excluded.updated_sequence""",
-        (number, order_id, *order, *(values[field]
-         for field in names), order_id),
+            ON CONFLICT(BL_NUMBER) DO UPDATE SET {', '.join(updates)}""",
+        (*insert.values(), order_id),
     )
     connection.execute(
         """INSERT INTO waybill_documents (related_document_id, BL_NUMBER)
@@ -1633,6 +1648,50 @@ def backfill_origin_certificate_waybills(connection):
     connection.execute(
         "INSERT INTO data_migrations (name) VALUES (?)", (migration,))
     return updated
+
+
+class WaybillBindingError(ValueError):
+    pass
+
+
+def bind_order_document(user_id, order_id, document_id, mode, number):
+    number = number.strip()
+    if mode not in ("existing", "create") or not number or any(ord(c) < 32 for c in number):
+        raise ValueError("Invalid waybill selection")
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            """SELECT d.analysis_json, d.category, d.analysis_status, wd.BL_NUMBER
+               FROM order_related_documents d JOIN orders o ON o.id = d.order_id
+               LEFT JOIN waybill_documents wd ON wd.related_document_id = d.id
+               WHERE d.id = ? AND d.order_id = ? AND d.user_id = ? AND o.user_id = ?""",
+            (document_id, order_id, user_id, user_id),
+        ).fetchone()
+        if not row:
+            return None
+        raw, category, status, linked = row
+        if linked or status != "complete" or not raw or category == "bill_of_lading":
+            raise WaybillBindingError("binding_unavailable")
+        if mode == "create" and connection.execute(
+            "SELECT 1 FROM waybills WHERE BL_NUMBER = ?", (number,)
+        ).fetchone():
+            raise WaybillBindingError("number_taken")
+        analysis = json.loads(raw)
+        analysis["fields"] = {**(analysis.get("fields") or {}), "BL_NUMBER": number}
+        if analysis.get("waybill") is not None:
+            analysis["waybill"]["BL_NUMBER"] = number
+        if "bl_number" in (analysis.get("warehouse_receipt") or {}):
+            analysis["warehouse_receipt"]["bl_number"] = number
+        _merge_recognized_waybill(
+            connection, user_id, order_id, document_id, analysis, allow_create=mode == "create"
+        )
+        if analysis.get("waybill_error"):
+            raise WaybillBindingError(analysis["waybill_error"])
+        connection.execute(
+            "UPDATE order_related_documents SET analysis_json = ? WHERE id = ?",
+            (json.dumps(analysis, ensure_ascii=False, allow_nan=False), document_id),
+        )
+        return get_waybill(connection, number)
 
 
 def upsert_waybill(user_id, order_id, related_document_id, fields):
@@ -2115,6 +2174,51 @@ def delete_goods_transfers(connection, user_id, order_id, sale_id=None, document
     return len(rows)
 
 
+def _delete_unused_waybill(connection, user_id, order_id, number):
+    return connection.execute(
+        """DELETE FROM waybills
+           WHERE BL_NUMBER = ? AND order_id = ?
+             AND EXISTS (SELECT 1 FROM orders WHERE id = waybills.order_id AND user_id = ?)
+             AND WAREHOUSE_RECEIPT_JSON IS NULL
+             AND NOT EXISTS (SELECT 1 FROM waybill_documents WHERE BL_NUMBER = waybills.BL_NUMBER)
+             AND NOT EXISTS (SELECT 1 FROM sale_waybills WHERE BL_NUMBER = waybills.BL_NUMBER)
+             AND NOT EXISTS (SELECT 1 FROM goods_transfers WHERE BL_NUMBER = waybills.BL_NUMBER)
+             AND NOT EXISTS (SELECT 1 FROM sale_invoices WHERE BL_NUMBER = waybills.BL_NUMBER)""",
+        (number, order_id, user_id),
+    ).rowcount
+
+
+def delete_waybill(user_id, order_id, number):
+    from sale_manager import remove_waybill_allocations
+
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        if not connection.execute(
+            """SELECT 1 FROM waybills w JOIN orders o ON o.id = w.order_id
+               WHERE w.BL_NUMBER = ? AND w.order_id = ? AND o.user_id = ?""",
+            (number, order_id, user_id),
+        ).fetchone():
+            return None
+        if connection.execute(
+            """SELECT 1 FROM goods_transfers WHERE BL_NUMBER = ?
+               UNION ALL SELECT 1 FROM sale_invoices WHERE BL_NUMBER = ?""",
+            (number, number),
+        ).fetchone():
+            return 0
+        remove_waybill_allocations(connection, user_id, order_id, number)
+        connection.execute(
+            """DELETE FROM order_related_documents
+               WHERE user_id = ? AND order_id = ? AND id IN (
+                   SELECT related_document_id FROM waybill_documents WHERE BL_NUMBER = ?
+               )""",
+            (user_id, order_id, number),
+        )
+        connection.execute("DELETE FROM waybill_documents WHERE BL_NUMBER = ?", (number,))
+        return connection.execute(
+            "DELETE FROM waybills WHERE order_id = ? AND BL_NUMBER = ?", (order_id, number)
+        ).rowcount
+
+
 def delete_order_related_document(user_id, order_id, document_id):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -2126,6 +2230,14 @@ def delete_order_related_document(user_id, order_id, document_id):
             return 0
         if delete_goods_transfers(connection, user_id, order_id, document_id=document_id):
             return 1
+        coo_waybill = connection.execute(
+            """SELECT w.BL_NUMBER FROM order_related_documents d
+               JOIN waybill_documents wd ON wd.related_document_id = d.id
+               JOIN waybills w ON w.BL_NUMBER = wd.BL_NUMBER AND w.order_id = d.order_id
+               WHERE d.id = ? AND d.order_id = ? AND d.user_id = ?
+                 AND d.category = 'certificate_of_origin' AND w.created_by_coo = 1""",
+            (document_id, order_id, user_id),
+        ).fetchone()
         connection.execute(
             """DELETE FROM waybill_documents WHERE related_document_id IN (
                    SELECT id FROM order_related_documents
@@ -2138,6 +2250,8 @@ def delete_order_related_document(user_id, order_id, document_id):
                WHERE id = ? AND user_id = ? AND order_id = ?""",
             (document_id, user_id, order_id),
         )
+        if cursor.rowcount and coo_waybill:
+            _delete_unused_waybill(connection, user_id, order_id, coo_waybill[0])
         return cursor.rowcount
 
 

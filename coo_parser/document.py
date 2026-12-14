@@ -16,9 +16,8 @@ SUDAN_COO_V1 = {
     "customs_verification": (0.69, 0.72, 0.975, 0.96),
 }
 
-# Table columns for the sample layout, relative to the goods_table crop.
-# These are approximate and should be calibrated on representative scans.
-GOODS_COLUMNS = {
+# Column coordinates are relative to the goods_table crop.
+GOODS_COLUMNS_V1 = {
     "item_no": (0.00, 0.00, 0.09, 1.00),
     "marks": (0.09, 0.00, 0.22, 1.00),
     "description": (0.22, 0.00, 0.42, 1.00),
@@ -26,6 +25,17 @@ GOODS_COLUMNS = {
     "origin_criterion": (0.57, 0.00, 0.66, 1.00),
     "weight_quantity": (0.66, 0.00, 0.84, 1.00),
     "invoice": (0.84, 0.00, 1.00, 1.00),
+}
+
+# V2: measured inside the rectified border, not on the original page.
+GOODS_COLUMNS = {
+    "item_no": (0.00, 0.00, 0.079, 1.00),
+    "marks": (0.079, 0.00, 0.275, 1.00),
+    "description": (0.275, 0.00, 0.500, 1.00),
+    "hs_code": (0.500, 0.00, 0.604, 1.00),
+    "origin_criterion": (0.604, 0.00, 0.706, 1.00),
+    "weight_quantity": (0.706, 0.00, 0.883, 1.00),
+    "invoice": (0.883, 0.00, 1.00, 1.00),
 }
 
 SUDAN_COO_V2 = {
