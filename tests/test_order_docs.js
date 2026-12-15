@@ -317,7 +317,7 @@ test("waybill detail table scrolls horizontally instead of wrapping fields", () 
 		page,
 		/\.waybill-table th, \.waybill-table td \{[^}]*white-space: nowrap;/,
 	);
-	assert.match(page, /order_docs\.js\?v=20261214-related-docs/);
+	assert.match(page, /order_docs\.js\?v=20261215-obl2/);
 	assert.match(page, /id="order-sales-list"[^>]*><\/div>\s*<div[^>]*id="order-related-docs"/);
 });
 
@@ -513,7 +513,17 @@ test("recognized phytosanitary documents show uploaded status and red-number war
 								raw_ocr_by_region: { manifest: "BL.NO:PSN0116984" },
 							} } },
 						{ id: 2, filename: "bill.pdf", analysis_status: "complete",
-							category: "bill_of_lading" },
+							category: "bill_of_lading", analysis: { obl_parser: {
+								conflicting_fields: ["BL_NUMBER"], raw_ocr_by_region: { vessel: "FOLK YANBU" },
+							} } },
+						{ id: 3, filename: "totals.pdf", analysis_status: "complete",
+							category: "bill_of_lading", analysis: { obl_parser: {
+								withheld_fields: ["PACK_NUMBER"], package_candidates: ["2063 BAGS", "2400 BAGS"],
+							} } },
+						{ id: 4, filename: "continued.pdf", analysis_status: "complete",
+							category: "bill_of_lading", analysis: { obl_parser: {
+								withheld_fields: ["GROSS_WEIGHT"],
+							} } },
 					],
 				};
 			},
@@ -534,7 +544,16 @@ test("recognized phytosanitary documents show uploaded status and red-number war
 	const dialog = document.body.children.at(-1).children[0];
 	const details = dialog.children.find(child => child.textContent === "order.document.phyto_fields");
 	assert.equal(JSON.parse(details.children[0].value).raw_ocr_by_region.manifest, "BL.NO:PSN0116984");
-	assert.equal(items[1].children.length, 4);
+	dialog.children.at(-1).children[0].events.click();
+	assert.equal(items[1].children.at(-2).textContent, "order.document.obl_conflict");
+	assert.equal(items[2].children.at(-2).textContent, "order.document.obl_packages_conflict");
+	assert.equal(items[3].children.at(-2).textContent, "order.document.obl_continued");
+	const billReview = items[1].children.at(-1).children[0];
+	assert.equal(billReview.textContent, "order.document.obl_review");
+	billReview.events.click();
+	const billDialog = document.body.children.at(-1).children[0];
+	const billDetails = billDialog.children.find(child => child.textContent === "order.document.obl_fields");
+	assert.equal(JSON.parse(billDetails.children[0].value).raw_ocr_by_region.vessel, "FOLK YANBU");
 });
 
 test("sales contracts show every order sale and download its PDF", async () => {

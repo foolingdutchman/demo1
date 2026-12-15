@@ -173,6 +173,8 @@ def review_missing_fields(analysis, pages):
     required = REQUIRED_FIELDS.get(category, set())
     existing = analysis.get("fields") or {}
     missing = {field for field in required if not existing.get(field)}
+    missing.difference_update(analysis.get("obl_parser", {}).get("conflicting_fields", []))
+    missing.difference_update(analysis.get("obl_parser", {}).get("withheld_fields", []))
     if not missing:
         return analysis
     crops = [

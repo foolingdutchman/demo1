@@ -5,7 +5,7 @@ from io import BytesIO
 
 from i18n import translate
 from docs_analysis.document_ai import analyze_document
-from docs_analysis.package_extraction import coo_package_pairs
+from docs_analysis.package_extraction import coo_package_pairs, extract_package_pairs
 
 
 PDF_EXTENSIONS = {".pdf"}
@@ -450,6 +450,8 @@ def _split_line_field_candidates(text):
                 if known_labels.search(value):
                     break
                 candidate = value.strip(" :\t")
+                if field == "BL_NUMBER" and extract_package_pairs(candidate):
+                    break
                 if field in {"BL_NET_WEIGHT", "GROSS_WEIGHT"}:
                     candidate = re.sub(r"[Oo]", "0", candidate)
                 if validators[field](candidate):
@@ -812,7 +814,11 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
         _layout_document_text(page) for page in combined_pages
     ).strip()
     analysis = analyze_shipping_document_text(combined_text, combined_pages)
-    if analysis["category"] == "certificate_of_origin":
+    if analysis["category"] == "bill_of_lading":
+        from docs_analysis.bill_of_lading_ocr import enrich_bill_of_lading
+        # PDF points and OCR pixels must not be mixed for spatial grouping.
+        analysis = enrich_bill_of_lading(analysis, ocr_pages or pages)
+    elif analysis["category"] == "certificate_of_origin":
         from docs_analysis.image_analysis import extract_coo_document
         analysis = enrich_origin_certificate(
             analysis, extract_coo_document(pdf_bytes, ".pdf")

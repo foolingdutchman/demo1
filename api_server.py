@@ -83,6 +83,7 @@ DOCUMENT_BELONGING = {"payment", "receipt"}
 
 
 def analyze_sale_receipt_upload(user_id, upload_id):
+    upload = None
     try:
         upload = db_manager.get_sale_receipt_upload(upload_id, user_id)
         if upload is None:
@@ -93,13 +94,15 @@ def analyze_sale_receipt_upload(user_id, upload_id):
         db_manager.complete_sale_receipt_analysis(upload_id, user_id, analysis)
     except Exception:
         logging.exception("Could not analyze sale receipt upload %s", upload_id)
-        db_manager.fail_sale_receipt_analysis(upload_id, user_id)
+        if upload is not None:
+            db_manager.discard_financial_upload("receipts", user_id, upload["sale_id"], upload_id)
     finally:
         with ANALYZING_RELATED_DOCUMENTS_LOCK:
             ANALYZING_RECEIPTS.discard(upload_id)
 
 
 def analyze_order_payment_upload(user_id, upload_id):
+    upload = None
     try:
         upload = db_manager.get_order_payment_upload(upload_id, user_id)
         if upload is None:
@@ -110,7 +113,8 @@ def analyze_order_payment_upload(user_id, upload_id):
         db_manager.complete_order_payment_analysis(upload_id, user_id, analysis)
     except Exception:
         logging.exception("Could not analyze order payment upload %s", upload_id)
-        db_manager.fail_order_payment_analysis(upload_id, user_id)
+        if upload is not None:
+            db_manager.discard_financial_upload("payments", user_id, upload["order_id"], upload_id)
 
 
 def analyze_related_document(user_id, order_id, document_id, locale):
@@ -2444,6 +2448,27 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         parsed = urlsplit(self.path)
+        for kind, parent_id in (
+            ("receipts", self._sale_receipts_match(parsed.path)),
+            ("payments", self._order_payments_match(parsed.path)),
+        ):
+            if parent_id is None or not re.search(rf"/{kind}/[0-9]+$", parsed.path):
+                continue
+            user = self._require_user()
+            if user is None:
+                return
+            upload_id = int(parsed.path.rsplit("/", 1)[1])
+            try:
+                if upload_id < 2 ** 63 and db_manager.discard_financial_upload(
+                    kind, user[0], parent_id, upload_id
+                ):
+                    self._send_json({"ok": True})
+                else:
+                    self._send_error_json(404, "file_not_found", self._t("request.file_not_found"))
+            except db_manager.DatabaseError:
+                logging.exception("Could not discard %s upload %s", kind, upload_id)
+                self._send_error_json(500, "database_error", self._t("request.delete_failed"))
+            return
         number_match = re.fullmatch(
             r"/api/orders/([1-9][0-9]{0,18})/waybills/([^/]+)", parsed.path
         )
@@ -2519,6 +2544,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
 def main():
     db_manager.initialize_database()
+    db_manager.purge_abandoned_financial_uploads()
     pending = db_manager.prepare_origin_certificate_reanalysis()
     address = (SERVER_HOST, SERVER_PORT)
     server = HTTPServer(address, ApiHandler)

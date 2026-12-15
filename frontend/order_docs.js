@@ -206,7 +206,7 @@ async function initOrderDocumentsPage() {
 		function appendRelatedFileActions(item, file) {
 			const fileActions = document.createElement("div");
 			fileActions.className = "actions related-file-actions";
-			if (file.analysis?.document_ai || file.analysis?.coo_parser || file.analysis?.phyto_parser || (
+			if (file.analysis?.document_ai || file.analysis?.coo_parser || file.analysis?.phyto_parser || file.analysis?.obl_parser || (
 				file.analysis?.suggested_fields?.BL_NUMBER
 				&& !file.analysis?.fields?.BL_NUMBER && !file.analysis?.waybill?.BL_NUMBER
 			)) {
@@ -214,7 +214,8 @@ async function initOrderDocumentsPage() {
 				review.type = "button";
 				review.className = "secondary";
 				review.textContent = App.t(
-					file.analysis?.phyto_parser ? "order.document.phyto_review"
+					file.analysis?.obl_parser ? "order.document.obl_review"
+						: file.analysis?.phyto_parser ? "order.document.phyto_review"
 						: file.analysis?.coo_parser ? "order.document.coo_review"
 						: "mail.view_analysis",
 				);
@@ -386,6 +387,17 @@ async function initOrderDocumentsPage() {
 						const warning = document.createElement("div");
 						warning.className = "notice";
 						warning.textContent = App.t("order.document.coo_review_warning");
+						item.append(warning);
+					}
+					const obl = file.analysis?.obl_parser;
+					if (obl && (obl.review_reason || obl.conflicting_fields?.length || obl.withheld_fields?.length)) {
+						const warning = document.createElement("div");
+						warning.className = "notice";
+						warning.textContent = App.t(obl.conflicting_fields?.length
+							? "order.document.obl_conflict"
+							: obl.package_candidates ? "order.document.obl_packages_conflict"
+							: obl.withheld_fields?.length ? "order.document.obl_continued"
+							: "order.document.obl_fallback");
 						item.append(warning);
 					}
 					const phyto = file.analysis?.phyto_parser;
@@ -797,16 +809,18 @@ async function initOrderDocumentsPage() {
 			suggestionLabel.append(suggestion);
 		}
 		let cooDetails;
-		if (file.analysis?.coo_parser || file.analysis?.phyto_parser) {
+		if (file.analysis?.coo_parser || file.analysis?.phyto_parser || file.analysis?.obl_parser) {
+			const obl = file.analysis.obl_parser;
 			const phyto = file.analysis.phyto_parser;
 			cooDetails = document.createElement("label");
 			cooDetails.className = "review-field";
-			cooDetails.textContent = App.t(phyto ? "order.document.phyto_fields" : "order.document.coo_fields");
+			cooDetails.textContent = App.t(obl ? "order.document.obl_fields"
+				: phyto ? "order.document.phyto_fields" : "order.document.coo_fields");
 			const details = document.createElement("textarea");
 			details.readOnly = true;
 			details.rows = 12;
-			details.value = JSON.stringify(phyto || file.analysis.coo_parser, (key, value) =>
-				!phyto && ["raw_ocr_by_region", "ocr_items_by_region"].includes(key) ? undefined : value, 2);
+			details.value = JSON.stringify(obl || phyto || file.analysis.coo_parser, (key, value) =>
+				!obl && !phyto && ["raw_ocr_by_region", "ocr_items_by_region"].includes(key) ? undefined : value, 2);
 			cooDetails.append(details);
 		}
 		let documentAiDetails;

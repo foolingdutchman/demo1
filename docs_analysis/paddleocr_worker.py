@@ -20,8 +20,8 @@ def _bbox(value):
     if array.size == 0:
         return None
     if array.ndim == 1 and len(array) == 4:
-        left, top, width, height = array.tolist()
-        return [float(left), float(top), float(left + width), float(top + height)]
+        # Paddle's rec_boxes and block_bbox already contain right/bottom coordinates.
+        return array.tolist()
     if array.ndim == 2 and array.shape[1] >= 2:
         return [
             float(array[:, 0].min()), float(array[:, 1].min()),
@@ -322,8 +322,9 @@ def _ocr_page(ocr, image_path, page_number):
 
 
 def main():
-    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in ("--coo", "--phyto", "--red")):
-        raise SystemExit("Usage: paddleocr_worker.py IMAGE OUTPUT [--coo|--phyto|--red]")
+    modes = ("--coo", "--phyto", "--red", "--receipt")
+    if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in modes):
+        raise SystemExit("Usage: paddleocr_worker.py IMAGE OUTPUT [--coo|--phyto|--red|--receipt]")
     source_path = Path(sys.argv[1])
     output_path = Path(sys.argv[2])
     if len(sys.argv) == 4 and sys.argv[3] in ("--coo", "--phyto"):
@@ -378,20 +379,23 @@ def main():
     layout_error = None
     structure = None
     try:
-        structure = PPStructureV3(
-            lang="ch", use_doc_orientation_classify=False,
-            use_doc_unwarping=False, use_textline_orientation=True,
-            use_seal_recognition=False, use_table_recognition=True,
-            use_chart_recognition=False, use_formula_recognition=False,
-            use_region_detection=True, layout_threshold=0.25,
-            layout_nms=True, layout_unclip_ratio=1.0,
-            text_det_limit_side_len=1920, text_det_limit_type="max",
-            text_det_thresh=0.2, text_det_box_thresh=0.4,
-            text_det_unclip_ratio=1.5, text_rec_score_thresh=0.3,
-        )
-        analyze_page = lambda path, number: _structure_page(structure, path, number)
+        if sys.argv[3:] != ["--receipt"]:
+            structure = PPStructureV3(
+                lang="ch", use_doc_orientation_classify=False,
+                use_doc_unwarping=False, use_textline_orientation=True,
+                use_seal_recognition=False, use_table_recognition=True,
+                use_chart_recognition=False, use_formula_recognition=False,
+                use_region_detection=True, layout_threshold=0.25,
+                layout_nms=True, layout_unclip_ratio=1.0,
+                text_det_limit_side_len=1920, text_det_limit_type="max",
+                text_det_thresh=0.2, text_det_box_thresh=0.4,
+                text_det_unclip_ratio=1.5, text_rec_score_thresh=0.3,
+            )
     except Exception as error:
         layout_error = f"{type(error).__name__}: {error}"
+    if structure is not None:
+        analyze_page = lambda path, number: _structure_page(structure, path, number)
+    else:
         ocr = PaddleOCR(
             lang="ch", use_doc_orientation_classify=False,
             use_doc_unwarping=False, use_textline_orientation=False,

@@ -2915,17 +2915,46 @@ def complete_sale_receipt_analysis(upload_id, user_id, analysis):
         return cursor.rowcount
 
 
-def fail_sale_receipt_analysis(upload_id, user_id):
+_FINANCIAL_UPLOADS = {
+    "receipts": ("sale_receipt_uploads", "sale_id"),
+    "payments": ("order_payment_uploads", "order_id"),
+}
+
+
+def purge_abandoned_financial_uploads():
+    # A crashed browser may never send the pagehide cancellation.
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
-        connection.execute(
-            """UPDATE sale_receipt_uploads SET analysis_status = 'failed'
-               WHERE id = ? AND user_id = ? AND analysis_status = 'pending'""",
-            (upload_id, user_id),
-        )
+        for table, _ in _FINANCIAL_UPLOADS.values():
+            rows = connection.execute(
+                f"""DELETE FROM {table}
+                    WHERE analysis_status = 'failed'
+                       OR (analysis_status IN ('pending', 'complete')
+                           AND created_at < datetime('now', '-1 day'))
+                    RETURNING source_upload_id, user_id"""
+            ).fetchall()
+            connection.executemany("DELETE FROM uploads WHERE id = ? AND user_id = ?", rows)
+
+
+def discard_financial_upload(kind, user_id, parent_id, upload_id):
+    table, parent = _FINANCIAL_UPLOADS[kind]
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            f"""DELETE FROM {table}
+                WHERE id = ? AND user_id = ? AND {parent} = ?
+                  AND analysis_status IN ('pending', 'complete', 'failed')
+                RETURNING source_upload_id""",
+            (upload_id, user_id, parent_id),
+        ).fetchone()
+        if row is None:
+            return False
+        connection.execute("DELETE FROM uploads WHERE id = ? AND user_id = ?", (row[0], user_id))
+        return True
 
 
 def confirm_sale_receipt(user_id, sale_id, upload_id, receipt):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
         upload = connection.execute(
             """SELECT source_upload_id, source_filename, analysis_status
                FROM sale_receipt_uploads
@@ -3115,17 +3144,9 @@ def complete_order_payment_analysis(upload_id, user_id, analysis):
         ).rowcount
 
 
-def fail_order_payment_analysis(upload_id, user_id):
-    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
-        connection.execute(
-            """UPDATE order_payment_uploads SET analysis_status = 'failed'
-               WHERE id = ? AND user_id = ? AND analysis_status = 'pending'""",
-            (upload_id, user_id),
-        )
-
-
 def confirm_order_payment(user_id, order_id, upload_id, payment):
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
         upload = connection.execute(
             """SELECT source_upload_id, source_filename, analysis_status
                FROM order_payment_uploads

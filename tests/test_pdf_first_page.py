@@ -134,6 +134,7 @@ class PdfOcrDocumentAiTests(unittest.TestCase):
                         self.assertEqual(len(result["pages"]), 1)
                         self.assertTrue(all(page["items"] for page in result["pages"]))
                         self.assertEqual(result["pages"][0]["layout_provider"], "PP-StructureV3")
+                        self.assertEqual(result["pages"][0]["items"][0]["bbox"], [1, 1, 50, 20])
                         self.assertEqual(result["pages"][0]["blocks"][0]["role"], "title")
                         self.assertEqual(result["pages"][0]["tables"][0]["rows"][1]["cells"][0]["text"], "Cotton")
                         self.assertGreaterEqual(len(result["pages"][0]["review_crops"]), 1)

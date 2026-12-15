@@ -283,16 +283,14 @@ async function renderSaleReceipts(sale, next, refresh) {
 		App.setNotice("");
 		const body = new FormData();
 		body.append("file", file);
+		showReceiptAnalysisLoading();
 		try {
-			await App.api(`/api/sales/${sale.id}/receipts`, {
-				method: "POST", body,
-			});
-			showReceiptAnalysisLoading();
-			await pollSaleReceipts(sale, next, refresh);
+			await reviewFinancialUpload(`/api/sales/${sale.id}/receipts`, body, "receipt", next,
+				(current, bindReview) => showReceiptReview(current, bindReview, refresh));
 		} catch (error) {
-			App.setNotice(error.message);
 			handleUnauthorized(error, next);
 		} finally {
+			document.getElementById("receipt-analysis-loading")?.remove();
 			upload.disabled = false;
 			input.value = "";
 		}
@@ -337,15 +335,6 @@ async function renderSaleReceipts(sale, next, refresh) {
 		container.replaceChildren();
 		container.textContent = App.t("receipt.empty");
 	}
-	for (const pending of (data.uploads || []).filter(
-		(item) => item.analysis_status === "complete"
-	)) {
-		showReceiptReview(pending, sale, next, refresh);
-	}
-	if ((data.uploads || []).some((item) => item.analysis_status === "pending")) {
-		showReceiptAnalysisLoading();
-		setTimeout(() => pollSaleReceipts(sale, next, refresh), 1000);
-	}
 	return data;
 }
 
@@ -365,29 +354,7 @@ function showReceiptAnalysisLoading() {
 	document.body.append(overlay);
 }
 
-async function pollSaleReceipts(sale, next, refresh) {
-	try {
-		const data = await App.api(`/api/sales/${sale.id}/receipts`);
-		const pending = (data.uploads || []).some((item) => item.analysis_status === "pending");
-		const failed = (data.uploads || []).find((item) => item.analysis_status === "failed");
-		const complete = (data.uploads || []).find((item) => item.analysis_status === "complete");
-		if (pending) {
-			setTimeout(() => pollSaleReceipts(sale, next, refresh), 1000);
-			return;
-		}
-		document.getElementById("receipt-analysis-loading")?.remove();
-		if (failed) {
-			App.setNotice(App.t("receipt.analysis_failed"));
-		} else if (complete) {
-			showReceiptReview(complete, sale, next, refresh);
-		}
-	} catch (error) {
-		document.getElementById("receipt-analysis-loading")?.remove();
-		handleUnauthorized(error, next);
-	}
-}
-
-function showReceiptReview(upload, sale, next, refresh) {
+function showReceiptReview(upload, bindReview, refresh) {
 	if (document.getElementById(`receipt-review-${upload.id}`)) return;
 	const overlay = document.createElement("div");
 	overlay.id = `receipt-review-${upload.id}`;
@@ -413,7 +380,10 @@ function showReceiptReview(upload, sale, next, refresh) {
 		input.required = true;
 		input.value = recognized[name] || "";
 		if (name === "receipt_date") input.type = "date";
-		if (name === "amount") input.type = "number";
+		if (name === "amount") {
+			input.type = "number";
+			input.step = "any";
+		}
 		labelElement.append(text, input);
 		form.append(labelElement);
 		fields.push(input);
@@ -433,31 +403,13 @@ function showReceiptReview(upload, sale, next, refresh) {
 	cancel.type = "button";
 	cancel.className = "app-dialog-cancel";
 	cancel.textContent = App.t("site.cancel");
-	cancel.onclick = () => overlay.remove();
 	const save = document.createElement("button");
 	save.type = "submit";
 	save.className = "app-dialog-confirm";
 	save.textContent = App.t("profile.save");
 	actions.append(cancel, save);
 	form.append(actions);
-	form.addEventListener("submit", async (event) => {
-		event.preventDefault();
-		save.disabled = true;
-		try {
-			await App.api(`/api/sales/${sale.id}/receipts/${upload.id}`, {
-				method: "PATCH",
-				headers: { "Content-Type": "application/json" },
-				body: JSON.stringify(Object.fromEntries(fields.map((field) => [
-					field.name, field.value,
-				]))),
-			});
-			overlay.remove();
-			await refresh();
-		} catch (error) {
-			handleUnauthorized(error, next);
-			save.disabled = false;
-		}
-	});
+	bindReview(overlay, form, fields, cancel, save, refresh);
 	dialog.append(title, form);
 	overlay.append(dialog);
 	document.body.append(overlay);

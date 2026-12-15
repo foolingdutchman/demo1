@@ -2538,6 +2538,85 @@ async function initQuotationsPage() {
 	}
 }
 
+async function reviewFinancialUpload(path, body, kind, next, showReview) {
+	let url;
+	let abandoned = false;
+	let saving = false;
+	let overlay;
+	async function discard() {
+		if (!url) return;
+		try {
+			await App.api(url, { method: "DELETE", keepalive: true });
+		} catch (error) {
+			if (error.status !== 404) throw error;
+		}
+	}
+	function leave() {
+		abandoned = true;
+		overlay?.remove();
+		if (!saving) discard().catch((error) => handleUnauthorized(error, next));
+	}
+	function finish() {
+		window.removeEventListener("pagehide", leave);
+		overlay?.remove();
+	}
+	function bindReview(dialog, form, fields, cancel, save, refresh) {
+		overlay = dialog;
+		cancel.onclick = async () => {
+			cancel.disabled = save.disabled = true;
+			try {
+				await discard();
+				finish();
+			} catch (error) {
+				cancel.disabled = save.disabled = false;
+				handleUnauthorized(error, next);
+			}
+		};
+		form.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			saving = cancel.disabled = save.disabled = true;
+			try {
+				await App.api(url, {
+					method: "PATCH",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify(Object.fromEntries(fields.map((field) => [field.name, field.value]))),
+				});
+				finish();
+				await refresh();
+			} catch (error) {
+				saving = cancel.disabled = save.disabled = false;
+				handleUnauthorized(error, next);
+				if (abandoned) await discard();
+			}
+		});
+	}
+	window.addEventListener("pagehide", leave, { once: true });
+	try {
+		const { upload } = await App.api(path, { method: "POST", body });
+		url = `${path}/${upload.id}`;
+		if (abandoned) return await discard();
+		while (!abandoned) {
+			const data = await App.api(path);
+			if (abandoned) return;
+			const current = data.uploads.find((item) => item.id === upload.id);
+			if (current?.analysis_status === "complete") {
+				App.setNotice("");
+				showReview(current, bindReview);
+				return;
+			}
+			if (current?.analysis_status !== "pending") {
+				if (!current) url = null;
+				throw new Error(App.t(`${kind}.analysis_failed`));
+			}
+			await new Promise((resolve) => setTimeout(resolve, 1000));
+		}
+	} catch (error) {
+		finish();
+		if (!abandoned) await discard();
+		throw error;
+	}
+}
+
 async function initAuthenticatedPage(nextPage) {
 	let session;
 	try {

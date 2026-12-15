@@ -4,4 +4,5 @@ pypinyin>=0.53,<1
 xlrd>=2.0,<3
 pypdf>=5,<7
 reportlab>=4,<5
+playwright>=1.58,<2
 streamlit>=1.40,<2

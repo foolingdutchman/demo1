@@ -6,7 +6,7 @@ The project is split into a static frontend and a Python JSON API:
 - `api_server.py` handles API routes; `auth_manager.py` contains registration, login, and session handling.
 - `docs_analysis/` contains format-specific analysis and the local OCR worker.
 - `contract_maker/` generates purchase contracts, invoices and packing lists using `templates/`.
-- `outcall_api.py` retrieves and parses public financial market data; source URLs are configurable module constants.
+- `outcall_api.py` retrieves public market data and queries carrier tracking services.
 - `db_manager.py` owns SQLite schema setup and database operations. Uploaded files, accounts, and quotations are stored in the root `uploads.db`.
 - Imported cotton quotations display the file's stored upload date (UTC, `YYYY-MM-DD`) as `quotation_date`. Existing undated rows with a surviving upload are backfilled at startup; template rows and rows whose upload is unavailable remain undated.
 - `frontend/index.html` is the public landing page. Sign in or register to open `frontend/assets.html`, the authenticated upload workspace.
@@ -36,6 +36,23 @@ Start the frontend:
 
 Open `http://127.0.0.1:5500`. The frontend script serves only the static files; the API must also be running. Its address is configured in `frontend/api-config.js`. If PowerShell blocks the script, run it with `powershell -ExecutionPolicy Bypass -File .\frontend\start.ps1`. If the frontend is hosted on another origin, set the backend `CORS_ORIGINS` environment variable to a comma-separated list of allowed origins before starting the API.
 
+## Ocean bill tracking
+
+CMA CGM uses the official [Track & Trace API](https://api-portal.cma-cgm.com/product/operation.trackandtrace.v1). Subscribe to public access and set `CMA_CGM_API_KEY` in the process environment before starting the application. The key is sent in the `KeyId` header. `get_waybill_tracking("CMA_CGM", "PSN0116984")` queries `GET /events` by `transportDocumentReference`, follows `Next-Page` cursors, and reports the latest actual equipment event per container, not planned or estimated events. `tracking_url` remains the human-readable tracking page. There is no browser fallback.
+
+For Maersk and PIL, install the Python requirements. The tracking function uses Microsoft Edge on Windows; on other platforms run `python -m playwright install chromium`. It opens a temporary browser for each query so the user can complete carrier verification when required. For unattended use, pass `headless=True`; sites requiring manual verification may not return data.
+
+```python
+from outcall_api import get_waybill_tracking
+
+result = get_waybill_tracking("PIL", "PZU600012800")
+print(result["status"], result["containers"])
+```
+
+Pass `MAERSK`, `CMA_CGM`, or `PIL` and the bill number as a string. Only the selected carrier is queried. `status` is the original event text or `mixed` if containers differ. Container entries include `container_number`, `status`, `location` and `event_time` (carrier-local text, empty when unavailable). `queried_at` is UTC. The lookup does not update the database.
+
+Invalid input raises `ValueError`. `WaybillNotFound` denotes an explicit no-results response; other `TrackingUnavailable` errors include verification timeouts, browser failures and unsupported page formats. Do not interpret these errors as shipment events.
+
 ## Mail polling
 
 Set `MAIL_ADDRESS` and `MAIL_PASSWORD` in the root `.env`; for 126 Mail, use its authorization code as the password and enable IMAP and SMTP in the mailbox settings. Process environment variables take precedence over `.env`. The API starts the mail worker automatically when both settings are present; otherwise it logs a warning and continues without polling. Restart the API after changing the settings.
@@ -59,6 +76,16 @@ Recognized shipping documents automatically update an owned order when their way
 Sender addresses can be forged; address matching alone does not authenticate the sender. Keep the reading key secret and use it only in messages to the configured mailbox. Anyone with both a forged sender address and its reading key can submit attachments. Refresh the section to see newly fetched messages and completed analysis. Configure the local OCR environment below before processing scanned documents.
 
 ## Local document OCR
+
+Sale receipts and order payments use native PDF text when available. Images and scanned PDFs use a single positioned PaddleOCR pass without PP-Structure. Recognition uses the party columns and numeric amount cell, preserves masked names as printed, and returns `receipt_date` plus optional `receipt_time` at the precision shown on the receipt. The clock is stored in the upload analysis; confirmation forms still use the date only.
+
+For searchable `Payment Transaction Details` PDFs, the payment form uses the debit account holder, beneficiary name, debit date and debit amount. The second page can supply the beneficiary name and bank release timestamp. Review metadata keeps `value_date`, `payment_status` and `released_to_bank_raw` separate: a release timestamp is not proof of settlement.
+
+Only the current upload opens a review dialog. Cancellation, leaving the page before saving, or recognition failure discards the temporary upload and file. At API startup, failed uploads and abandoned pending or unconfirmed uploads older than 24 hours are removed as a fallback. Saved receipts and payments retain their downloadable files.
+
+Bills of lading use first-page OCR coordinates to locate headings and neighboring columns, without requiring an outer frame. This supports both combined and separate vessel/voyage fields. The review dialog shows normalized boxes, regional text and extracted fields under `obl_parser`. Missing layout evidence falls back to whole-page recognition. Conflicting bill numbers block automatic waybill creation. Container rows are not summed to infer shipment totals.
+
+When both gross and net totals are explicitly given in kilograms, the parser uses the pair together instead of mixing kilograms and metric tons. Conflicting package totals and unconfirmed totals on continuation forms are withheld from automatic entry and flagged for review.
 
 Order-related document images are recognized locally with PaddleOCR, not through the AI analysis API. Because PaddlePaddle does not publish Windows wheels for the project's Python 3.15 runtime, install its CPU environment with Python 3.12:
 

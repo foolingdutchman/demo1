@@ -39,7 +39,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	};
 	let confirmed = false;
 	const loadedProgress = { ...progress };
-	const window = { location: { href: "" } };
+	const window = { location: { href: "" }, addEventListener() {}, removeEventListener() {} };
 	const saved = {
 		id: 5, source_quotation_product: "cotton", created_at: "2026-11-23 01:02:03",
 		delivery_date: "2026-12-10", package_unit: "BALES",
@@ -87,6 +87,7 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	let deferOrderResponse = true;
 	const context = vm.createContext({
 		document, window, location: { search: "?id=5" }, URLSearchParams, Intl,
+		FormData: class { append() {} },
 		App: {
 			async confirm() { return confirmed; },
 			t(key, values = {}) { return key + (values.id || ""); },
@@ -101,11 +102,12 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 				}
 				calls.push({ url, options });
 				if (url === "/api/orders/5/payments") {
+					if (options.method === "POST") return { upload: { id: 20 } };
 					return { payments: [
 						{ amount: "670", currency: "CNY", exchange_rate: 6.7 },
 						{ amount: "100", currency: "USD", exchange_rate: 1 },
 						{ amount: "900", currency: "EUR", exchange_rate: null },
-					], uploads: [{
+					], uploads: [{ id: 19, analysis_status: "failed" }, {
 						id: 20, analysis_status: "complete",
 						analysis: {
 							receipt_date: "2026-12-12", amount: "670",
@@ -205,6 +207,10 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(rings[5].children[0].attributes["aria-label"], "order.progress_outbound: 62.5%");
 	assert.equal(progressView.children[2].textContent, "order.progress_missing_weights");
 	assert.equal(progressView.children[3].textContent, "order.progress_uncounted_documents");
+	assert.equal(document.body.children.length, 0);
+	paymentFileInput.files = [{ name: "payment.pdf" }];
+	await paymentFileInput.onchange();
+	assert.equal(paymentFileInput.value, "");
 	const reviewForm = document.body.children[0].children[0].children[1];
 	const reviewField = (name) => reviewForm.children.find(
 		(field) => field.children[1]?.name === name,

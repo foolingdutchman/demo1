@@ -11,6 +11,7 @@ function element() {
 	return {
 		children: [], events: {}, style: {}, textContent: "", href: "", className: "", disabled: false,
 		append(...items) { this.children.push(...items); },
+		remove() { this.removed = true; },
 		setAttribute() {},
 		replaceChildren(...items) { this.children = items; },
 		addEventListener(name, callback) { this.events[name] = callback; },
@@ -19,6 +20,8 @@ function element() {
 
 test("sale detail shows linked order prices and waybill allocations", async () => {
 	const elements = new Map();
+	const deleted = [];
+	const listeners = new Map();
 	const document = {
 		title: "", body: element(),
 		createElement: element,
@@ -30,7 +33,10 @@ test("sale detail shows linked order prices and waybill allocations", async () =
 		},
 	};
 	const context = vm.createContext({
-		document, window: {}, location: { search: "?id=7" }, URLSearchParams,
+		document, window: {
+			addEventListener(name, fn) { listeners.set(name, fn); },
+			removeEventListener(name) { listeners.delete(name); },
+		}, location: { search: "?id=7" }, URLSearchParams,
 		FormData: class {
 			constructor() { this.values = []; }
 			append(name, value) { this.values.push([name, value]); }
@@ -38,7 +44,14 @@ test("sale detail shows linked order prices and waybill allocations", async () =
 		App: {
 			t(key) { return key; }, setNotice() {},
 			async download(url) { this.downloads = [...(this.downloads || []), url]; },
-			async api(url) {
+			async api(url, options = {}) {
+				if (options.method === "DELETE") {
+					deleted.push(url);
+					return { ok: true };
+				}
+				if (url === "/api/sales/7/receipts" && options.method === "POST") {
+					return { upload: { id: 31 } };
+				}
 				if (url === "/api/sales") return { sales: [{
 					id: 7, order_id: 5, order_ids: [5, 6], product: "cotton",
 					seller_name: "Seller", buyer_name: "Buyer", currency: "USD",
@@ -64,7 +77,7 @@ test("sale detail shows linked order prices and waybill allocations", async () =
 					id: 21, receipt_date: "2026-12-12", amount: "1200.00",
 					currency: "CNY", payer: "Buyer", payee: "Seller",
 					source_filename: "receipt.pdf", source_upload_id: 51,
-				}], uploads: [{
+				}], uploads: [{ id: 29, analysis_status: "complete" }, { id: 30, analysis_status: "failed" }, {
 					id: 31, source_upload_id: 52, source_filename: "review.pdf",
 					analysis_status: "complete", recognized_text: "receipt text",
 					analysis: {
@@ -139,13 +152,21 @@ test("sale detail shows linked order prices and waybill allocations", async () =
 			.children[1].children[0].children[5].textContent,
 		"receipt.pdf",
 	);
-	assert.equal(document.body.children.length, 1);
-	const reviewDialog = document.body.children[0].children[0];
-	assert.equal(reviewDialog.children[1].children[1].children[1].value, "2000");
+	assert.equal(document.body.children.length, 0);
 	const receiptInput = elements.get("sale-detail-receipt-file");
 	receiptInput.files = [{ name: "new-receipt.pdf" }];
 	await receiptInput.onchange();
-	assert.equal(receiptInput.files[0].name, "new-receipt.pdf");
+	assert.equal(receiptInput.value, "");
+	const review = document.body.children.at(-1);
+	const form = review.children[0].children[1];
+	assert.equal(form.children[1].children[1].value, "2000");
+	await form.children.at(-1).children[0].onclick();
+	assert.equal(review.removed, true);
+	assert.equal(listeners.has("pagehide"), false);
+	assert.deepEqual(deleted, ["/api/sales/7/receipts/31"]);
+	await receiptInput.onchange();
+	listeners.get("pagehide")();
+	assert.equal(deleted.length, 2);
 	const documents = elements.get("sale-detail-documents").children[0].children[1].children;
 	assert.equal(documents.length, 5);
 	assert.equal(documents[0].children[1].textContent, "order.document.sales_contract");

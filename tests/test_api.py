@@ -1865,6 +1865,15 @@ class ApiIntegrationTests(unittest.TestCase):
             )}), headers,
         )
         self.assertEqual(confirmed.code, 200)
+        with self.request(f"/api/sales/{sale_id}/receipts/{upload['id']}", "DELETE") as response:
+            self.assertEqual(response.code, 404)
+        retry = db_manager.create_sale_receipt_upload(1, sale_id, "receipt.pdf", "application/pdf", b"retry")
+        db_manager.complete_sale_receipt_analysis(retry["id"], 1, recognized)
+        with self.request(f"/api/sales/{sale_id}/receipts/{retry['id']}", "DELETE") as response:
+            self.assertEqual(response.code, 200)
+        self.assertIsNone(db_manager.get_sale_receipt_upload(retry["id"], 1))
+        with self.request(f"/api/uploads/{retry['source_upload_id']}/content") as response:
+            self.assertEqual(response.code, 404)
         listed = json.loads(self.request(f"/api/sales/{sale_id}/receipts").read())["receipts"]
         self.assertEqual(listed[0]["source_upload_id"], upload["source_upload_id"])
         file_response = self.request(
@@ -1895,6 +1904,95 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(parsed["currency"], "CNY")
         self.assertEqual(parsed["payer"], "采购商有限公司")
         self.assertEqual(parsed["payee"], "销售商有限公司")
+
+    def test_receipt_payment_details_pdf_separates_debit_and_release(self):
+        from reportlab.pdfgen.canvas import Canvas
+
+        content = io.BytesIO()
+        pdf = Canvas(content, pagesize=A4)
+        pdf.setFont("Helvetica", 8)
+        for index, cells in enumerate([
+            ("Payment Transaction Details",),
+            ("Status", "Received After Cutoff Time"),
+            ("Debtor Details",),
+            ("", "EXAMPLE IMPORT"),
+            ("Debit Account", "LIMITED - 12345678 -", "Company Name", "EXAMPLE IMP"),
+            ("Payment Details",),
+            ("Debit Date", "17/06/2026", "Value Date", "16/06/2026"),
+            ("Debit Amount", "USD 12,345.67", "Credit Amount", "EUR 10,200.00"),
+            ("Beneficiary Details",),
+            ("Nickname", "ABC"),
+            ("Name", "ABC EXPORT AND", "Beneficiary Country/Market", "CN"),
+            ("", "TRADE CO., LTD"),
+            ("Inquired Beneficiary Name", "-"),
+        ]):
+            for x, value in zip((20, 150, 300, 460), cells):
+                pdf.drawString(x, 780 - index * 15, value)
+        pdf.showPage()
+        pdf.drawString(20, 750, "RELEASED TO BANK Operator 16/06/2026 05:54:05 PM SGT")
+        pdf.save()
+        result = receipt_manager.analyze_receipt("transfer.PDF", content.getvalue())
+        self.assertEqual(result["payer"], "EXAMPLE IMPORT LIMITED")
+        self.assertEqual(result["payee"], "ABC EXPORT AND TRADE CO., LTD")
+        self.assertEqual((result["amount"], result["currency"]), ("12345.67", "USD"))
+        self.assertEqual(result["receipt_date"], "2026-06-17")
+        self.assertEqual(result["value_date"], "2026-06-16")
+        self.assertEqual(result["payment_status"], "Received After Cutoff Time")
+        self.assertEqual(result["released_to_bank_raw"], "16/06/2026 05:54:05 PM SGT")
+        self.assertNotIn("receipt_time", result)
+
+    def test_receipt_payment_details_values_before_labels(self):
+        result = receipt_manager.parse_receipt_text(
+            "Payment Transaction Details\nDebtor Details\nEXAMPLE IMPORT\nLIMITED - 12345678 -\n"
+            "BANK - CN - USD\nDebit Account EXAMPLE IMPCompany Name\nPayment Details\n"
+            "USD 123.40Debit Amount Credit Amount USD 123.40\n17/06/2026Debit Date Value Date 16/06/2026\n"
+            "Beneficiary Details\nName Beneficiary Country/Market CN\nABC\nABC EXPORT\nTRADE LTD\n"
+            "Inquired Beneficiary Name -"
+        )
+        self.assertEqual(result["payer"], "EXAMPLE IMPORT LIMITED")
+        self.assertEqual(result["payee"], "ABC EXPORT TRADE LTD")
+        self.assertEqual((result["amount"], result["receipt_date"]), ("123.40", "2026-06-17"))
+
+    def test_receipt_transaction_time_and_currency_take_priority(self):
+        parsed = receipt_manager.parse_receipt_text(
+            "打印时间：2026-06-01 09:11:12\n交易日期：2026-05-3113:07:04\n"
+            "手续费：人民币7.50\n付款金额：美元 1,234.50\n余额：9000.00元"
+        )
+        self.assertEqual(parsed["receipt_date"], "2026-05-31")
+        self.assertEqual(parsed["receipt_time"], "13:07:04")
+        self.assertEqual(parsed["currency"], "USD")
+        self.assertEqual(parsed["amount"], "1234.50")
+
+    def test_receipt_rejects_account_labels_and_reads_lowercase_amount(self):
+        parsed = receipt_manager.parse_receipt_text(
+            "付款方\n付款账户\n收款方\n收款账户\n金额：(大写)壹佰元整\n(小写)￥100.00\n手续费：7.50"
+        )
+        self.assertEqual((parsed["payer"], parsed["payee"]), ("", ""))
+        self.assertEqual((parsed["amount"], parsed["currency"]), ("100.00", "CNY"))
+        parsed = receipt_manager.parse_receipt_text("付款方：*甲 收款方：乙方 交易金额：100.00元")
+        self.assertEqual((parsed["payer"], parsed["payee"], parsed["amount"]), ("*甲", "乙方", "100.00"))
+
+    def test_receipt_columns_join_wrapped_names_and_pick_amount_by_position(self):
+        items = [
+            {"text": text, "bbox": [x, y, x + 30, y + h]}
+            for text, x, y, h in (
+                ("全称", 50, 20, 27), ("甲方国际", 100, 16, 17),
+                ("全称", 250, 20, 27), ("乙方电子", 300, 16, 17),
+                ("贸易有限公司", 100, 31, 18), ("商务有限公司", 299, 31, 18),
+                ("付款人", 10, 60, 20), ("账号", 50, 60, 20),
+                ("收款人", 210, 60, 20), ("账号", 250, 60, 20),
+                ("金额（小写）", 50, 110, 20), ("金额（大写）", 250, 110, 20),
+                ("壹佰元整", 300, 110, 20), ("100.00", 100, 111, 20),
+            )
+        ]
+        text = "\n".join(item["text"] for item in items)
+        with patch("docs_analysis.image_analysis.extract_receipt_ocr_data",
+                   return_value={"text": text, "pages": [{"items": items}]}):
+            result = receipt_manager.analyze_receipt("receipt.png", b"image")
+        self.assertEqual(result["payer"], "甲方国际贸易有限公司")
+        self.assertEqual(result["payee"], "乙方电子商务有限公司")
+        self.assertEqual(result["amount"], "100.00")
+        self.assertEqual(result["recognized_text"], text)
 
     def test_receipt_validation_defaults_cny_rate_and_accepts_manual_rates(self):
         fields = {
@@ -1965,11 +2063,34 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(listed["payments"][0]["amount"], 900)
         self.assertEqual(listed["payments"][0]["exchange_rate"], 6.7)
         self.assertEqual(listed["payments"][0]["order_id"], 1)
+        with self.request(f"/api/orders/1/payments/{upload_id}", "DELETE") as response:
+            self.assertEqual(response.code, 404)
+        retry = db_manager.create_order_payment_upload(1, 1, "payment.pdf", "application/pdf", b"retry")
+        with self.request(f"/api/orders/2/payments/{retry['id']}", "DELETE") as response:
+            self.assertEqual(response.code, 404)
+        with self.request(f"/api/orders/1/payments/{retry['id']}", "DELETE") as response:
+            self.assertEqual(response.code, 200)
+        self.assertEqual(db_manager.complete_order_payment_analysis(retry["id"], 1, analysis), 0)
+        with self.request(f"/api/uploads/{retry['source_upload_id']}/content") as response:
+            self.assertEqual(response.code, 404)
+        failed = db_manager.create_order_payment_upload(1, 1, "payment.pdf", "application/pdf", b"bad")
+        with patch.object(receipt_manager, "analyze_receipt", side_effect=ValueError("OCR failed")), \
+                self.assertLogs(level="ERROR"):
+            api_server.analyze_order_payment_upload(1, failed["id"])
+        self.assertIsNone(db_manager.get_order_payment_upload(failed["id"], 1))
+        with self.request(f"/api/uploads/{failed['source_upload_id']}/content") as response:
+            self.assertEqual(response.code, 404)
+        stale = db_manager.create_order_payment_upload(1, 1, "payment.pdf", "application/pdf", b"stale")
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE order_payment_uploads SET created_at = datetime('now', '-2 days')")
+        db_manager.purge_abandoned_financial_uploads()
+        self.assertIsNone(db_manager.get_order_payment_upload(stale["id"], 1))
+        self.assertEqual(db_manager.get_order_payment_upload(upload_id, 1)["content"], b"payment")
 
     def test_scanned_pdf_receipt_falls_back_to_ocr_for_editable_result(self):
         with patch("docs_analysis.pdf_analysis.extract_pdf_text", return_value=(1, "")), patch(
-            "docs_analysis.image_analysis.extract_document_ocr_text",
-            return_value="银行回单\n交易日期：2026-12-12\n付款人：Buyer\n收款人：Seller",
+            "docs_analysis.image_analysis.extract_receipt_ocr_data",
+            return_value={"text": "银行回单\n交易日期：2026-12-12\n付款人：Buyer\n收款人：Seller"},
         ):
             result = receipt_manager.analyze_receipt("receipt.pdf", b"pdf")
         self.assertEqual(result["receipt_date"], "2026-12-12")

@@ -4,8 +4,11 @@ from html.parser import HTMLParser
 import json
 import logging
 import math
+import os
 import re
-from urllib.error import URLError
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import db_manager
@@ -21,6 +24,14 @@ ICE_COTTON_PRICE_API_URL = (
     "https://query1.finance.yahoo.com/v8/finance/chart/CT%3DF"
     "?range=1d&interval=1m"
 )
+PIL_TRACKING_URL = (
+    "https://www.pilship.com/digital-solutions/?tab=customer&id=track-trace"
+    "&label=containerTandT&module=TrackTraceBL&refNo="
+)
+CMA_CGM_TRACKING_URL = "https://www.cma-cgm.com/ebusiness/tracking/search"
+CMA_CGM_EVENTS_URL = "https://apis.cma-cgm.net/operation/trackandtrace/v1/events"
+MAERSK_TRACKING_URL = "https://www.maersk.com/tracking/"
+
 ZCE_COTTON_PRICE_API_URL = "https://hq.sinajs.cn/list=nf_CF0"
 CC_INDEX_PRICES_URL = "https://www.cottonchina.org.cn/"
 SESAME_PRICE_URL = "https://www.baiinfo.com/youliao/zhima"
@@ -85,6 +96,189 @@ class MarketDataUnavailable(Exception):
 
 class InvalidMarketAsset(Exception):
     pass
+
+
+class TrackingUnavailable(Exception):
+    """The carrier did not provide a usable tracking result."""
+
+
+class WaybillNotFound(TrackingUnavailable):
+    pass
+
+
+def _container(number, status, location="", event_time=""):
+    if not re.fullmatch(r"[A-Z]{4}\d{7}", number) or not status.strip():
+        raise TrackingUnavailable("Invalid container or missing shipment status")
+    return {
+        "container_number": number, "status": status.strip(),
+        "location": location.strip(), "event_time": " ".join(event_time.split()),
+    }
+
+
+def _pil_tracking(page, number):
+    page.get_by_text(re.compile(rf"B/L Number:\s*{number}\b", re.I)).first.wait_for()
+    table = page.locator("table").filter(has_text="Latest Event").first
+    table.locator("tr").nth(1).wait_for()
+    rows = table.locator("tr").evaluate_all(
+        "rows => rows.map(row => Array.from(row.cells, cell => cell.innerText.trim()))"
+    )
+    columns = rows[0]
+    required = ("Container #", "Date", "Latest Event", "Place")
+    if not all(key in columns for key in required):
+        raise TrackingUnavailable("Unexpected PIL tracking columns")
+    containers = []
+    for row in rows[1:]:
+        if len(row) != len(columns):
+            raise TrackingUnavailable("Incomplete PIL container row")
+        data = dict(zip(columns, row))
+        containers.append(_container(
+            data["Container #"].partition("\n")[0].strip(), data["Latest Event"],
+            data["Place"], data["Date"],
+        ))
+    return containers
+
+
+def _cma_events(number):
+    key = os.environ.get("CMA_CGM_API_KEY", "").strip()
+    if not key:
+        raise TrackingUnavailable("CMA CGM: configure CMA_CGM_API_KEY for Track & Trace")
+    params = {"transportDocumentReference": number, "eventType": "EQUIPMENT", "limit": 500}
+    seen = set()
+    while True:
+        request = Request(f"{CMA_CGM_EVENTS_URL}?{urlencode(params)}", headers={"Accept": "application/json"})
+        request.add_unredirected_header("KeyId", key)
+        try:
+            with urlopen(request, timeout=PUBLIC_API_TIMEOUT_SECONDS) as response:
+                events = json.load(response)
+                cursor = response.headers.get("Next-Page")
+        except HTTPError as exc:
+            exc.close()
+            if exc.code == 404 and not seen:
+                raise WaybillNotFound(f"CMA CGM: no tracking data for {number}") from exc
+            if exc.code in (401, 403):
+                raise TrackingUnavailable("CMA CGM: check API key and Track & Trace subscription") from exc
+            raise TrackingUnavailable(f"CMA CGM: tracking API returned HTTP {exc.code}") from exc
+        except (URLError, TimeoutError, UnicodeError, json.JSONDecodeError) as exc:
+            raise TrackingUnavailable("CMA CGM: failed to retrieve tracking events") from exc
+        if not isinstance(events, list) or not all(isinstance(item, dict) for item in events):
+            raise TrackingUnavailable("CMA CGM: invalid tracking response")
+        yield from events
+        if not cursor:
+            return
+        if cursor in seen:
+            raise TrackingUnavailable("CMA CGM: repeated pagination cursor")
+        seen.add(cursor)
+        params["cursor"] = cursor
+
+
+def _cma_tracking(number):
+    latest = {}
+    has_events = False
+    for event in _cma_events(number):
+        has_events = True
+        if event.get("eventType") != "EQUIPMENT" or event.get("eventClassifierCode") != "ACT":
+            continue
+        try:
+            container = event["equipmentReference"]
+            timestamp = event["eventDateTime"]
+            instant = datetime.fromisoformat(timestamp)
+            if instant.tzinfo is None or not isinstance(container, str):
+                raise ValueError("Invalid container or missing time zone")
+            if container in latest and latest[container][0] >= instant:
+                continue
+            carrier = event.get("carrierSpecificData") or {}
+            location = event.get("eventLocation") or {}
+            status = carrier.get("internalEventLabel") or event["equipmentEventTypeCode"]
+            place = location.get("locationName") or location.get("UNLocationCode") or ""
+            latest[container] = (instant, _container(container, status, place, timestamp))
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise TrackingUnavailable("CMA CGM: invalid equipment event") from exc
+    if not has_events:
+        raise WaybillNotFound(f"CMA CGM: no tracking data for {number}")
+    if not latest:
+        raise TrackingUnavailable("CMA CGM: no actual equipment events available yet")
+    return [item for _, item in latest.values()]
+
+
+def _maersk_tracking(page, number):
+    main = page.locator("main")
+    latest = re.compile(r"^(?:Latest (?:event|move|update)|Current status|Status)\b", re.I | re.M)
+    main.locator('[data-test="ocean-design-error"]').or_(main.get_by_text(latest)).first.wait_for(
+        state="attached"
+    )
+    # Maersk notifications are web components; innerText alone can be empty.
+    if "no results found" in main.aria_snapshot().lower():
+        raise WaybillNotFound(f"Maersk: no results found for {number}")
+    if number not in page.title():
+        raise TrackingUnavailable("Maersk did not confirm the bill number")
+    text = main.inner_text()
+    parts = re.split(r"\b([A-Z]{4}\d{7})\b", text)
+    containers = []
+    for container, details in zip(parts[1::2], parts[2::2]):
+        label = latest.search(details)
+        if not label:
+            raise TrackingUnavailable("Maersk did not show a labeled latest event")
+        status = details[label.end():].lstrip(" :\t\n").partition("\n")[0]
+        containers.append(_container(container, status))
+    return containers
+
+
+def _browser_tracking(code, url, number, read_status, headless):
+    from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
+
+    try:
+        with sync_playwright() as pw:
+            with pw.chromium.launch(
+                channel="msedge" if sys.platform == "win32" else None, headless=headless,
+            ) as browser:
+                page = browser.new_page(locale="en-US")
+                page.set_default_timeout(45000)
+                page.goto(url, wait_until="domcontentloaded")
+                return read_status(page, number)
+    except BrowserTimeout as exc:
+        raise TrackingUnavailable(f"{code}: timed out waiting for results or browser verification at {url}") from exc
+    except Error as exc:
+        raise TrackingUnavailable(f"{code}: browser query failed: {exc}") from exc
+
+
+def get_waybill_tracking(carrier, bl_number, *, headless=False):
+    """Query CMA CGM's API or the Maersk/PIL tracking page."""
+    if not isinstance(carrier, str) or not isinstance(bl_number, str):
+        raise ValueError("Carrier and bill number must be strings")
+    code = re.sub(r"[\s_-]", "", carrier.upper())
+    number = bl_number.strip().upper()
+    if code in ("MAERSK", "MAEU", "马士基"):
+        code = "MAERSK"
+        if len(number) == 13:
+            number = number.removeprefix("MAEU")
+        if len(number) != 9:
+            raise ValueError("Maersk requires a nine-character ocean bill number")
+        url = MAERSK_TRACKING_URL + number
+    elif code in ("CMACGM", "CMDU", "达飞"):
+        code = "CMA_CGM"
+        number = number.removeprefix("CMDU")
+        url = CMA_CGM_TRACKING_URL
+    elif code in ("PIL", "PCIU", "太平船务"):
+        code = "PIL"
+        url = PIL_TRACKING_URL + number
+    else:
+        raise ValueError("Unsupported carrier")
+    if not re.fullmatch(r"[A-Z0-9]{4,35}", number) or not re.search(r"\d", number):
+        raise ValueError("Invalid bill number")
+
+    if code == "CMA_CGM":
+        containers = _cma_tracking(number)
+    else:
+        read_status = _pil_tracking if code == "PIL" else _maersk_tracking
+        containers = _browser_tracking(code, url, number, read_status, headless)
+    if not containers:
+        raise TrackingUnavailable(f"{code}: no container status returned")
+    statuses = {item["status"] for item in containers}
+    return {
+        "carrier": code, "BL_NUMBER": number, "tracking_url": url,
+        "status": next(iter(statuses)) if len(statuses) == 1 else "mixed",
+        "containers": containers, "queried_at": datetime.now(timezone.utc).isoformat(),
+    }
 
 
 class BankOfChinaRateParser(HTMLParser):

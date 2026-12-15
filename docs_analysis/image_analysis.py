@@ -48,7 +48,7 @@ def build_image_analysis(locale: str) -> dict[str, str]:
 	}
 
 
-def _run_document_ocr(document_bytes, extension, coo=False, red=False, phyto=False):
+def _run_document_ocr(document_bytes, extension, coo=False, red=False, phyto=False, receipt=False):
 	global _LAST_OCR
 	workspace = Path(__file__).resolve().parent.parent
 	python = workspace / ".venv-ocr" / "Scripts" / "python.exe"
@@ -67,6 +67,8 @@ def _run_document_ocr(document_bytes, extension, coo=False, red=False, phyto=Fal
 			command.append("--red")
 		elif phyto:
 			command.append("--phyto")
+		elif receipt:
+			command.append("--receipt")
 		result = subprocess.run(
 			command,
 			capture_output=True,
@@ -81,9 +83,13 @@ def _run_document_ocr(document_bytes, extension, coo=False, red=False, phyto=Fal
 			).strip()
 			raise RuntimeError(stderr or "PaddleOCR failed")
 		parsed = json.loads(output_path.read_text(encoding="utf-8"))
-		if not coo and not red and not phyto:
+		if not coo and not red and not phyto and not receipt:
 			_LAST_OCR.value = (hashlib.sha256(document_bytes).hexdigest(), extension, parsed)
 	return parsed
+
+
+def extract_receipt_ocr_data(document_bytes, extension):
+	return _run_document_ocr(document_bytes, extension, receipt=True)
 
 
 def extract_document_ocr_text(document_bytes, extension):
@@ -145,7 +151,10 @@ def analyze_image_shipping_document(filename, image_bytes, locale):
 	if not text.strip():
 		raise RuntimeError("OCR returned no text")
 	analysis = analyze_shipping_document_text(text, pages)
-	if analysis["category"] == "certificate_of_origin":
+	if analysis["category"] == "bill_of_lading":
+		from docs_analysis.bill_of_lading_ocr import enrich_bill_of_lading
+		analysis = enrich_bill_of_lading(analysis, pages)
+	elif analysis["category"] == "certificate_of_origin":
 		from docs_analysis.pdf_analysis import enrich_origin_certificate
 		analysis = enrich_origin_certificate(
 			analysis, extract_coo_document(image_bytes, extension)

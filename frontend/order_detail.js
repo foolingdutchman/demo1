@@ -55,14 +55,6 @@ async function initOrderDetailPage() {
 		paymentRecords = data.payments || [];
 		renderPaymentTable(paymentRecords);
 		if (currentProgress) renderProgress(currentProgress);
-		const complete = (data.uploads || []).find((item) => item.analysis_status === "complete");
-		const pending = (data.uploads || []).some((item) => item.analysis_status === "pending");
-		if (pending) {
-			App.setNotice(App.t("payment.analyzing"));
-			setTimeout(pollPayments, 1000);
-		} else if (complete) {
-			showPaymentReview(complete);
-		}
 	}
 
 	function bindPaymentUpload() {
@@ -76,9 +68,9 @@ async function initOrderDetailPage() {
 			const body = new FormData();
 			body.append("file", file);
 			try {
-				await App.api(`/api/orders/${id}/payments`, { method: "POST", body });
 				if (!order) await load();
-				await pollPayments();
+				App.setNotice(App.t("payment.analyzing"));
+				await reviewFinancialUpload(`/api/orders/${id}/payments`, body, "payment", next, showPaymentReview);
 			} catch (error) {
 				handleUnauthorized(error, next);
 			} finally {
@@ -141,23 +133,7 @@ async function initOrderDetailPage() {
 		container.append(table);
 	}
 
-	async function pollPayments() {
-		const data = await App.api(`/api/orders/${id}/payments`);
-		if ((data.uploads || []).some((item) => item.analysis_status === "pending")) {
-			setTimeout(pollPayments, 1000);
-			return;
-		}
-		App.setNotice("");
-		paymentRecords = data.payments || [];
-		renderPaymentTable(paymentRecords);
-		if (currentProgress) renderProgress(currentProgress);
-		const complete = (data.uploads || []).find((item) => item.analysis_status === "complete");
-		const failed = (data.uploads || []).find((item) => item.analysis_status === "failed");
-		if (failed) App.setNotice(App.t("payment.analysis_failed"));
-		else if (complete) showPaymentReview(complete);
-	}
-
-	function showPaymentReview(upload) {
+	function showPaymentReview(upload, bindReview) {
 		const overlay = document.createElement("div");
 		overlay.className = "app-dialog-overlay";
 		const dialog = document.createElement("div");
@@ -216,31 +192,13 @@ async function initOrderDetailPage() {
 		cancel.type = "button";
 		cancel.className = "app-dialog-cancel";
 		cancel.textContent = App.t("site.cancel");
-		cancel.onclick = () => overlay.remove();
 		const save = document.createElement("button");
 		save.type = "submit";
 		save.className = "app-dialog-confirm";
 		save.textContent = App.t("profile.save");
 		actions.append(cancel, save);
 		form.append(actions);
-		form.addEventListener("submit", async (event) => {
-			event.preventDefault();
-			save.disabled = true;
-			try {
-				await App.api(`/api/orders/${id}/payments/${upload.id}`, {
-					method: "PATCH",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify(Object.fromEntries(
-						fields.map((field) => [field.name, field.value])
-					)),
-				});
-				overlay.remove();
-				await renderPayments();
-			} catch (error) {
-				handleUnauthorized(error, next);
-				save.disabled = false;
-			}
-		});
+		bindReview(overlay, form, fields, cancel, save, renderPayments);
 		dialog.append(title, form);
 		overlay.append(dialog);
 		document.body.append(overlay);
