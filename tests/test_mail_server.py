@@ -1,14 +1,19 @@
 from email.message import EmailMessage
+import asyncio
 from contextlib import closing
 from http.client import HTTPConnection
 from pathlib import Path
+import socket
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 import api_server
+import uvicorn
+from fastapi_app.app import app, lifespan
 from mail_server import mail_server
 
 
@@ -219,36 +224,42 @@ class MailServerTests(unittest.TestCase):
 
     def test_api_starts_and_stops_mail_worker(self):
         polled = threading.Event()
-        server = Mock()
-        server.serve_forever.side_effect = lambda: self.assertTrue(polled.wait(5))
+        async def run_lifespan():
+            async with lifespan(app):
+                self.assertTrue(polled.wait(5))
+
         with patch.dict(api_server.os.environ, {"MAIL_ADDRESS": "a", "MAIL_PASSWORD": "b"}, clear=True), \
              patch.object(api_server.db_manager, "DATABASE_PATH", self.db), \
              patch.object(api_server.db_manager, "initialize_database"), \
+             patch.object(api_server.db_manager, "purge_abandoned_financial_uploads"), \
              patch.object(api_server.db_manager, "prepare_origin_certificate_reanalysis", return_value=[]), \
-             patch.object(api_server, "HTTPServer", return_value=server), \
              patch.object(mail_server, "poll_mailbox", side_effect=lambda *args: polled.set()) as poll:
-            api_server.main()
+            asyncio.run(run_lifespan())
         poll.assert_called_once()
         self.assertEqual(poll.call_args.args[:3], ("a", "b", self.db))
         self.assertTrue(poll.call_args.args[3].is_set())
-        server.server_close.assert_called_once()
 
     def test_api_without_mail_credentials_still_serves(self):
-        server = Mock()
+        async def run_lifespan():
+            async with lifespan(app):
+                pass
+
         with patch.dict(api_server.os.environ, {}, clear=True), \
              patch.object(api_server.db_manager, "initialize_database"), \
+             patch.object(api_server.db_manager, "purge_abandoned_financial_uploads"), \
              patch.object(api_server.db_manager, "prepare_origin_certificate_reanalysis", return_value=[]), \
-             patch.object(api_server, "HTTPServer", return_value=server), \
              patch.object(mail_server, "run_polling") as worker, \
              self.assertLogs(level="WARNING") as logs:
-            api_server.main()
+            asyncio.run(run_lifespan())
         self.assertIn("Mail polling disabled", logs.output[0])
         worker.assert_not_called()
-        server.serve_forever.assert_called_once()
-        server.server_close.assert_called_once()
 
     def test_api_responds_while_mail_poll_is_running(self):
-        server = api_server.HTTPServer(("127.0.0.1", 0), api_server.ApiHandler)
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
         polling = threading.Event()
         release = threading.Event()
 
@@ -259,21 +270,26 @@ class MailServerTests(unittest.TestCase):
         with patch.dict(api_server.os.environ, {"MAIL_ADDRESS": "a", "MAIL_PASSWORD": "b"}, clear=True), \
              patch.object(api_server.db_manager, "DATABASE_PATH", self.db), \
              patch.object(api_server.db_manager, "initialize_database"), \
+             patch.object(api_server.db_manager, "purge_abandoned_financial_uploads"), \
              patch.object(api_server.db_manager, "prepare_origin_certificate_reanalysis", return_value=[]), \
-             patch.object(api_server, "HTTPServer", return_value=server), \
              patch.object(mail_server, "poll_mailbox", side_effect=wait_for_release):
-            thread = threading.Thread(target=api_server.main)
+            thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
             thread.start()
             try:
                 self.assertTrue(polling.wait(5))
-                with closing(HTTPConnection("127.0.0.1", server.server_port, timeout=5)) as connection:
+                deadline = time.monotonic() + 5
+                while not server.started and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(server.started)
+                with closing(HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
                     connection.request("GET", "/api/health")
                     response = connection.getresponse()
                     self.assertEqual(response.status, 200)
             finally:
                 release.set()
-                server.shutdown()
+                server.should_exit = True
                 thread.join(5)
+                listener.close()
         self.assertFalse(thread.is_alive())
 
     def test_polling_error_is_logged_and_worker_can_stop(self):

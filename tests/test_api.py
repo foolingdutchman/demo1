@@ -4,15 +4,16 @@ from datetime import date
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.cookiejar import CookieJar
-from http.server import HTTPServer
 from email.message import EmailMessage
 from pathlib import Path
+import socket
 import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+import uvicorn
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from unittest.mock import patch
 import docs_analysis.ai_analysis as ai_analysis
 import api_server
 import db_manager
+from fastapi_app.app import app
 from business_managers import goods_transfer
 from business_managers import sale_invoice
 from business_managers import receipt_manager
@@ -28,6 +30,8 @@ import docs_analysis.image_analysis as image_analysis
 from business_managers import order_manager
 from business_managers import sale_manager
 from business_managers import mail_manager
+from business_managers import mail_attachments, outcall_api
+import business_managers.contract_maker.import_packinglist as import_packinglist
 from mail_server import mail_server
 import docs_analysis.pdf_analysis as pdf_analysis
 import pandas as pd
@@ -45,10 +49,20 @@ class ApiIntegrationTests(unittest.TestCase):
         self.original_database_path = db_manager.DATABASE_PATH
         db_manager.DATABASE_PATH = Path(self.temp_dir.name) / "test.db"
         db_manager.initialize_database()
-        self.server = HTTPServer(("127.0.0.1", 0), api_server.ApiHandler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.listen()
+        self.server = uvicorn.Server(uvicorn.Config(app, log_level="error", lifespan="off"))
+        self.thread = threading.Thread(
+            target=self.server.run, kwargs={"sockets": [self.socket]}, daemon=True
+        )
         self.thread.start()
-        self.base_url = f"http://127.0.0.1:{self.server.server_port}"
+        deadline = time.monotonic() + 10
+        while not self.server.started and self.thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if not self.server.started:
+            raise RuntimeError("FastAPI test server did not start")
+        self.base_url = f"http://127.0.0.1:{self.socket.getsockname()[1]}"
         self.opener = build_opener(HTTPCookieProcessor(CookieJar()))
 
     def test_local_environment_file_loads_without_overriding_process_values(self):
@@ -1166,9 +1180,11 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertEqual(imported["origin"], "新疆")
 
     def tearDown(self):
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join()
+        self.server.should_exit = True
+        self.thread.join(timeout=10)
+        self.socket.close()
+        if self.thread.is_alive():
+            raise RuntimeError("FastAPI test server did not stop")
         db_manager.DATABASE_PATH = self.original_database_path
         self.temp_dir.cleanup()
 
@@ -2392,15 +2408,15 @@ class ApiIntegrationTests(unittest.TestCase):
         message.add_attachment(b"pdf", maintype="application", subtype="pdf", filename="bl.pdf")
         mail_server.save_message(db_manager.DATABASE_PATH, "inbox@example.com", "1", "1", message.as_bytes())
         analysis = {"category": "bill_of_lading", "fields": {"BL_NUMBER": "BL-MAIL"}}
-        with patch.object(api_server.mail_attachments, "analyze", return_value=(analysis, [])):
-            api_server.mail_attachments.process_one(db_manager.DATABASE_PATH, 1)
+        with patch.object(mail_attachments, "analyze", return_value=(analysis, [])):
+            mail_attachments.process_one(db_manager.DATABASE_PATH, 1)
         self.assertEqual(post(endpoint + "/associate", {"order_id": True, "bl_number": "BL-MAIL"}).code, 400)
         self.assertEqual(post(endpoint + "/associate", {"order_id": "9", "bl_number": "BL-MAIL"}).code, 404)
         with patch.object(api_server.threading, "Thread") as thread:
             self.assertEqual(post(endpoint + "/retry", {}).code, 200)
             thread.return_value.start.assert_called_once()
-        with patch.object(api_server.mail_attachments, "analyze", return_value=(analysis, [])):
-            api_server.mail_attachments.process_one(db_manager.DATABASE_PATH, 1)
+        with patch.object(mail_attachments, "analyze", return_value=(analysis, [])):
+            mail_attachments.process_one(db_manager.DATABASE_PATH, 1)
         fields = {f"pricing_{name}": "" for name in order_manager.PRICING_FIELDS}
         fields.update({
             "pricing_quantity_tons": "10", "pricing_supplier_quote_usd_per_ton": "1000",
@@ -2446,8 +2462,8 @@ class ApiIntegrationTests(unittest.TestCase):
         message.add_attachment(b"pdf", maintype="application", subtype="pdf", filename="bl.pdf")
         mail_server.save_message(db_manager.DATABASE_PATH, "inbox", "1", "1", message.as_bytes())
         analysis = {"category": "bill_of_lading", "fields": {"BL_NUMBER": "BL-NEW"}}
-        with patch.object(api_server.mail_attachments, "analyze", return_value=(analysis, [])):
-            api_server.mail_attachments.process_one(db_manager.DATABASE_PATH, 1)
+        with patch.object(mail_attachments, "analyze", return_value=(analysis, [])):
+            mail_attachments.process_one(db_manager.DATABASE_PATH, 1)
         self.assertEqual(self.request("/api/mail/2/attachments/1/analysis").code, 404)
         reviewed = json.loads(self.request(review).read())["analysis"]
         reviewed["fields"]["BL_NUMBER"] = "BL-CORRECTED"
@@ -3133,7 +3149,7 @@ Gross/Net Weight: 120000/98500 KGS
             ("50000", "50030", "KG", "2500"),
         )
         with patch("business_managers.contract_maker.purchase_contract.build_contract_context", return_value={"product": "Cotton"}):
-            packing = api_server.import_packinglist.build_packinglist_context({}, waybill, "user", {})
+            packing = import_packinglist.build_packinglist_context({}, waybill, "user", {})
         self.assertEqual(
             (packing["total_net_weight"], packing["total_gross_weight"], packing["pack_number"]),
             ("49000", "51000", "2400"),
@@ -4748,7 +4764,7 @@ DATE: 11/5/2026
             }
 
         def fake_public_html(url, encoding="utf-8"):
-            if url == api_server.outcall_api.CC_INDEX_PRICES_URL:
+            if url == outcall_api.CC_INDEX_PRICES_URL:
                 return (
                     "<div class='nd_cotton_block'><div class='nd_block_t'>"
                     "CC Index 3128B</div><div class='nd_block_d'>2026-11-20"
@@ -4763,11 +4779,11 @@ DATE: 11/5/2026
                     "</div><div class='nd_block_p'><span>17189</span> 元/吨"
                     "</div></div>"
                 )
-            if url == api_server.outcall_api.SESAME_PRICE_URL:
+            if url == outcall_api.SESAME_PRICE_URL:
                 return "11月26日，国产芝麻均价为14118元/吨，较上一工作日价格持平。"
-            if url == api_server.outcall_api.PEANUT_PRICE_URL:
+            if url == outcall_api.PEANUT_PRICE_URL:
                 return "2026年11月26日，国内花生通货米均价为7,971元/吨。"
-            if url == api_server.outcall_api.PEANUT_MEAL_PRICE_URL:
+            if url == outcall_api.PEANUT_MEAL_PRICE_URL:
                 return "11月26日，国内花生粕市场主流参考价格为3,150元/吨。"
             return (
                 "<table><tr data-currency='美元'>"
@@ -4778,9 +4794,9 @@ DATE: 11/5/2026
             )
 
         with patch.object(
-            api_server.outcall_api, "fetch_public_json", side_effect=fake_public_json
+            outcall_api, "fetch_public_json", side_effect=fake_public_json
         ) as fetch, patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_text",
             return_value=(
                 'var hq_str_nf_CF0="棉花连续,094409,15560.000,15625.000,'
@@ -4788,7 +4804,7 @@ DATE: 11/5/2026
             ),
         ) as fetch_text:
             with patch.object(
-                api_server.outcall_api,
+                outcall_api,
                 "fetch_public_html",
                 side_effect=fake_public_html,
             ) as fetch_html:
@@ -4866,21 +4882,21 @@ DATE: 11/5/2026
         self.assertEqual(fetch_html.call_count, 5)
 
     def test_parse_baiinfo_sesame_price_with_date(self):
-        result = api_server.outcall_api.parse_sesame_price(
+        result = outcall_api.parse_sesame_price(
             "11月26日，芝麻市场价格持稳，国产芝麻均价为14,118元/吨。",
             today=date(2026, 11, 26),
         )
         self.assertEqual(result, {"price": 14118.0, "date": "2026-11-26"})
 
     def test_parse_baiinfo_peanut_price_with_date(self):
-        result = api_server.outcall_api.parse_peanut_price(
+        result = outcall_api.parse_peanut_price(
             "2026年11月26日，国内花生通货米均价为7,971元/吨。",
             today=date(2026, 11, 26),
         )
         self.assertEqual(result, {"price": 7971.0, "date": "2026-11-26"})
 
     def test_parse_baiinfo_peanut_meal_price_with_date(self):
-        result = api_server.outcall_api.parse_peanut_meal_price(
+        result = outcall_api.parse_peanut_meal_price(
             "11月26日，国内花生粕市场主流参考价格为3,150元/吨。",
             today=date(2026, 11, 26),
         )
@@ -4899,19 +4915,19 @@ DATE: 11/5/2026
             set(db_manager.PRODUCT_PRICE_TABLES.values()).issubset(tables)
         )
         with patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_html",
             return_value="11月26日，国产芝麻均价为14118元/吨。",
         ) as fetch:
-            first = api_server.outcall_api.get_sesame_price()
-            second = api_server.outcall_api.get_sesame_price()
+            first = outcall_api.get_sesame_price()
+            second = outcall_api.get_sesame_price()
         self.assertEqual(first["price"], 14118.0)
         self.assertEqual(second, {
             "date": "2026-11-26",
             "price": 14118.0,
             "currency": "CNY",
         })
-        fetch.assert_called_once_with(api_server.outcall_api.SESAME_PRICE_URL)
+        fetch.assert_called_once_with(outcall_api.SESAME_PRICE_URL)
         self.assertEqual(
             db_manager.get_daily_product_price("sesame", today)["price"],
             14118.0,
@@ -4933,30 +4949,30 @@ DATE: 11/5/2026
             "</div></div>"
         )
         with patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_html",
             return_value=page_html,
         ) as fetch:
-            first = api_server.outcall_api.get_cc_index_prices()
-            second = api_server.outcall_api.get_cc_index_prices()
-        self.assertEqual(set(first), set(api_server.outcall_api.CC_INDEX_ASSETS.values()))
+            first = outcall_api.get_cc_index_prices()
+            second = outcall_api.get_cc_index_prices()
+        self.assertEqual(set(first), set(outcall_api.CC_INDEX_ASSETS.values()))
         self.assertEqual(second["cc_index_3128b"]["price"], 16881.0)
         fetch.assert_called_once_with(
-            api_server.outcall_api.CC_INDEX_PRICES_URL,
+            outcall_api.CC_INDEX_PRICES_URL,
             encoding="gbk",
         )
 
     def test_market_api_failure_returns_translated_error(self):
         with patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_json",
             side_effect=URLError("upstream unavailable"),
         ), patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_text",
             side_effect=URLError("upstream unavailable"),
         ), patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_html",
             side_effect=URLError("upstream unavailable"),
         ):
@@ -4987,7 +5003,7 @@ DATE: 11/5/2026
             return {"chart": {"result": [{"meta": {"regularMarketPrice": 80}}]}}
 
         def fake_public_html(url, encoding="utf-8"):
-            if url == api_server.outcall_api.CC_INDEX_PRICES_URL:
+            if url == outcall_api.CC_INDEX_PRICES_URL:
                 raise URLError("CC Index unavailable")
             return (
                 "<table><tr data-currency='美元'><td>美元</td><td>1</td>"
@@ -4995,21 +5011,21 @@ DATE: 11/5/2026
             )
 
         with patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_json",
             side_effect=fake_public_json,
         ), patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_text",
             return_value=(
                 'var hq_str_nf_CF0="棉花连续,0,0,0,0,0,15470,0";'
             ),
         ), patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_html",
             side_effect=fake_public_html,
         ):
-            result = api_server.outcall_api.get_market_prices()
+            result = outcall_api.get_market_prices()
         self.assertNotIn("gold", result["prices"])
         self.assertEqual(result["prices"]["sesame"], 14118)
         self.assertEqual(result["prices"]["zce_cotton"], 15470.0)
@@ -5023,13 +5039,13 @@ DATE: 11/5/2026
             return {"chart": {"result": [{"meta": {"regularMarketPrice": 79.96}}]}}
 
         def fake_public_html(url, encoding="utf-8"):
-            if url == api_server.outcall_api.CC_INDEX_PRICES_URL:
+            if url == outcall_api.CC_INDEX_PRICES_URL:
                 raise URLError("CC Index unavailable")
-            if url == api_server.outcall_api.SESAME_PRICE_URL:
+            if url == outcall_api.SESAME_PRICE_URL:
                 return "11月26日，国产芝麻均价为14118元/吨。"
-            if url == api_server.outcall_api.PEANUT_PRICE_URL:
+            if url == outcall_api.PEANUT_PRICE_URL:
                 return "2026年11月26日，国内花生通货米均价7971元/吨。"
-            if url == api_server.outcall_api.PEANUT_MEAL_PRICE_URL:
+            if url == outcall_api.PEANUT_MEAL_PRICE_URL:
                 return "11月26日，国内花生粕市场主流参考价格为3150元/吨。"
             return (
                 "<table><tr data-currency='美元'>"
@@ -5040,20 +5056,20 @@ DATE: 11/5/2026
             )
 
         with patch.object(
-            api_server.outcall_api, "fetch_public_json", side_effect=fake_public_json
+            outcall_api, "fetch_public_json", side_effect=fake_public_json
         ), patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_text",
             return_value=(
                 'var hq_str_nf_CF0="棉花连续,094409,15560.000,15625.000,'
                 '15460.000,0.000,15470.000,15475.000,15475.000";'
             ),
         ), patch.object(
-            api_server.outcall_api,
+            outcall_api,
             "fetch_public_html",
             side_effect=fake_public_html,
         ):
-            result = api_server.outcall_api.get_market_prices()
+            result = outcall_api.get_market_prices()
 
         self.assertEqual(
             set(result["prices"]),
@@ -5295,7 +5311,7 @@ DATE: 11/5/2026
             }
         }
         with patch.object(
-            api_server.outcall_api, "fetch_public_json", return_value=history
+            outcall_api, "fetch_public_json", return_value=history
         ) as fetch:
             response = self.request("/api/market-history?asset=btc&locale=en")
 
@@ -5334,7 +5350,7 @@ DATE: 11/5/2026
             '"l":"15490.000","c":"15550.000"}]);'
         )
         with patch.object(
-            api_server.outcall_api, "fetch_public_text", return_value=history
+            outcall_api, "fetch_public_text", return_value=history
         ):
             response = self.request("/api/market-history?asset=zce_cotton")
 

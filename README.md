@@ -3,7 +3,7 @@
 The project is split into a static frontend and a Python JSON API:
 
 - `frontend/` contains the browser pages and JavaScript.
-- `api_server.py` handles API routes; `auth_manager.py` contains registration, login, and session handling.
+- `fastapi_app/` contains the FastAPI routes and application lifecycle; `api_server.py` retains shared document-analysis helpers and the startup entry point. `auth_manager.py` contains registration, login, and session handling.
 - `docs_analysis/` contains format-specific analysis, the local OCR worker, `coo_parser/`, and the local Qwen integration in `llm/`.
 - `business_managers/` contains business operations, including `contract_maker/` for document generation and `outcall_api.py` for market and carrier data.
 - `db_manager.py` owns SQLite schema setup and database operations. Uploaded files, accounts, and quotations are stored in the root `uploads.db`.
@@ -28,6 +28,8 @@ Start the API:
 ```powershell
 .\.venv\Scripts\python.exe web-python.py
 ```
+
+The command runs FastAPI with Uvicorn. API documentation is available at `http://127.0.0.1:8000/docs`. Database initialization, pending document recovery and optional mail polling run during the application lifecycle.
 
 Start the frontend:
 

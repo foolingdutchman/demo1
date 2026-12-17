@@ -7,5 +7,5 @@ dataset/
 dataset_analysis*.xlsx
 ~$*.xlsx
 dataset_analysis_qwen_results.json
-data/document_workflow.db*
-data/document_exports/
+data/
+
