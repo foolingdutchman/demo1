@@ -421,6 +421,21 @@ async function initOrderDocumentsPage() {
 						warning.textContent = App.t("order.document.analysis_failed");
 						item.append(warning);
 					}
+					if (file.analysis?.validation?.status === "needs_review") {
+						const warning = document.createElement("div");
+						warning.className = "notice";
+						warning.textContent = App.t("order.document.validation_review");
+						item.append(warning);
+						const issues = file.analysis.validation.issues || [];
+						if (issues.length) {
+							const details = document.createElement("div");
+							details.className = "meta";
+							details.textContent = issues.map(issue =>
+								[issue.type, issue.field, issue.source, issue.detail].filter(Boolean).join(": ")
+							).join("; ");
+							item.append(details);
+						}
+					}
 					if (file.binding_status === "pending") {
 						appendWaybillBinding(item, file);
 					} else if (file.bound_waybill) {

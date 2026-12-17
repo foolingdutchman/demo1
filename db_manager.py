@@ -1460,7 +1460,10 @@ def list_order_related_documents(user_id, order_id):
         if document["analysis_status"] == "complete" and document["analysis"] is not None:
             if document["bound_waybill"]:
                 document["binding_status"] = "bound"
-            elif document["category"] != "bill_of_lading":
+            elif (
+                document["category"] != "bill_of_lading"
+                or document["analysis"].get("validation", {}).get("status") == "needs_review"
+            ):
                 document["binding_status"] = "pending"
         documents.append(document)
     return documents
@@ -1670,13 +1673,15 @@ def bind_order_document(user_id, order_id, document_id, mode, number):
         if not row:
             return None
         raw, category, status, linked = row
-        if linked or status != "complete" or not raw or category == "bill_of_lading":
+        if linked or status != "complete" or not raw:
+            raise WaybillBindingError("binding_unavailable")
+        analysis = json.loads(raw)
+        if category == "bill_of_lading" and analysis.get("validation", {}).get("status") != "needs_review":
             raise WaybillBindingError("binding_unavailable")
         if mode == "create" and connection.execute(
             "SELECT 1 FROM waybills WHERE BL_NUMBER = ?", (number,)
         ).fetchone():
             raise WaybillBindingError("number_taken")
-        analysis = json.loads(raw)
         analysis["fields"] = {**(analysis.get("fields") or {}), "BL_NUMBER": number}
         if analysis.get("waybill") is not None:
             analysis["waybill"]["BL_NUMBER"] = number
@@ -1989,8 +1994,9 @@ def update_order_related_analysis(document_id, user_id, order_id, analysis):
         ).fetchone()
         if not exists:
             return 0
-        _merge_recognized_waybill(
-            connection, user_id, order_id, document_id, analysis)
+        if analysis.get("validation", {}).get("status") != "needs_review":
+            _merge_recognized_waybill(
+                connection, user_id, order_id, document_id, analysis)
         cursor = connection.execute(
             """UPDATE order_related_documents
                SET category = ?, analysis_json = ?, analysis_status = 'complete',

@@ -776,7 +776,7 @@ def enrich_origin_certificate(analysis, result):
     return analysis
 
 
-def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
+def extract_pdf_ocr_document(pdf_bytes, locale="zh-CN"):
     total_page_count, _ = extract_pdf_text(pdf_bytes, locale)
     pages = extract_pdf_document(pdf_bytes, locale)
     native_texts = [
@@ -813,11 +813,26 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
     combined_text = "\n".join(
         _layout_document_text(page) for page in combined_pages
     ).strip()
+    return {
+        "page_count": total_page_count,
+        "pages": combined_pages,
+        "ocr_pages": ocr_pages or pages,
+        "text": combined_text,
+        "text_source": "text_and_pp_structure" if text and ocr_text else (
+            "ocr" if ocr_text else "text"
+        ),
+    }
+
+
+def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
+    extracted = extract_pdf_ocr_document(pdf_bytes, locale)
+    combined_pages = extracted["pages"]
+    combined_text = extracted["text"]
     analysis = analyze_shipping_document_text(combined_text, combined_pages)
     if analysis["category"] == "bill_of_lading":
         from docs_analysis.bill_of_lading_ocr import enrich_bill_of_lading
         # PDF points and OCR pixels must not be mixed for spatial grouping.
-        analysis = enrich_bill_of_lading(analysis, ocr_pages or pages)
+        analysis = enrich_bill_of_lading(analysis, extracted["ocr_pages"])
     elif analysis["category"] == "certificate_of_origin":
         from docs_analysis.image_analysis import extract_coo_document
         analysis = enrich_origin_certificate(
@@ -837,10 +852,8 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
         combined_text, pages=combined_pages,
     )
     analysis["source"] = "pdf"
-    analysis["page_count"] = total_page_count
-    analysis["text_source"] = "text_and_pp_structure" if text and ocr_text else (
-        "ocr" if ocr_text else "text"
-    )
+    analysis["page_count"] = extracted["page_count"]
+    analysis["text_source"] = extracted["text_source"]
     return analysis
 
 

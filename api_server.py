@@ -41,15 +41,14 @@ from docs_analysis.excel_analysis import EXCEL_EXTENSIONS, ExcelAnalysisError, b
 from i18n import SUPPORTED_LOCALES, get_locale, get_messages, translate
 from docs_analysis.image_analysis import (
     IMAGE_MIME_TYPES,
-    analyze_image_shipping_document,
     is_image_file,
 )
 from docs_analysis.pdf_analysis import (
     PDF_EXTENSIONS,
     PdfAnalysisError,
-    analyze_pdf_shipping_document,
     build_pdf_analysis,
 )
+from workflows.document_graph import run_document_workflow
 
 
 LOCAL_ENV_PATH = Path(__file__).with_name(".env")
@@ -130,10 +129,15 @@ def analyze_related_document(user_id, order_id, document_id, locale):
             extension = Path(filename).suffix.lower()
             if extension in EXCEL_EXTENSIONS:
                 analysis = build_excel_analysis(content, locale)
-            elif extension in PDF_EXTENSIONS:
-                analysis = analyze_pdf_shipping_document(content, locale)
             else:
-                analysis = analyze_image_shipping_document(filename, content, locale)
+                result = run_document_workflow(
+                    {
+                        "filename": filename, "content": content, "locale": locale,
+                        "expected_category": previous_category,
+                    },
+                    thread_id=f"order-document-{user_id}-{order_id}-{document_id}",
+                )
+                analysis = result["analysis"]
             if previous_category == "certificate_of_origin" and analysis["category"] != previous_category:
                 analysis.update({
                     "category": previous_category, "category_label": previous_category,

@@ -4086,12 +4086,12 @@ DATE: 11/5/2026
             "Content-Type: application/pdf\r\n\r\nbill\r\n"
             f"--{boundary}--\r\n"
         ).encode()
-        def recognize(content, locale):
-            return pdf_analysis.analyze_shipping_document_text({
+        def recognize(state, thread_id):
+            return {"analysis": pdf_analysis.analyze_shipping_document_text({
                 b"origin": "CERTIFICATE OF ORIGIN\nCertificate No: COO-1\nB/L No: BL-101",
                 b"bill": "BILL OF LADING\nB/L No: BL-101\nNet Weight: 100 KGS",
-            }[content])
-        with patch.object(api_server, "analyze_pdf_shipping_document", side_effect=recognize), \
+            }[state["content"]])}
+        with patch.object(api_server, "run_document_workflow", side_effect=recognize), \
              patch.object(api_server.threading, "Thread", ImmediateThread):
             response = self.request(
                 "/api/orders/1/documents/related_documents", "POST", body,
@@ -4368,7 +4368,7 @@ DATE: 11/5/2026
         counter_lock = threading.Lock()
         active = 0
         max_active = 0
-        def failed_ocr(filename, content, locale):
+        def failed_ocr(state, thread_id):
             nonlocal active, max_active
             with counter_lock:
                 active += 1
@@ -4396,7 +4396,7 @@ DATE: 11/5/2026
             "Content-Type: image/png\r\n\r\nimage\r\n"
             f"--{boundary}--\r\n"
         ).encode()
-        with patch.object(api_server, "analyze_image_shipping_document", side_effect=failed_ocr) as analyze:
+        with patch.object(api_server, "run_document_workflow", side_effect=failed_ocr) as analyze:
             try:
                 response = self.request(
                     "/api/orders/1/documents/related_documents", "POST", body,
@@ -4480,6 +4480,53 @@ DATE: 11/5/2026
         )
         self.assertIn(document["id"], waybill["related_document_ids"])
 
+    def test_validation_review_prevents_automatic_waybill_link(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        document = db_manager.create_order_related_document(1, 1, "bill.png", "image/png", b"image")
+        db_manager.update_order_related_analysis(document["id"], 1, 1, {
+            "category": "bill_of_lading",
+            "fields": {"BL_NUMBER": "BL-123"},
+            "validation": {"status": "needs_review", "issues": [{"type": "conflict"}]},
+        })
+        self.assertEqual(db_manager.list_waybills(1, 1), [])
+        stored = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(stored["analysis"]["validation"]["status"], "needs_review")
+        db_manager.bind_order_document(1, 1, document["id"], "create", "BL-123")
+        self.assertEqual(db_manager.list_waybills(1, 1)[0]["BL_NUMBER"], "BL-123")
+
+    def test_related_document_uses_checkpointed_workflow(self):
+        from workflows import document_graph as workflow
+        from workflows import nodes
+
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        document = db_manager.create_order_related_document(1, 1, "bill.png", "image/png", b"image")
+        root = Path(self.temp_dir.name)
+        with patch.object(workflow, "DATABASE_PATH", root / "workflow.db"), \
+             patch.object(nodes, "EXPORT_DIRECTORY", root / "exports"), \
+             patch("docs_analysis.image_analysis.extract_document_ocr_data", return_value={
+                 "text": "BILL OF LADING\nBL NO: TEST1234", "pages": [],
+             }), patch("docs_analysis.llm.ollama_client.analyze_document_with_qwen", return_value={
+                 "document_type": "bill_of_lading", "fields": {},
+             }):
+            api_server.analyze_related_document(1, 1, document["id"], "en")
+        stored = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(stored["analysis_status"], "complete")
+        self.assertEqual(stored["analysis"]["validation"]["status"], "needs_review")
+        self.assertTrue(Path(stored["analysis"]["exports"]["json"]).exists())
+        self.assertEqual(db_manager.list_waybills(1, 1), [])
+
     def test_existing_coo_reanalysis_runs_once_and_retains_link(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             connection.execute(
@@ -4500,10 +4547,10 @@ DATE: 11/5/2026
         pending = db_manager.list_order_related_documents(1, 1)[0]
         self.assertEqual(pending["analysis_status"], "pending")
         self.assertEqual(pending["recognized_text"], "old reviewed text")
-        with patch.object(api_server, "analyze_image_shipping_document", return_value={
+        with patch.object(api_server, "run_document_workflow", return_value={"analysis": {
             "category": None, "category_label": "unrecognized", "fields": {},
             "text": "new OCR", "matched": False, "waybill": None, "status": "unrecognized",
-        }), patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()):
+        }}), patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()):
             api_server.resume_pending_document_analysis(jobs, "en")
         updated = db_manager.list_order_related_documents(1, 1)[0]
         self.assertEqual(updated["analysis_status"], "complete")
@@ -4529,17 +4576,17 @@ DATE: 11/5/2026
         db_manager.bind_order_document(1, 1, doc["id"], "create", "BL-OLD")
         original = db_manager.list_order_related_documents(1, 1)[0]["analysis"]
         jobs = db_manager.prepare_origin_certificate_reanalysis()
-        with patch.object(api_server, "analyze_image_shipping_document", side_effect=RuntimeError("test failure")):
+        with patch.object(api_server, "run_document_workflow", side_effect=RuntimeError("test failure")):
             api_server.resume_pending_document_analysis(jobs, "en")
         failed = db_manager.list_order_related_documents(1, 1)[0]
         self.assertEqual(failed["analysis_status"], "failed")
         self.assertEqual(failed["analysis"], original)
         self.assertEqual(db_manager.retry_order_related_analysis(doc["id"], 1, 1), "pending")
-        with patch.object(api_server, "analyze_image_shipping_document", return_value={
+        with patch.object(api_server, "run_document_workflow", return_value={"analysis": {
             "category": "certificate_of_origin", "fields": {
                 "BL_NUMBER": "BL-NEW", "VOYAGE_NUMBER": "different",
             }, "text": "new",
-        }):
+        }}):
             api_server.resume_pending_document_analysis([(1, 1, doc["id"])], "en")
         waybills = db_manager.list_waybills(1, 1)
         self.assertEqual(len(waybills), 1)
@@ -4601,8 +4648,8 @@ DATE: 11/5/2026
         ).code, 404)
         started = threading.Event()
         release = threading.Event()
-        def fail_again(filename, content, locale):
-            self.assertEqual(content, b"original-image")
+        def fail_again(state, thread_id):
+            self.assertEqual(state["content"], b"original-image")
             started.set()
             if not release.wait(5):
                 raise RuntimeError("test timed out")
@@ -4618,7 +4665,7 @@ DATE: 11/5/2026
                 self.assertLess(time.monotonic(), deadline)
                 time.sleep(0.01)
 
-        with patch.object(api_server, "analyze_image_shipping_document", side_effect=fail_again) as analyze:
+        with patch.object(api_server, "run_document_workflow", side_effect=fail_again) as analyze:
             try:
                 self.assertEqual(self.request(path, "POST").code, 202)
                 self.assertTrue(started.wait(2))
@@ -4631,7 +4678,7 @@ DATE: 11/5/2026
         recognized = pdf_analysis.analyze_shipping_document_text(
             "BILL OF LADING\nB/L No: BL-RETRY\nNet Weight: 100 KGS"
         )
-        with patch.object(api_server, "analyze_image_shipping_document", return_value=recognized) as analyze:
+        with patch.object(api_server, "run_document_workflow", return_value={"analysis": recognized}) as analyze:
             self.assertEqual(self.request(path, "POST").code, 202)
             current, details = wait_for_status("complete")
             self.assertEqual(analyze.call_count, 1)
