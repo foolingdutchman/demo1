@@ -13,29 +13,29 @@ import sqlite3
 import threading
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-import account_manager
+from business_managers import account_manager
 import docs_analysis.ai_analysis as ai_analysis
 import auth_manager
 import db_manager
 import docs_analysis.image_analysis as image_analysis
-import contract_maker.import_invoice as import_invoice
-import contract_maker.import_packinglist as import_packinglist
-import contract_maker.domestic_sale_contract as domestic_sale_contract
-import order_manager
-import order_progress
-import goods_transfer
+import business_managers.contract_maker.import_invoice as import_invoice
+import business_managers.contract_maker.import_packinglist as import_packinglist
+import business_managers.contract_maker.domestic_sale_contract as domestic_sale_contract
+from business_managers import order_manager
+from business_managers import order_progress
+from business_managers import goods_transfer
 import local_environment
-import mail_manager
-import mail_attachments
+from business_managers import mail_manager
+from business_managers import mail_attachments
 import mail_server.mail_server as mail_server
-import outcall_api
+from business_managers import outcall_api
 import docs_analysis.pdf_analysis as pdf_analysis
-import contract_maker.purchase_contract as purchase_contract
-import quotation_manager
-import products_pricing
-import sale_manager
-import sale_invoice
-import receipt_manager
+import business_managers.contract_maker.purchase_contract as purchase_contract
+from business_managers import quotation_manager
+from business_managers import products_pricing
+from business_managers import sale_manager
+from business_managers import sale_invoice
+from business_managers import receipt_manager
 from docs_analysis.ai_analysis import TEXT_EXTENSIONS, decode_text_file
 from docs_analysis.excel_analysis import EXCEL_EXTENSIONS, ExcelAnalysisError, build_excel_analysis
 from i18n import SUPPORTED_LOCALES, get_locale, get_messages, translate

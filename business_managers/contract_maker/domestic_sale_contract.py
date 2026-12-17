@@ -3,11 +3,11 @@ from html import escape
 from io import BytesIO
 from pathlib import Path
 import re
-import sale_manager
+from business_managers import sale_manager
 
 from reportlab.platypus import KeepTogether, SimpleDocTemplate, Spacer, Table, TableStyle
 
-from contract_maker.purchase_contract import (
+from business_managers.contract_maker.purchase_contract import (
     DOCUMENT_FONT,
     _DocumentParagraph,
     _contract_abbreviation,
@@ -22,7 +22,7 @@ from contract_maker.purchase_contract import (
 )
 
 
-TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
+TEMPLATE_DIR = Path(__file__).resolve().parent.parent.parent / "templates"
 WEIGHT_IN_KG = {
     "MT": Decimal("1000"),
     "KG": Decimal("1"),

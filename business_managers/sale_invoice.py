@@ -7,13 +7,13 @@ import re
 import sqlite3
 
 import db_manager
-import goods_transfer
-import sale_manager
-from contract_maker import domestic_sale_contract, import_invoice
-from contract_maker.purchase_contract import _contract_abbreviation, _contract_date_code
+from business_managers import goods_transfer
+from business_managers import sale_manager
+from business_managers.contract_maker import domestic_sale_contract, import_invoice
+from business_managers.contract_maker.purchase_contract import _contract_abbreviation, _contract_date_code
 
 
-TEMPLATE_DIR = Path(__file__).resolve().parent / "templates"
+TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
 
 
 class SaleInvoiceError(ValueError):

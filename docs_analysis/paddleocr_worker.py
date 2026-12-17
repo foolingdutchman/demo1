@@ -332,9 +332,9 @@ def main():
             lang="ch", use_doc_orientation_classify=False,
             use_doc_unwarping=False, use_textline_orientation=False,
         )
-        from coo_parser import parse_sudan_coo
-        from coo_parser.parser import load_pages
-        from coo_parser.templates import PaddleOCREngine
+        from docs_analysis.coo_parser import parse_sudan_coo
+        from docs_analysis.coo_parser.parser import load_pages
+        from docs_analysis.coo_parser.templates import PaddleOCREngine
 
         pages = load_pages(str(source_path))
         engine = PaddleOCREngine(engine=ocr)
@@ -361,7 +361,7 @@ def main():
             lang="ch", use_doc_orientation_classify=False,
             use_doc_unwarping=False, use_textline_orientation=False,
         )
-        from coo_parser.parser import load_pages
+        from docs_analysis.coo_parser.parser import load_pages
         from docs_analysis.phytosanitary_ocr import red_text_image
 
         text_lines = []

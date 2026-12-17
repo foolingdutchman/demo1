@@ -5,7 +5,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-import outcall_api as api
+from business_managers import outcall_api as api
 
 
 class WaybillTrackingTests(unittest.TestCase):
@@ -32,7 +32,7 @@ class WaybillTrackingTests(unittest.TestCase):
         self.assertEqual(result["containers"][1]["status"], "Discharged")
 
     @patch.dict(os.environ, CMA_CGM_API_KEY="test-only")
-    @patch("outcall_api.urlopen")
+    @patch("business_managers.outcall_api.urlopen")
     def test_cma_cgm_reads_all_pages_and_uses_latest_actual_event(self, fetch):
         event = {
             "eventType": "EQUIPMENT", "eventClassifierCode": "ACT",
@@ -58,7 +58,7 @@ class WaybillTrackingTests(unittest.TestCase):
         self.assertEqual([item["status"] for item in result["containers"]], ["DISC", "Gate in empty at depot"])
         self.assertEqual(result["containers"][1]["location"], "QINGDAO")
 
-    @patch("outcall_api.urlopen")
+    @patch("business_managers.outcall_api.urlopen")
     def test_cma_requires_key_without_browser_fallback(self, fetch):
         with patch.dict(os.environ, CMA_CGM_API_KEY=""):
             with self.assertRaisesRegex(api.TrackingUnavailable, "CMA_CGM_API_KEY"):
@@ -67,7 +67,7 @@ class WaybillTrackingTests(unittest.TestCase):
         self.playwright.assert_not_called()
 
     @patch.dict(os.environ, CMA_CGM_API_KEY="test-only")
-    @patch("outcall_api.urlopen")
+    @patch("business_managers.outcall_api.urlopen")
     def test_cma_empty_estimated_and_unauthorized_are_not_shipment_statuses(self, fetch):
         response = fetch.return_value.__enter__.return_value
         response.headers = {}

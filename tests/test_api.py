@@ -20,14 +20,14 @@ from unittest.mock import patch
 import docs_analysis.ai_analysis as ai_analysis
 import api_server
 import db_manager
-import goods_transfer
-import sale_invoice
-import receipt_manager
+from business_managers import goods_transfer
+from business_managers import sale_invoice
+from business_managers import receipt_manager
 import docs_analysis.excel_analysis as excel_analysis
 import docs_analysis.image_analysis as image_analysis
-import order_manager
-import sale_manager
-import mail_manager
+from business_managers import order_manager
+from business_managers import sale_manager
+from business_managers import mail_manager
 from mail_server import mail_server
 import docs_analysis.pdf_analysis as pdf_analysis
 import pandas as pd
@@ -3101,7 +3101,10 @@ Gross/Net Weight: 120000/98500 KGS
         ).encode() + content.getvalue() + (
             f"\r\n--{boundary}--\r\n"
         ).encode()
-        with patch.object(api_server.threading, "Thread", ImmediateThread):
+        with patch.object(api_server.threading, "Thread", ImmediateThread), patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "warehouse_manifest"},
+        ):
             response = self.request(
                 "/api/orders/1/documents/related_documents",
                 "POST",
@@ -3129,7 +3132,7 @@ Gross/Net Weight: 120000/98500 KGS
              waybill["warehouse_receipt"]["total_package_count"]),
             ("50000", "50030", "KG", "2500"),
         )
-        with patch("contract_maker.purchase_contract.build_contract_context", return_value={"product": "Cotton"}):
+        with patch("business_managers.contract_maker.purchase_contract.build_contract_context", return_value={"product": "Cotton"}):
             packing = api_server.import_packinglist.build_packinglist_context({}, waybill, "user", {})
         self.assertEqual(
             (packing["total_net_weight"], packing["total_gross_weight"], packing["pack_number"]),
@@ -3148,7 +3151,10 @@ Gross/Net Weight: 120000/98500 KGS
             waybill["warehouse_receipt"],
         )
         self.assertEqual(json.loads(self.request("/api/orders/1").read())["progress"]["warehouse_percent"], 5000)
-        with patch.object(api_server.threading, "Thread", ImmediateThread):
+        with patch.object(api_server.threading, "Thread", ImmediateThread), patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "warehouse_manifest"},
+        ):
             second = self.request(
                 "/api/orders/1/documents/related_documents", "POST", body,
                 {"Content-Type": f"multipart/form-data; boundary={boundary}"},
@@ -3878,7 +3884,11 @@ Gross/Net Weight: 120000/98500 KGS
         workbook.save(content)
         workbook.close()
 
-        analysis = excel_analysis.build_excel_analysis(content.getvalue())
+        with patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "warehouse_manifest"},
+        ):
+            analysis = excel_analysis.build_excel_analysis(content.getvalue())
 
         self.assertEqual(analysis["category"], "warehouse_manifest")
         receipt = analysis["warehouse_receipt"]
@@ -4314,6 +4324,9 @@ DATE: 11/5/2026
             image_analysis, "extract_phytosanitary_document", return_value={
                 "lines": ["PSC-2026-11"], "phyto_parser": {"template": None},
             }
+        ), patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "phytosanitary_certificate"},
         ):
             analysis = pdf_analysis.analyze_pdf_shipping_document(pdf_bytes)
         self.assertEqual(analysis["category"], "phytosanitary_certificate")
@@ -4330,6 +4343,9 @@ DATE: 11/5/2026
         ), patch.object(
             image_analysis, "extract_coo_document",
             return_value={"pages": [{"document_type": "CERTIFICATE_OF_ORIGIN"}]},
+        ), patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "certificate_of_origin"},
         ):
             analysis = image_analysis.analyze_image_shipping_document(
                 "origin.png", b"png-content", "en"
@@ -5517,7 +5533,11 @@ DATE: 11/5/2026
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
         upload_id = json.loads(upload_response.read())["upload"]["id"]
-        response = self.request(f"/api/uploads/{upload_id}?analyze=1")
+        with patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "unknown"},
+        ):
+            response = self.request(f"/api/uploads/{upload_id}?analyze=1")
         result = json.loads(response.read())
         analysis = result["analysis"]
         self.assertEqual(analysis["type"], "excel")

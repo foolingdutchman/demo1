@@ -5,7 +5,7 @@ from docs_analysis.package_extraction import extract_package_pairs
 
 def sudan_phyto_regions(form):
     import cv2
-    from coo_parser.boundary_detector import _snap_line
+    from docs_analysis.coo_parser.boundary_detector import _snap_line
 
     gray = cv2.cvtColor(form, cv2.COLOR_BGR2GRAY)
     mask = cv2.threshold(gray, 130, 255, cv2.THRESH_BINARY_INV)[1]
@@ -74,8 +74,8 @@ def _region_fields(text):
 
 
 def parse_phytosanitary_document(image, engine):
-    from coo_parser.boundary_detector import rectify_document
-    from coo_parser.parser import crop_region
+    from docs_analysis.coo_parser.boundary_detector import rectify_document
+    from docs_analysis.coo_parser.parser import crop_region
 
     def read(crop):
         return [item["text"].strip() for item in engine.recognize(crop) if item["text"].strip()]

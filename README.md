@@ -4,12 +4,13 @@ The project is split into a static frontend and a Python JSON API:
 
 - `frontend/` contains the browser pages and JavaScript.
 - `api_server.py` handles API routes; `auth_manager.py` contains registration, login, and session handling.
-- `docs_analysis/` contains format-specific analysis and the local OCR worker.
-- `contract_maker/` generates purchase contracts, invoices and packing lists using `templates/`.
-- `outcall_api.py` retrieves public market data and queries carrier tracking services.
+- `docs_analysis/` contains format-specific analysis, the local OCR worker, `coo_parser/`, and the local Qwen integration in `llm/`.
+- `business_managers/` contains business operations, including `contract_maker/` for document generation and `outcall_api.py` for market and carrier data.
 - `db_manager.py` owns SQLite schema setup and database operations. Uploaded files, accounts, and quotations are stored in the root `uploads.db`.
 - Imported cotton quotations display the file's stored upload date (UTC, `YYYY-MM-DD`) as `quotation_date`. Existing undated rows with a surviving upload are backfilled at startup; template rows and rows whose upload is unavailable remain undated.
 - `frontend/index.html` is the public landing page. Sign in or register to open `frontend/assets.html`, the authenticated upload workspace.
+
+Python integrations must use the package paths, for example `business_managers.order_manager`, `docs_analysis.coo_parser`, and `docs_analysis.llm.ollama_client`. The former root-level import paths are not retained.
 
 ## Run locally
 
@@ -77,6 +78,8 @@ Sender addresses can be forged; address matching alone does not authenticate the
 
 ## Local document OCR
 
+Shipping-document uploads also send extracted OCR text, table cells, layout blocks and visual-region coordinates to the local Ollama model `qwen3:4b` (default Ollama endpoint `http://localhost:11434`). Install the root requirements and keep Ollama running with that model available. The analysis result includes a `qwen` object validated with Pydantic (`document_type`, `confidence`, `fields`, `field_evidence`, `evidence_status` and `line_items`). It is returned separately and does not overwrite the existing OCR-derived business fields.
+
 Sale receipts and order payments use native PDF text when available. Images and scanned PDFs use a single positioned PaddleOCR pass without PP-Structure. Recognition uses the party columns and numeric amount cell, preserves masked names as printed, and returns `receipt_date` plus optional `receipt_time` at the precision shown on the receipt. The clock is stored in the upload analysis; confirmation forms still use the date only.
 
 For searchable `Payment Transaction Details` PDFs, the payment form uses the debit account holder, beneficiary name, debit date and debit amount. The second page can supply the beneficiary name and bank release timestamp. Review metadata keeps `value_date`, `payment_status` and `released_to_bank_raw` separate: a release timestamp is not proof of settlement.
@@ -124,7 +127,7 @@ For Sudan phytosanitary certificates (images or the first PDF page), the local O
 
 Certificates of origin can supply the combined vessel/voyage text and invoice number and date, including interleaved OCR table text. Existing recognized certificates are backfilled once, replacing those three fields where a value is reliably extracted; later manual edits are preserved on subsequent restarts.
 
-All documents classified as certificates of origin are also parsed with `coo_parser` in the local OCR worker. The first page's outer border is detected and perspective-corrected before applying the Sudan V2 regions; if the border cannot be detected, recognition fails and can be retried. The template targets a single-page Sudan certificate and may be incorrect for other layouts; verify results and waybill fields against the source. Structured results and OCR regions are stored with the document, and conflicting extracted fields are not applied. The OCR requirements include OpenCV and `pypdfium2`; install updated requirements before restarting the API. On API startup, existing completed or failed origin certificates are queued once for background reanalysis; pending work resumes on later restarts. A failure retains the original file and previous analysis and can be retried from the documents page. Successfully reprocessed fields may replace existing waybill values.
+All documents classified as certificates of origin are also parsed with `docs_analysis.coo_parser` in the local OCR worker. The first page's outer border is detected and perspective-corrected before applying the Sudan V2 regions; if the border cannot be detected, recognition fails and can be retried. The template targets a single-page Sudan certificate and may be incorrect for other layouts; verify results and waybill fields against the source. Structured results and OCR regions are stored with the document, and conflicting extracted fields are not applied. The OCR requirements include OpenCV and `pypdfium2`; install updated requirements before restarting the API. On API startup, existing completed or failed origin certificates are queued once for background reanalysis; pending work resumes on later restarts. A failure retains the original file and previous analysis and can be retried from the documents page. Successfully reprocessed fields may replace existing waybill values.
 
 For origin certificates, package quantities and units are extracted from the goods description (not container counts) and applied to the linked waybill only when unambiguous. Existing stored results are not automatically reprocessed by this change.
 

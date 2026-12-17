@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import db_manager
-import mail_manager
+from business_managers import mail_manager
 from mail_server import mail_server
 
 

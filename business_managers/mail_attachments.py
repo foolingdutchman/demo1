@@ -14,7 +14,7 @@ import threading
 
 import db_manager
 from docs_analysis import excel_analysis, image_analysis, pdf_analysis
-import quotation_manager
+from business_managers import quotation_manager
 from docs_analysis.document_ai import FIELD_PATTERNS
 
 
@@ -288,32 +288,36 @@ def analyze(filename, content, content_type=""):
         if manifest is not None:
             text = excel_analysis.extract_excel_text(content)
             from docs_analysis.document_ai import analyze_document
+            from docs_analysis.llm.ollama_client import analyze_document_with_qwen
+            tables = [{"rows": [
+                {"text": str(container), "cells": [
+                    {"text": str(value), "bbox": None, "confidence": 1.0}
+                    for value in container.values()
+                ], "bbox": None}
+                for container in manifest.get("containers") or []
+            ], "bbox": None}]
+            document_ai = analyze_document(
+                text, tables=tables, category="warehouse_manifest",
+            )
             return {
                 "category": "warehouse_manifest", "matched": True,
                 "fields": {"BL_NUMBER": manifest["bl_number"]},
                 "warehouse_receipt": manifest,
                 "text": text,
-                "document_ai": analyze_document(
-                    text, tables=[{"rows": [
-                        {"text": str(container), "cells": [
-                            {"text": str(value), "bbox": None, "confidence": 1.0}
-                            for value in container.values()
-                        ], "bbox": None}
-                        for container in manifest.get("containers") or []
-                    ], "bbox": None}], category="warehouse_manifest",
-                ),
+                "document_ai": document_ai,
+                "qwen": analyze_document_with_qwen(text, tables=tables),
             }, []
         quotations = excel_analysis.extract_template_quotation_rows(content)
         if quotations:
             return {"category": "quotation"}, quotations
-        text = excel_analysis.extract_excel_text(content)
-        from docs_analysis.document_ai import analyze_document
-        document_ai = analyze_document(text)
-        category = document_ai["classification"]["category"]
+        excel_result = excel_analysis.build_excel_analysis(content)
         return {
-            "category": category, "matched": category is not None,
-            "fields": document_ai["semantic"]["fields"],
-            "text": text, "document_ai": document_ai,
+            "category": excel_result["category"],
+            "matched": excel_result["matched"],
+            "fields": excel_result["fields"],
+            "text": excel_result["text"],
+            "document_ai": excel_result["document_ai"],
+            "qwen": excel_result["qwen"],
         }, []
     if extension == ".pdf":
         return pdf_analysis.analyze_pdf_shipping_document(content), []

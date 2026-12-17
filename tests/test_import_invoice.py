@@ -3,8 +3,8 @@ import unittest
 
 from pypdf import PdfReader
 
-import contract_maker.import_invoice as import_invoice
-import contract_maker.purchase_contract as purchase_contract
+import business_managers.contract_maker.import_invoice as import_invoice
+import business_managers.contract_maker.purchase_contract as purchase_contract
 from reportlab.lib.styles import ParagraphStyle
 
 

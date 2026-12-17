@@ -13,8 +13,8 @@ from reportlab.pdfgen.canvas import Canvas
 
 import db_manager
 from docs_analysis import excel_analysis
-import mail_attachments
-import mail_manager
+from business_managers import mail_attachments
+from business_managers import mail_manager
 from mail_server import mail_server
 
 
@@ -241,7 +241,7 @@ class MailAttachmentTests(unittest.TestCase):
     def test_image_dispatch_and_failed_analysis_can_be_retried(self):
         email_id, attachment_id = self.save("scan.png")
         with patch.object(mail_attachments.image_analysis, "analyze_image_shipping_document",
-                          side_effect=RuntimeError("OCR unavailable")), self.assertLogs("mail_attachments", level="ERROR"):
+                          side_effect=RuntimeError("OCR unavailable")), self.assertLogs(mail_attachments.LOGGER, level="ERROR"):
             mail_attachments.process_one(self.database, attachment_id)
         self.assertEqual(mail_manager.get_email(1, email_id)["attachments"][0]["status"], "failed")
         mail_attachments.retry(1, email_id, attachment_id)
@@ -262,7 +262,7 @@ class MailAttachmentTests(unittest.TestCase):
         email_id, attachment_id = self.save("manifest.xlsx")
         analysis = self.analysis(category="warehouse_manifest")
         analysis["warehouse_receipt"] = {**old, "total_net_weight": "20"}
-        with self.assertLogs("mail_attachments", level="ERROR"):
+        with self.assertLogs(mail_attachments.LOGGER, level="ERROR"):
             self.process(attachment_id, analysis)
         self.assertEqual(self.scalar("SELECT count(*) FROM order_related_documents"), 0)
         self.assertEqual(json.loads(self.scalar("SELECT WAREHOUSE_RECEIPT_JSON FROM waybills WHERE BL_NUMBER='BL-100'")), old)
@@ -355,7 +355,11 @@ class MailAttachmentTests(unittest.TestCase):
         output = BytesIO()
         workbook.save(output)
         email_id, attachment_id = self.save("unknown.xlsx", output.getvalue())
-        mail_attachments.process_one(self.database, attachment_id)
+        with patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "unknown"},
+        ):
+            mail_attachments.process_one(self.database, attachment_id)
         self.assertEqual(mail_manager.get_email(1, email_id)["attachments"][0]["status"], "unrecognized")
         self.assertEqual(self.scalar("SELECT count(*) FROM uploads"), 0)
 
@@ -370,7 +374,11 @@ class MailAttachmentTests(unittest.TestCase):
         with closing(sqlite3.connect(self.database)) as c, c:
             c.execute("UPDATE waybills SET BL_NET_WEIGHT='19000' WHERE BL_NUMBER='BL-100'")
         email_id, attachment_id = self.save("manifest.xlsx", output.getvalue())
-        mail_attachments.process_one(self.database, attachment_id)
+        with patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "warehouse_manifest"},
+        ):
+            mail_attachments.process_one(self.database, attachment_id)
         item = mail_manager.get_email(1, email_id)["attachments"][0]
         self.assertEqual((item["status"], item["category"]), ("linked", "warehouse_manifest"))
         receipt = json.loads(self.scalar("SELECT WAREHOUSE_RECEIPT_JSON FROM waybills WHERE BL_NUMBER='BL-100'"))
@@ -393,7 +401,7 @@ class MailAttachmentTests(unittest.TestCase):
                    BEGIN SELECT RAISE(ABORT, 'quotation failed'); END"""
             )
         with patch.object(mail_attachments, "analyze", return_value=({"category": "quotation"}, matches)), \
-                self.assertLogs("mail_attachments", level="ERROR"):
+                self.assertLogs(mail_attachments.LOGGER, level="ERROR"):
             mail_attachments.process_one(self.database, attachment_id)
         self.assertEqual(self.scalar("SELECT count(*) FROM cotton_quotation_summary"), before)
         self.assertEqual(self.scalar("SELECT count(*) FROM uploads"), 0)
@@ -404,7 +412,7 @@ class MailAttachmentTests(unittest.TestCase):
         _, unmatched_id = self.save(uid="2")
         with patch.object(mail_attachments, "analyze",
                           side_effect=[RuntimeError("bad file"), (self.analysis("BL-LATER"), [])]), \
-                self.assertLogs("mail_attachments", level="ERROR"):
+                self.assertLogs(mail_attachments.LOGGER, level="ERROR"):
             mail_attachments.process_pending(self.database)
         self.assertEqual(self.scalar("SELECT processing_status FROM received_email_attachments WHERE id=?", (bad_id,)), "failed")
         with closing(sqlite3.connect(self.database)) as c, c:

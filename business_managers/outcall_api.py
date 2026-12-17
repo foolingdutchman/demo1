@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import db_manager
-import products_pricing
+from business_managers import products_pricing
 
 
 GOLD_PRICE_API_URL = "https://api.gold-api.com/price/XAU"

@@ -832,6 +832,10 @@ def analyze_pdf_shipping_document(pdf_bytes, locale="zh-CN"):
         )
     from docs_analysis.vision_analysis import review_missing_fields
     analysis = review_missing_fields(analysis, combined_pages)
+    from docs_analysis.llm.ollama_client import analyze_document_with_qwen
+    analysis["qwen"] = analyze_document_with_qwen(
+        combined_text, pages=combined_pages,
+    )
     analysis["source"] = "pdf"
     analysis["page_count"] = total_page_count
     analysis["text_source"] = "text_and_pp_structure" if text and ocr_text else (

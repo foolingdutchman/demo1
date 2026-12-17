@@ -7,7 +7,7 @@ import re
 import sqlite3
 
 import db_manager
-import products_pricing
+from business_managers import products_pricing
 
 
 PROFILE_FIELDS = (

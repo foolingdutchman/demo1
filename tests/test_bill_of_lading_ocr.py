@@ -85,7 +85,7 @@ class BillRegionsTests(unittest.TestCase):
         )
         with patch.object(image_analysis, "extract_document_ocr_data", return_value={
             "text": "BILL OF LADING\nVoyage Number\nSHIPPER", "pages": [layout],
-        }):
+        }), patch("docs_analysis.llm.ollama_client.analyze_document_with_qwen", return_value={}):
             result = image_analysis.analyze_image_shipping_document("bill.jpg", b"", "en")
         for target in (result["waybill"], result["fields"]):
             self.assertEqual(target["BL_NUMBER"], "TEST1234")
@@ -108,7 +108,7 @@ class BillRegionsTests(unittest.TestCase):
                  {"width": 500, "height": 500, "page": 1, "items": []}
              ]), patch.object(image_analysis, "extract_document_ocr_data", return_value={
                  "text": "BILL OF LADING", "pages": [layout],
-             }):
+             }), patch("docs_analysis.llm.ollama_client.analyze_document_with_qwen", return_value={}):
             result = pdf_analysis.analyze_pdf_shipping_document(b"")
         self.assertEqual(result["waybill"]["VESSEL"], "H ORCA")
         self.assertEqual(result["waybill"]["VOYAGE_NUMBER"], "2614N")

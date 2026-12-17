@@ -1,7 +1,7 @@
 from decimal import Decimal
 import json
 import db_manager
-import sale_manager
+from business_managers import sale_manager
 import sqlite3
 DatabaseError = sqlite3.Error
 WEIGHT_IN_KG = {

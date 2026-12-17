@@ -1,5 +1,6 @@
 import unittest
 from io import BytesIO
+from unittest.mock import patch
 from openpyxl import Workbook
 
 from docs_analysis.excel_analysis import build_excel_analysis
@@ -129,10 +130,21 @@ class DocumentAiTests(unittest.TestCase):
         sheet.append(["Cotton", 10, 100])
         output = BytesIO()
         workbook.save(output)
-        result = build_excel_analysis(output.getvalue())
+        with patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={
+                "document_type": "commercial_invoice",
+                "confidence": 0.9,
+                "fields": {},
+                "field_evidence": {},
+                "line_items": [],
+            },
+        ):
+            result = build_excel_analysis(output.getvalue())
         self.assertEqual(result["category"], "commercial_invoice")
         self.assertEqual(result["document_ai"]["classification"]["template"], "tabular_document")
         self.assertEqual(result["document_ai"]["semantic"]["tables"][0]["rows"][0]["cells"][0]["text"], "Cotton")
+        self.assertEqual(result["qwen"]["document_type"], "commercial_invoice")
 
 
 if __name__ == "__main__":

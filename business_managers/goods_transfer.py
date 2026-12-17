@@ -17,11 +17,11 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen import canvas
 
 import db_manager
-import sale_manager
-from contract_maker.purchase_contract import DOCUMENT_FONT
+from business_managers import sale_manager
+from business_managers.contract_maker.purchase_contract import DOCUMENT_FONT
 
 
-TEMPLATE = Path(__file__).resolve().parent / "templates" / "docs_template.xlsx"
+TEMPLATE = Path(__file__).resolve().parent.parent / "templates" / "docs_template.xlsx"
 PRODUCT_NAMES = {"cotton": "棉花", "sesame": "芝麻", "peanut": "花生", "peanut_meal": "花生粕"}
 PRINT_MARGIN = 15 * mm
 FOOTER_HEIGHT = 18

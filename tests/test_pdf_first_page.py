@@ -30,7 +30,10 @@ class PdfTextFirstPageTests(unittest.TestCase):
         with patch.object(image_analysis, "extract_document_ocr_data", return_value={
             "text": "BILL OF LADING B/L No: BL-ONE FIRST PAGE",
             "pages": [{**first_page, "layout_provider": "PP-StructureV3"}],
-        }):
+        }), patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "bill_of_lading"},
+        ):
             analysis = pdf_analysis.analyze_pdf_shipping_document(content)
         self.assertEqual(analysis["page_count"], 2)
         self.assertEqual(analysis["category"], "bill_of_lading")
@@ -58,7 +61,7 @@ class PdfTextFirstPageTests(unittest.TestCase):
 class PdfOcrDocumentAiTests(unittest.TestCase):
     def test_worker_ocr_reads_only_first_pdf_page(self):
         from PIL import Image
-        import coo_parser.parser
+        from docs_analysis.coo_parser import parser as coo_parser_parser
         import docs_analysis.paddleocr_worker as paddleocr_worker
 
         with tempfile.TemporaryDirectory() as directory:
@@ -67,7 +70,7 @@ class PdfOcrDocumentAiTests(unittest.TestCase):
             first = Image.new("RGB", (100, 100), (255, 0, 0))
             second = Image.new("RGB", (100, 100), (0, 0, 255))
             first.save(source, "PDF", save_all=True, append_images=[second])
-            self.assertEqual(len(coo_parser.parser.load_pages(str(source))), 1)
+            self.assertEqual(len(coo_parser_parser.load_pages(str(source))), 1)
 
             class FakeOCR:
                 calls = 0

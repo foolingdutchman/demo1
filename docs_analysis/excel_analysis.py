@@ -785,7 +785,18 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
         if warehouse_manifest is not None:
             receipt = warehouse_manifest
             from docs_analysis.document_ai import analyze_document
+            from docs_analysis.llm.ollama_client import analyze_document_with_qwen
             text = extract_excel_text(file_bytes)
+            tables = [{"rows": [
+                {"text": str(container), "cells": [
+                    {"text": str(value), "bbox": None, "confidence": 1.0}
+                    for value in container.values()
+                ], "bbox": None}
+                for container in receipt.get("containers") or []
+            ], "bbox": None}]
+            document_ai = analyze_document(
+                text, tables=tables, category="warehouse_manifest",
+            )
             return {
                 "type": "excel",
                 "category": "warehouse_manifest",
@@ -797,15 +808,8 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
                 "warehouse_receipt": receipt,
                 "matched": True,
                 "text": text,
-                "document_ai": analyze_document(
-                    text, tables=[{"rows": [
-                        {"text": str(container), "cells": [
-                            {"text": str(value), "bbox": None, "confidence": 1.0}
-                            for value in container.values()
-                        ], "bbox": None}
-                        for container in receipt.get("containers") or []
-                    ], "bbox": None}], category="warehouse_manifest",
-                ),
+                "document_ai": document_ai,
+                "qwen": analyze_document_with_qwen(text, tables=tables),
             }
         sheets = []
         with pd.ExcelFile(BytesIO(file_bytes)) as workbook:
@@ -874,6 +878,8 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
             for sheet in sheets
         ]
         document_ai = analyze_document(text, tables=tables)
+        from docs_analysis.llm.ollama_client import analyze_document_with_qwen
+        qwen = analyze_document_with_qwen(text, tables=tables)
         classification = document_ai["classification"]["category"]
         return {
             "type": "excel", "sheets": sheets, "text": text,
@@ -881,6 +887,7 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
             "matched": classification is not None,
             "fields": document_ai["semantic"]["fields"],
             "document_ai": document_ai,
+            "qwen": qwen,
         }
     except (
         ImportError,

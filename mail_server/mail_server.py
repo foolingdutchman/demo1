@@ -14,7 +14,7 @@ import time
 
 import db_manager
 import local_environment
-import mail_manager
+from business_managers import mail_manager
 
 
 LOGGER = logging.getLogger(__name__)
@@ -154,7 +154,7 @@ def run_polling(address, password, database_path, stop_event):
         except (imaplib.IMAP4.error, OSError, sqlite3.Error, ValueError, RuntimeError, LookupError, MessageError):
             LOGGER.exception("Mailbox polling failed; will retry next cycle")
         try:
-            import mail_attachments
+            from business_managers import mail_attachments
             mail_attachments.process_pending(database_path, stop_event)
         except sqlite3.Error:
             LOGGER.exception("Could not process saved email attachments")

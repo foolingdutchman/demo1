@@ -1,7 +1,7 @@
 import json
 import unittest
 
-import sale_manager
+from business_managers import sale_manager
 
 
 class OrderSalesProfitTests(unittest.TestCase):

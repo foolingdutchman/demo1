@@ -13,7 +13,7 @@ from openpyxl import load_workbook
 
 import docs_analysis.excel_analysis as excel_analysis
 import docs_analysis.pdf_analysis as pdf_analysis
-import quotation_manager
+from business_managers import quotation_manager
 
 
 DATABASE_PATH = Path(__file__).with_name("uploads.db")
@@ -2189,7 +2189,7 @@ def _delete_unused_waybill(connection, user_id, order_id, number):
 
 
 def delete_waybill(user_id, order_id, number):
-    from sale_manager import remove_waybill_allocations
+    from business_managers.sale_manager import remove_waybill_allocations
 
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -2381,7 +2381,7 @@ def create_order(user_id, product, supplier_id, intermediary_id, quotation_id, q
     with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         if mail_attachment_id is not None:
-            import mail_attachments
+            from business_managers import mail_attachments
             attachment = mail_attachments.require_attachment(connection, user_id, mail_attachment_id)
             existing_order = mail_attachments.linked_order(connection, attachment, user_id)
             if existing_order is not None:

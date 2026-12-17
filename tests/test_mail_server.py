@@ -201,7 +201,7 @@ class MailServerTests(unittest.TestCase):
         stop = Mock()
         stop.is_set.side_effect = [False, True]
         with patch.object(mail_server, "poll_mailbox") as poll, \
-             patch("mail_attachments.process_pending") as process, \
+             patch("business_managers.mail_attachments.process_pending") as process, \
              patch.object(mail_server.time, "monotonic", side_effect=[100, 105]):
             mail_server.run_polling("a", "b", self.db, stop)
         poll.assert_called_once_with("a", "b", self.db, stop)
@@ -212,7 +212,7 @@ class MailServerTests(unittest.TestCase):
         stop = Mock()
         stop.is_set.side_effect = [False, True]
         with patch.object(mail_server, "poll_mailbox", side_effect=OSError("offline")), \
-             patch("mail_attachments.process_pending") as process, \
+             patch("business_managers.mail_attachments.process_pending") as process, \
              self.assertLogs(mail_server.LOGGER, level="ERROR"):
             mail_server.run_polling("a", "b", self.db, stop)
         process.assert_called_once_with(self.db, stop)

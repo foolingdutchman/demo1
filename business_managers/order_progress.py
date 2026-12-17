@@ -3,7 +3,7 @@ import json
 
 import db_manager
 import docs_analysis.pdf_analysis as pdf_analysis
-import sale_manager
+from business_managers import sale_manager
 
 
 DOCUMENT_TYPES = {"bill_of_lading", "certificate_of_origin", "phytosanitary_certificate"}

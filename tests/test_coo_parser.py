@@ -7,8 +7,8 @@ from unittest.mock import patch
 class CooParserTests(unittest.TestCase):
     def test_v2_unlabelled_route_and_wrapped_goods_columns(self):
         import numpy as np
-        import coo_parser
-        from coo_parser.document import SUDAN_COO_V2
+        from docs_analysis import coo_parser
+        from docs_analysis.coo_parser.document import SUDAN_COO_V2
 
         region_text = {
             "transport": "4.Means of transport and route\nBY SEA\n24/05/2026\n"
@@ -46,13 +46,13 @@ class CooParserTests(unittest.TestCase):
         self.assertEqual((goods["invoice_no"], goods["invoice_date_raw"]), ("TUH-CTN 14-2026", "24/05/2026"))
 
     def test_incomplete_route_and_ambiguous_invoice_are_not_guessed(self):
-        import coo_parser
+        from docs_analysis import coo_parser
         self.assertFalse(coo_parser._sea_route("BY SEA\n24/05/2026\nFOLK YANBU OP215E1MA\nQingdao"))
         self.assertEqual(coo_parser._invoice_fields("TUH-CTN\n14-2026\n24/05/2026\n25/05/2026"), (None, None))
 
     def test_regions_and_columns_produce_structured_result(self):
         import numpy as np
-        import coo_parser
+        from docs_analysis import coo_parser
 
         def items(text):
             return [{"text": text, "confidence": 0.9, "bbox": None}] if text else []
@@ -88,10 +88,10 @@ class CooParserTests(unittest.TestCase):
     def test_v2_detects_boundary_and_uses_rectified_regions_and_columns(self):
         import cv2
         import numpy as np
-        import coo_parser
-        from coo_parser.boundary_detector import rectify_document
-        from coo_parser.document import GOODS_COLUMNS, SUDAN_COO_V2
-        from coo_parser.parser import crop_region
+        from docs_analysis import coo_parser
+        from docs_analysis.coo_parser.boundary_detector import rectify_document
+        from docs_analysis.coo_parser.document import GOODS_COLUMNS, SUDAN_COO_V2
+        from docs_analysis.coo_parser.parser import crop_region
 
         image = np.full((900, 700, 3), 255, dtype=np.uint8)
         cv2.polylines(image, [np.array([[90, 60], [620, 85], [600, 830], [75, 810]])],
@@ -118,7 +118,7 @@ class CooParserTests(unittest.TestCase):
 
     def test_v2_tracks_shifted_rules_inside_rectified_border(self):
         import numpy as np
-        import coo_parser
+        from docs_analysis import coo_parser
 
         image = np.full((1000, 800, 3), 255, dtype=np.uint8)
         image[:410, 416] = 0
@@ -150,7 +150,7 @@ class CooParserTests(unittest.TestCase):
 
     def test_v2_boundary_failure_does_not_run_region_ocr(self):
         import numpy as np
-        import coo_parser
+        from docs_analysis import coo_parser
 
         class FakeEngine:
             def recognize(self, image):
@@ -160,5 +160,5 @@ class CooParserTests(unittest.TestCase):
             coo_parser.parse_sudan_coo(np.full((900, 700, 3), 255, dtype=np.uint8), FakeEngine())
 
     def test_conflicting_matches_are_not_guessed(self):
-        import coo_parser
+        from docs_analysis import coo_parser
         self.assertIsNone(coo_parser._find(r"INV: ([A-Z0-9/]+)", "INV: ONE/1\nINV: TWO/2"))

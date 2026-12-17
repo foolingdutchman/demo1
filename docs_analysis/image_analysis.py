@@ -166,6 +166,8 @@ def analyze_image_shipping_document(filename, image_bytes, locale):
 		)
 	from docs_analysis.vision_analysis import review_missing_fields
 	analysis = review_missing_fields(analysis, pages)
+	from docs_analysis.llm.ollama_client import analyze_document_with_qwen
+	analysis["qwen"] = analyze_document_with_qwen(text, pages=pages)
 	analysis.update({
 		"source": "image",
 		"status": "recognized" if analysis["matched"] else "unrecognized",

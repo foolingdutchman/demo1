@@ -88,7 +88,9 @@ class CooIntegrationTests(unittest.TestCase):
 
     def test_image_origin_uses_parser_and_preserves_structured_results(self):
         with patch.object(image_analysis, "extract_document_ocr_text", return_value="CERTIFICATE OF ORIGIN"), \
-             patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()) as parser:
+             patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()) as parser, \
+             patch("docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+                   return_value={"document_type": "certificate_of_origin"}):
             result = image_analysis.analyze_image_shipping_document("origin.png", b"image", "en")
         parser.assert_called_once_with(b"image", ".png")
         self.assertEqual(result["fields"]["BL_NUMBER"], "BL-123")
@@ -119,7 +121,9 @@ class CooIntegrationTests(unittest.TestCase):
         )), patch.object(image_analysis, "extract_document_ocr_data", return_value={
             "text": "CERTIFICATE OF ORIGIN with sufficient searchable text",
             "pages": [{"page": 1, "items": [], "layout_provider": "PP-StructureV3"}],
-        }), patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()) as parser:
+        }), patch.object(image_analysis, "extract_coo_document", return_value=certificate_result()) as parser, \
+             patch("docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+                   return_value={"document_type": "certificate_of_origin"}):
             result = pdf_analysis.analyze_pdf_shipping_document(output.getvalue())
         parser.assert_called_once_with(output.getvalue(), ".pdf")
         self.assertEqual(result["fields"]["BL_NUMBER"], "BL-123")

@@ -44,13 +44,13 @@ Then install the compatible PaddlePaddle runtime and PaddleOCR version as descri
 ## Run
 
 ```bash
-.\.venv-ocr\Scripts\python.exe -m coo_parser.exporter "path\to\coo.pdf" --out output --template sudan_coo_v2 --debug-regions
+.\.venv-ocr\Scripts\python.exe -m docs_analysis.coo_parser.exporter "path\to\coo.pdf" --out output --template sudan_coo_v2 --debug-regions
 ```
 
 For an image:
 
 ```bash
-.\.venv-ocr\Scripts\python.exe -m coo_parser.exporter "path\to\coo.png" --out output --template sudan_coo_v2
+.\.venv-ocr\Scripts\python.exe -m docs_analysis.coo_parser.exporter "path\to\coo.png" --out output --template sudan_coo_v2
 ```
 
 ## Important limitations

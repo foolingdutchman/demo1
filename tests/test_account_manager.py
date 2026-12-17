@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-import account_manager
+from business_managers import account_manager
 
 
 class AccountManagerTests(unittest.TestCase):

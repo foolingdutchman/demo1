@@ -2,8 +2,8 @@ import json
 import re
 
 import db_manager
-import quotation_manager
-import products_pricing
+from business_managers import quotation_manager
+from business_managers import products_pricing
 
 
 PRICING_FIELDS = {

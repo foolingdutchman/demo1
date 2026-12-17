@@ -11,7 +11,7 @@ import sqlite3
 import time
 
 import db_manager
-import mail_attachments
+from business_managers import mail_attachments
 
 
 CODE_LIFETIME = 600
