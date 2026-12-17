@@ -6,3 +6,4 @@ uploads.db
 dataset/
 dataset_analysis*.xlsx
 ~$*.xlsx
+dataset_analysis_qwen_results.json
