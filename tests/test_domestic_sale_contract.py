@@ -266,8 +266,10 @@ class DomesticSaleContractTests(unittest.TestCase):
         invoice_reader = PdfReader(io.BytesIO(invoice))
         invoice_text = " ".join(page.extract_text() or "" for page in invoice_reader.pages)
         packing_text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(packing)).pages)
-        self.assertIn("666.667", invoice_text)
-        self.assertIn("666.667", packing_text)
+        self.assertIn("800", invoice_text)
+        self.assertIn("800", packing_text)
+        self.assertRegex(packing_text, r"AAA\s+12\s+480\s+312")
+        self.assertRegex(packing_text, r"BBB\s+8\s+320\s+208")
         self.assertIn("TOTAL", packing_text)
         self.assertIn("AAA", packing_text)
         self.assertIn("BBB", packing_text)
@@ -279,12 +281,27 @@ class DomesticSaleContractTests(unittest.TestCase):
                 positions[stripped] = (cm[4] + tm[4], cm[5] + tm[5])
         invoice_reader.pages[0].extract_text(visitor_text=capture)
         self.assertAlmostEqual(positions["PRICE(USC/LB)"][0], positions["100"][0])
-        self.assertAlmostEqual(positions["NET WEIGHT(KGS)"][0], positions["666.667"][0])
-        self.assertAlmostEqual(positions["TOTAL AMOUNT(USD)"][0], positions["1,469.75"][0])
-        self.assertAlmostEqual(positions["100"][1], positions["666.667"][1])
-        self.assertAlmostEqual(positions["100"][1], positions["1,469.75"][1])
+        self.assertAlmostEqual(positions["NET WEIGHT(KGS)"][0], positions["800"][0])
+        self.assertAlmostEqual(positions["TOTAL AMOUNT(USD)"][0], positions["1,763.70"][0])
+        self.assertAlmostEqual(positions["100"][1], positions["800"][1])
+        self.assertAlmostEqual(positions["100"][1], positions["1,763.70"][1])
         operations = ContentStream(invoice_reader.pages[0].get_contents(), invoice_reader).operations
         self.assertFalse(any(operator in {b"l", b"re"} for _, operator in operations))
+        for container in receipt["containers"]:
+            container["package_count"] = "1"
+        invoice, packing, _, _, _ = sale_invoice._render_documents(
+            sale, order, waybill, receipt, selected, "INV-TEST-003", "2026-12-06"
+        )
+        invoice_text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(invoice)).pages)
+        packing_text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(packing)).pages)
+        self.assertIn("666.666", invoice_text)
+        self.assertIn("666.666", packing_text)
+        self.assertEqual(packing_text.count("333.333"), 2)
+        receipt["containers"][2]["package_count"] = "0"
+        with self.assertRaisesRegex(sale_invoice.SaleInvoiceError, "Invalid package count"):
+            sale_invoice._render_documents(
+                sale, order, waybill, receipt, selected, "INV-TEST-004", "2026-12-06"
+            )
 
     def test_cotton_invoice_uses_same_cny_per_lb_pricing_as_contract(self):
         sale = self.sale(

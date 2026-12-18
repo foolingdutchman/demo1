@@ -3417,12 +3417,12 @@ Gross/Net Weight: 120000/98500 KGS
         pdf = self.request(f"/api/orders/1/sale-invoices/{first['id']}/invoice")
         self.assertEqual(pdf.headers.get_content_type(), "application/pdf")
         text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf.read())).pages)
-        for expected in ("333.333", "666.68", "300", "600.01", first["invoice_no"]):
+        for expected in ("480", "960.02", "300", "600.01", first["invoice_no"]):
             self.assertIn(expected, text)
         pdf = self.request(f"/api/orders/1/sale-invoices/{first['id']}/packing-list")
         text = " ".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf.read())).pages)
         self.assertIn("AAA1", text)
-        self.assertIn("333.333", text)
+        self.assertIn("480", text)
         self.assertNotIn("BBB2", text)
         with self.assertRaises(sale_invoice.SaleInvoiceError):
             sale_invoice.create_invoice(2, 1, "BL-1", request)

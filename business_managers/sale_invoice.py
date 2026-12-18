@@ -74,37 +74,46 @@ def _render_documents(sale, order, waybill, receipt, selected, invoice_no, invoi
     selected_numbers = {item["container_number"].strip() for item in selected}
     all_containers = receipt["containers"]
     full = len(selected) == len(all_containers)
+    try:
+        package_counts = [
+            int(goods_transfer._packages(item.get("package_count")))
+            for item in all_containers
+        ]
+    except goods_transfer.TransferError as error:
+        raise SaleInvoiceError("Invalid package count") from error
+    total_packages = sum(package_counts)
     entries = [{
         "number": waybill["BL_NUMBER"],
         "net": receipt.get("total_net_weight"),
         "gross": receipt.get("total_gross_weight"),
-        "packages": receipt.get("total_package_count"),
+        "packages": total_packages,
     }] if full else [{
         "number": str(item["container_number"]).strip(),
         "net": item.get("net_weight"),
         "gross": item.get("gross_weight"),
-        "packages": item.get("package_count"),
-    } for item in all_containers if str(item["container_number"]).strip() in selected_numbers]
+        "packages": packages,
+    } for item, packages in zip(all_containers, package_counts)
+        if str(item["container_number"]).strip() in selected_numbers]
     rows = []
     for item in entries:
         net = _weight(item["net"], unit)
         gross = _weight(item["gross"], unit)
         if gross < net:
             raise SaleInvoiceError("Gross weight is less than net weight")
-        try:
-            packages = int(goods_transfer._packages(item["packages"]))
-        except goods_transfer.TransferError as error:
-            raise SaleInvoiceError("Invalid package count") from error
-        rows.append((item["number"], packages, net, gross))
+        rows.append((item["number"], item["packages"], net, gross))
     payable = sum((row[2] for row in rows), Decimal(0))
     waybill_net = _weight(waybill["BL_NET_WEIGHT"], waybill["WEIGHT_UNIT"])
     with localcontext() as context:
         context.prec = 100
-        net = waybill_net if full else (
-            waybill_net * len(selected) / len(all_containers)
-        ).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
-    if net <= 0:
+        allocated_weights = [waybill_net] if full else [
+            (waybill_net * row[1] / total_packages).quantize(
+                Decimal("0.001"), rounding=ROUND_HALF_UP
+            )
+            for row in rows
+        ]
+    if not allocated_weights or any(weight <= 0 for weight in allocated_weights):
         raise SaleInvoiceError("Waybill weight is too small to allocate")
+    net = sum(allocated_weights, Decimal(0))
     price_currency = sale["price_currency"] or sale["currency"]
     if price_currency not in {"USD", "CNY", "USC"} or sale["price_unit"] not in sale_manager.WEIGHT_IN_KG:
         raise SaleInvoiceError("Invalid sale price unit or currency")
@@ -209,9 +218,9 @@ def _render_documents(sale, order, waybill, receipt, selected, invoice_no, invoi
     packing_template = packing_template.replace(heading, "**B/L No.**" if full else "**Container No.**")
     row_pattern = re.compile(r"(?m)^" + re.escape(row_marker) + r".*$")
     row_text = "\n".join(
-        f"{number}\t{packages}\t{goods_transfer._format_number(net) if len(rows) == 1 else '—'}"
+        f"{number}\t{packages}\t{goods_transfer._format_number(allocated_net)}"
         f"\t{goods_transfer._format_number(gross)}"
-        for number, packages, _row_net, gross in rows
+        for (number, packages, _row_net, gross), allocated_net in zip(rows, allocated_weights)
     )
     if len(rows) > 1:
         row_text += (
