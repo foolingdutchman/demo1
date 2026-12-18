@@ -2,11 +2,15 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
 import json
+import logging
 import re
 import zipfile
 
+import httpx
 import pandas as pd
+from ollama import ResponseError
 from openpyxl.utils.exceptions import InvalidFileException
+from pydantic import ValidationError
 from xlrd.biffh import XLRDError
 
 from i18n import translate
@@ -797,7 +801,7 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
             document_ai = analyze_document(
                 text, tables=tables, category="warehouse_manifest",
             )
-            return {
+            analysis = {
                 "type": "excel",
                 "category": "warehouse_manifest",
                 "status": "recognized",
@@ -809,8 +813,35 @@ def build_excel_analysis(file_bytes, locale="zh-CN"):
                 "matched": True,
                 "text": text,
                 "document_ai": document_ai,
-                "qwen": analyze_document_with_qwen(text, tables=tables),
             }
+            try:
+                analysis["qwen"] = analyze_document_with_qwen(text, tables=tables)
+            except (httpx.RequestError, ResponseError, ValidationError, ValueError, OSError) as error:
+                logging.warning("Qwen document validation failed: %s", error)
+                analysis["qwen"] = None
+                analysis["validation"] = {
+                    "status": "needs_review",
+                    "issues": [{"type": "qwen_error", "field": None, "detail": str(error)}],
+                    "qwen_status": "failed",
+                }
+            else:
+                qwen = analysis["qwen"]
+                issues = []
+                model_category = qwen.get("document_type")
+                if model_category == "unknown":
+                    issues.append({"type": "unrecognized", "field": "category", "source": "qwen"})
+                elif model_category not in (None, "warehouse_manifest"):
+                    issues.append({"type": "conflict", "field": "category", "source": "qwen"})
+                model_number = qwen.get("fields", {}).get("BL_NUMBER")
+                if model_number and str(model_number).strip().casefold() != str(receipt["bl_number"]).strip().casefold():
+                    issues.append({"type": "conflict", "field": "BL_NUMBER", "source": "qwen"})
+                if "BL_NUMBER" in qwen.get("evidence_status", {}).get("fields_without_evidence", []):
+                    issues.append({"type": "missing_evidence", "field": "BL_NUMBER", "source": "qwen"})
+                if issues:
+                    analysis["validation"] = {
+                        "status": "needs_review", "issues": issues, "qwen_status": "complete",
+                    }
+            return analysis
         sheets = []
         with pd.ExcelFile(BytesIO(file_bytes)) as workbook:
             if not workbook.sheet_names:

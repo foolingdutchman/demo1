@@ -67,6 +67,7 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 			async download(url) { downloads.push(url); return "sales-contract.pdf"; },
 			async api(url, options = {}) {
 				calls.push({ url, options });
+				if (url === "/api/usd-cny-rate") return { usd_cny: 6.7195 };
 				if (url === "/api/orders/5") return { order: { id: 5, product: "Cotton" } };
 				if (url === "/api/orders") return { orders: [
 					{ id: 5, product: "Cotton", batch_number: "A1", quantity_tons: 500 },
@@ -112,12 +113,18 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 			},
 		};
 		const calls = [];
+		let rateFailure = false;
+		let notice = "";
 		const context = vm.createContext({
 			document, window: {}, location: { search: "" }, URLSearchParams,
 			App: {
-				t(key) { return key; }, setNotice() {},
+				t(key) { return key; }, setNotice(message) { notice = message; },
 				async api(url, options = {}) {
 					calls.push({ url, options });
+					if (url === "/api/usd-cny-rate") {
+						if (rateFailure) throw new Error("unavailable");
+						return { usd_cny: 6.7195 };
+					}
 					if (url === "/api/orders") return { orders: [
 						{ id: 5, product: "棉花" }, { id: 6, product: "芝麻" },
 					] };
@@ -151,11 +158,19 @@ test("sales page creates buyers and saves multiple sales for the order", async (
 		elements.get("sale-price").value = "1500";
 		elements.get("sale-quantity").value = "10";
 		elements.get("sale-delivery").value = "2027-01-10";
+		assert.equal(elements.get("sale-fx").value, "6.7195");
+		rateFailure = true;
+		await elements.get("sale-form").events.submit({ preventDefault() {} });
+		assert.equal(notice, "market.fx_unavailable");
+		assert.equal(calls.some((call) => call.url === "/api/sales" && call.options.method === "POST"), false);
+		elements.get("sale-fx").value = "6.7188";
+		elements.get("sale-fx").events.input();
 		await elements.get("sale-form").events.submit({ preventDefault() {} });
 		const created = calls.find((call) => call.url === "/api/sales" && call.options.method === "POST");
 		assert.equal(created !== undefined, true);
 		assert.equal(elements.get("sale-generate-contract").disabled, true);
 		assert.equal(JSON.parse(created.options.body).product, "cotton");
+		assert.equal(JSON.parse(created.options.body).fx_cny_per_usd, "6.7188");
 		assert.deepEqual(JSON.parse(created.options.body).waybills, []);
 	});
 

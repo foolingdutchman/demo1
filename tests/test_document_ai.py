@@ -146,6 +146,30 @@ class DocumentAiTests(unittest.TestCase):
         self.assertEqual(result["document_ai"]["semantic"]["tables"][0]["rows"][0]["cells"][0]["text"], "Cotton")
         self.assertEqual(result["qwen"]["document_type"], "commercial_invoice")
 
+    def test_excel_manifest_model_category_conflict_requires_review(self):
+        workbook = Workbook()
+        sheet = workbook.active
+        for row in (
+            ("提单号", "BL-7227"),
+            ("集装箱号", "毛重(KG)", "皮重(KG)", "净重(KG)", "包数"),
+            ("TEMU0000001", 20010, 10, 20000, 1000),
+        ):
+            sheet.append(row)
+        output = BytesIO()
+        workbook.save(output)
+        workbook.close()
+        with patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            return_value={"document_type": "certificate_of_origin"},
+        ):
+            result = build_excel_analysis(output.getvalue())
+        self.assertEqual(result["category"], "warehouse_manifest")
+        self.assertEqual(result["validation"]["status"], "needs_review")
+        self.assertIn(
+            {"type": "conflict", "field": "category", "source": "qwen"},
+            result["validation"]["issues"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

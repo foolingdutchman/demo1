@@ -1,5 +1,8 @@
 import json
+import os
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -9,6 +12,55 @@ from docs_analysis.llm import ollama_client
 
 
 class OllamaClientTests(unittest.TestCase):
+    def test_local_client_bypasses_proxy(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers["Content-Length"])
+                self.rfile.read(length)
+                response = json.dumps({
+                    "model": "qwen3:4b", "done": True,
+                    "message": {"role": "assistant", "content": "OK"},
+                }).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(response)))
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(response)
+
+            def log_message(self, format, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                env = {
+                    "OLLAMA_HOST": f"http://127.0.0.1:{server.server_port}",
+                    "HTTP_PROXY": "http://127.0.0.1:1",
+                    "HTTPS_PROXY": "http://127.0.0.1:1",
+                    "ALL_PROXY": "http://127.0.0.1:1",
+                    "NO_PROXY": "",
+                    "http_proxy": "http://127.0.0.1:1",
+                    "https_proxy": "http://127.0.0.1:1",
+                    "all_proxy": "http://127.0.0.1:1",
+                    "no_proxy": "",
+                }
+                with patch.dict(os.environ, env):
+                    client = ollama_client._create_client()
+                    result = client.chat(model="qwen3:4b", messages=[
+                        {"role": "user", "content": "test"},
+                    ])
+                self.assertEqual(result.message.content, "OK")
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_remote_client_keeps_proxy_configuration(self):
+        with patch.dict(os.environ, {"OLLAMA_HOST": "http://example.test:11434"}), \
+             patch.object(ollama_client, "Client") as client:
+            ollama_client._create_client()
+        client.assert_called_once_with(host="http://example.test:11434", trust_env=True)
+
     def test_sends_ocr_tables_and_layout_and_returns_validated_json(self):
         response_json = {
             "document_type": "commercial_invoice",

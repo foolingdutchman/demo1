@@ -5,10 +5,12 @@ import logging
 from pathlib import Path
 import re
 import threading
+from urllib.error import URLError
 from urllib.parse import unquote
 
 from fastapi import APIRouter, Request
 from fastapi.routing import APIRoute
+from starlette.concurrency import run_in_threadpool
 
 import api_server
 import db_manager
@@ -17,6 +19,7 @@ from business_managers import (
     mail_attachments,
     order_manager,
     order_progress,
+    outcall_api,
     receipt_manager,
     sale_invoice,
     sale_manager,
@@ -103,6 +106,18 @@ async def _json(request, *, array_fields=(), object_fields=()):
     )
 
 
+async def _ensure_creation_exchange_rate(request, fields, key):
+    if fields.get(key):
+        return
+    try:
+        fields[key] = str(await run_in_threadpool(outcall_api.get_usd_cny_rate))
+    except (URLError, TimeoutError, OSError, ValueError, TypeError) as error:
+        logging.warning("Could not retrieve USD/CNY rate: %s", type(error).__name__)
+        raise ApiError(
+            503, "exchange_rate_unavailable", message(request, "market.fx_unavailable")
+        ) from error
+
+
 def _analyze_sale_receipt_upload(user_id, upload_id):
     api_server.analyze_sale_receipt_upload(user_id, upload_id)
 
@@ -165,6 +180,7 @@ def list_orders(request: Request):
 async def create_order(request: Request):
     user_id = require_user(request)[0]
     fields = await _json(request)
+    await _ensure_creation_exchange_rate(request, fields, "pricing_fx_cny_per_usd")
     try:
         order_id = order_manager.create_order(user_id, fields)
     except db_manager.QuotationAlreadyOrdered as error:
@@ -371,6 +387,8 @@ def _sales_result(request, user_id, order_id=None, sale_id=None):
 
 async def _mutate_sale(request, user_id, order_id=None, sale_id=None):
     fields = await _json(request, array_fields=("waybills",))
+    if request.method == "POST":
+        await _ensure_creation_exchange_rate(request, fields, "fx_cny_per_usd")
     try:
         if request.method == "POST":
             created_id = sale_manager.create_sale(user_id, order_id, fields)
@@ -713,6 +731,7 @@ async def list_order_documents(request: Request, order_id: str):
         waybills = db_manager.list_waybills(user_id, parsed_order_id)
         transfers = db_manager.list_goods_transfers(user_id, parsed_order_id)
         invoices = db_manager.list_sale_invoices(user_id, parsed_order_id)
+        goods_transfer.add_container_contract_amounts(orders[0], waybills, sales)
         _queue_pending_document_analysis(
             user_id, parsed_order_id, related_documents, locale(request)
         )
@@ -756,10 +775,14 @@ def generate_purchase_contract(request: Request, order_id: str):
             profile = db_manager.get_user_profile(user_id)
             if profile is None:
                 _error(request, 404, "user_not_found", "profile.not_found")
+            waybill_unit = db_manager.get_latest_waybill_pack_unit(
+                user_id, parsed_order_id
+            )
             contract_order = {
                 **orders[0],
-                "package_unit": db_manager.get_latest_waybill_pack_unit(
-                    user_id, parsed_order_id
+                "package_unit": (
+                    waybill_unit if waybill_unit and waybill_unit.strip()
+                    else orders[0].get("package_unit")
                 ),
             }
             generated = []
@@ -961,16 +984,26 @@ async def save_related_document_review(
     parsed_document_id = _parse_id(request, document_id)
     user_id = require_user(request)[0]
     fields = await _json(request)
-    if fields.keys() != {"summary", "recognized_text"}:
+    if fields.keys() != {"summary"}:
         _error(request, 400, "invalid_fields", "request.invalid_form_content")
     try:
-        updated = db_manager.update_order_related_review(
+        updated = db_manager.confirm_order_related_review(
             parsed_document_id,
             user_id,
             parsed_order_id,
             fields["summary"],
-            fields["recognized_text"],
         )
+    except db_manager.WaybillBindingError as error:
+        raise ApiError(
+            409, str(error), message(request, f"waybill.{error}")
+        ) from error
+    except json.JSONDecodeError as error:
+        logging.exception("Invalid analysis for document %s", parsed_document_id)
+        raise ApiError(
+            500, "database_error", message(request, "request.database_read_error")
+        ) from error
+    except ValueError as error:
+        raise ApiError(400, "invalid_fields", message(request, "request.invalid_form_content")) from error
     except db_manager.DatabaseError as error:
         logging.exception("Could not save document review %s", parsed_document_id)
         raise ApiError(
@@ -1251,6 +1284,8 @@ def generate_sale_contract(request: Request, order_id: str, sale_id: str):
         )
     except sale_manager.OrderNotFound as error:
         raise ApiError(404, "order_not_found", message(request, "order.not_found")) from error
+    except domestic_sale_contract.SaleContractExchangeRateError as error:
+        raise ApiError(400, "exchange_rate_required", message(request, "sale.fx_required")) from error
     except domestic_sale_contract.SaleContractGenerationError as error:
         logging.exception("Could not generate sales contract for sale %s", parsed_sale_id)
         raise ApiError(

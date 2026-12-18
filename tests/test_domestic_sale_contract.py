@@ -5,7 +5,7 @@ from pypdf import PdfReader
 from pypdf.generic import ContentStream
 
 from business_managers.contract_maker import domestic_sale_contract
-from business_managers import sale_invoice
+from business_managers import goods_transfer, sale_invoice
 
 
 class DomesticSaleContractTests(unittest.TestCase):
@@ -55,6 +55,86 @@ class DomesticSaleContractTests(unittest.TestCase):
         self.assertIn("BL-1", text)
         self.assertIn("75", text)
         self.assertNotIn("芝麻购销合同", text)
+
+    def test_foreign_currency_requires_valid_exchange_rate(self):
+        for value in (None, "", "invalid", "0", "-1", "NaN", "Infinity"):
+            for product in ("cotton", "sesame"):
+                with self.subTest(value=value, product=product):
+                    with self.assertRaises(domestic_sale_contract.SaleContractExchangeRateError):
+                        domestic_sale_contract.build_sale_contract_context(
+                            self.sale(product=product),
+                            self.order(source_quotation_product=product, pricing_inputs={"fx_cny_per_usd": value}),
+                        )
+
+    def test_sale_exchange_rate_snapshot_takes_precedence(self):
+        context = domestic_sale_contract.build_sale_contract_context(
+            self.sale(fx_cny_per_usd="6.8"), self.order()
+        )
+        self.assertEqual(context["exchange_rate"], "6.8")
+        self.assertEqual(context["unit_price_cny"], "5.1")
+
+    def test_cotton_cny_sale_requires_exchange_rate(self):
+        with self.assertRaises(domestic_sale_contract.SaleContractExchangeRateError):
+            domestic_sale_contract.build_sale_contract_context(
+                self.sale(currency="CNY", price_currency="CNY"),
+                self.order(pricing_inputs={}),
+            )
+
+    def test_container_amounts_follow_contract_prices_and_rate_snapshots(self):
+        order = self.order(supplier_price_usd_per_ton="1100")
+        sales = [
+            self.sale(fx_cny_per_usd="6.8", waybills=[{"bl_number": "BL-1"}]),
+            self.sale(id=8, price_currency="CNY", currency="CNY", price_unit="MT",
+                      unit_price="15000", waybills=[{"bl_number": "BL-1"}]),
+            self.sale(id=9, waybills=[{"bl_number": "OTHER"}]),
+        ]
+        waybills = [{
+            "BL_NUMBER": "BL-1",
+            "warehouse_receipt": {"weight_unit": "MT", "containers": [
+                {"container_number": "C1", "net_weight": "1"},
+                {"container_number": "C2", "net_weight": None},
+            ]},
+        }]
+        goods_transfer.add_container_contract_amounts(order, waybills, sales)
+        first, missing = waybills[0]["warehouse_receipt"]["containers"]
+        self.assertEqual(first["purchase_amount"], {"amount": "1100.00", "currency": "USD"})
+        self.assertEqual(first["sales_amounts"]["7"], {"amount": "11243.58", "currency": "CNY"})
+        self.assertEqual(first["sales_amounts"]["8"], {"amount": "15000.00", "currency": "CNY"})
+        self.assertNotIn("9", first["sales_amounts"])
+        self.assertEqual(missing["purchase_amount"], {"error": "invalid_weight"})
+        self.assertEqual(missing["sales_amounts"]["7"], {"error": "invalid_weight"})
+
+    def test_container_amounts_report_missing_contract_exchange_rate(self):
+        waybills = [{
+            "BL_NUMBER": "BL-1",
+            "warehouse_receipt": {"weight_unit": "KG", "containers": [
+                {"container_number": "C1", "net_weight": "1,000"},
+            ]},
+        }]
+        goods_transfer.add_container_contract_amounts(
+            self.order(supplier_price_usd_per_ton="bad", pricing_inputs={}),
+            waybills, [self.sale()],
+        )
+        entry = waybills[0]["warehouse_receipt"]["containers"][0]
+        self.assertEqual(entry["purchase_amount"], {"error": "invalid_price"})
+        self.assertEqual(entry["sales_amounts"]["7"], {"error": "invalid_exchange_rate"})
+
+    def test_non_cotton_cny_container_amount_needs_no_exchange_rate(self):
+        waybills = [{
+            "BL_NUMBER": "BL-1",
+            "warehouse_receipt": {"weight_unit": "LB", "containers": [
+                {"container_number": "C1", "net_weight": "100"},
+            ]},
+        }]
+        goods_transfer.add_container_contract_amounts(
+            self.order(source_quotation_product="sesame", supplier_price_usd_per_ton="1000", pricing_inputs={}),
+            waybills,
+            [self.sale(product="sesame", currency="CNY", price_currency="CNY",
+                       price_unit="LB", unit_price="6")],
+        )
+        entry = waybills[0]["warehouse_receipt"]["containers"][0]
+        self.assertEqual(entry["purchase_amount"], {"amount": "45.36", "currency": "USD"})
+        self.assertEqual(entry["sales_amounts"]["7"], {"amount": "600.00", "currency": "CNY"})
 
     def test_price_terms_render_in_both_templates_with_selected_places(self):
         examples = (
@@ -239,6 +319,16 @@ class DomesticSaleContractTests(unittest.TestCase):
         self.assertIn("TOTAL AMOUNT(CNY)", text)
         self.assertNotIn("USC/LB", text)
         self.assertNotIn("TOTAL AMOUNT(USD)", text)
+        sale["fx_cny_per_usd"] = "6.8"
+        invoice, _, _, snapshot_amount, _ = sale_invoice._render_documents(
+            sale, order, waybill, receipt, [{"container_number": "AAA"}],
+            "INV-COT-002", "2026-12-12",
+        )
+        snapshot_text = " ".join(
+            page.extract_text() or "" for page in PdfReader(io.BytesIO(invoice)).pages
+        )
+        self.assertIn("5.1", snapshot_text)
+        self.assertNotEqual(snapshot_amount, amount)
 
 
 if __name__ == "__main__":

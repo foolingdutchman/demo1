@@ -205,6 +205,7 @@ async function initBookOrderPage() {
 		App.setNotice(App.t("order.draft_failed"));
 		return;
 	}
+	let fxManual = draft.fxManual ?? Boolean(draft.pricing?.fx_cny_per_usd);
 	deliveryDate.value = draft.deliveryDate || "";
 	packageUnit.value = draft.packageUnit || "BAGS";
 	const cameFromCotton = /\/product\/cotton(?:[/?#]|$)/.test(document.referrer || "");
@@ -245,6 +246,7 @@ async function initBookOrderPage() {
 		"supplier_quote_usd_per_ton",
 		"supplier_quote_basis",
 		"quantity_tons",
+		"fx_cny_per_usd",
 	]);
 	for (const [name, label, type] of ORDER_PRICING_FIELDS) {
 		const input = type ? makeSelect(ORDER_SELECT_OPTIONS[type]) : document.createElement("input");
@@ -337,16 +339,24 @@ async function initBookOrderPage() {
 			quotationId: quoteSelect.value,
 			deliveryDate: deliveryDate.value,
 			packageUnit: packageUnit.value,
+			fxManual,
 		};
 	}
-	async function ensureCottonFx() {
+	async function ensureCottonFx(refresh = false) {
 		const fxInput = pricingInputs.get("fx_cny_per_usd");
-		if (Number(fxInput.value) > 0) return Number(fxInput.value);
-		const result = await App.api("/api/market-prices");
-		const fx = result && result.prices && Number(result.prices.usd_cny);
+		if (!refresh && Number(fxInput.value) > 0) return Number(fxInput.value);
+		const result = await App.api("/api/usd-cny-rate");
+		const fx = Number(result?.usd_cny);
 		if (!Number.isFinite(fx) || fx <= 0) return null;
-		fxInput.value = String(fx);
-		return fx;
+		if (!fxManual && (refresh || !fxInput.value)) fxInput.value = String(fx);
+		return Number(fxInput.value);
+	}
+	if (!pricingInputs.get("fx_cny_per_usd").value) {
+		try {
+			if (!await ensureCottonFx()) App.setNotice(App.t("market.fx_unavailable"));
+		} catch (error) {
+			App.setNotice(App.t("market.fx_unavailable"));
+		}
 	}
 	async function syncSupplierQuotePrice(selected) {
 		const input = pricingInputs.get("supplier_quote_usd_per_ton");
@@ -431,6 +441,7 @@ async function initBookOrderPage() {
 	}
 	for (const [name, input] of pricingInputs) {
 		input.addEventListener("input", () => {
+			if (name === "fx_cny_per_usd") fxManual = true;
 			if (name === "domestic_benchmark_cny_per_ton") source.value = "manual";
 			if (name === "quantity_tons" && !quoteSelect.value) {
 				const netWeight = quotationInputs.get("net_weight_tons");
@@ -582,6 +593,18 @@ async function initBookOrderPage() {
 			App.setNotice(App.t("supplier.same_party"));
 			intermediarySelect.focus();
 			return;
+		}
+		if (!fxManual) {
+			save.disabled = true;
+			try {
+				if (!await ensureCottonFx(true)) throw new Error("Invalid exchange rate");
+				data.pricing.fx_cny_per_usd = pricingInputs.get("fx_cny_per_usd").value;
+			} catch (error) {
+				pricingInputs.get("fx_cny_per_usd").value = "";
+				App.setNotice(App.t("market.fx_unavailable"));
+				save.disabled = false;
+				return;
+			}
 		}
 		const fields = {
 			product: data.product,

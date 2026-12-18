@@ -163,6 +163,8 @@ function weightToKg(value, unit) {
 }
 
 function saleExchangeRate(orders, sale) {
+	const saleRate = Number(sale.fx_cny_per_usd);
+	if (Number.isFinite(saleRate) && saleRate > 0) return saleRate;
 	for (const order of orders) {
 		const rate = Number(
 			order.sales_profit_inputs?.fx_cny_per_usd
@@ -450,9 +452,13 @@ function renderSaleWarehouseReceipt(waybill, orderId, saleId, refresh, next) {
 		App.t("warehouse_receipt.gross_weight"), App.t("warehouse_receipt.tare_weight"),
 		App.t("warehouse_receipt.net_weight"), App.t("warehouse_receipt.package_count"),
 		App.t("warehouse_receipt.package_variance"), App.t("warehouse_receipt.net_weight_variance"),
+		App.t("warehouse_receipt.receivable_reference"),
+		App.t("warehouse_receipt.outbound_status"),
 	], (receipt.containers || []).map((entry) => [
 		entry.container_number, entry.gross_weight, entry.tare_weight, entry.net_weight,
 		entry.package_count, entry.package_variance, entry.net_weight_variance,
+		formatContainerContractAmount(entry.sales_amounts?.[saleId]),
+		containerOutboundStatus(waybill, entry),
 	]));
 	const table = tableContainer.children[0].children[0];
 	section.append(summary, tableContainer);

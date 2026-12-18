@@ -13,6 +13,7 @@ from openpyxl import load_workbook
 
 import docs_analysis.excel_analysis as excel_analysis
 import docs_analysis.pdf_analysis as pdf_analysis
+from docs_analysis.vision_analysis import FIELD_VALIDATORS
 from business_managers import quotation_manager
 
 
@@ -577,7 +578,7 @@ def initialize_sales(connection):
     }
     for column in (
         "quantity_unit", "total_amount", "price_currency", "seller_id",
-        "price_term", "delivery_place", "delivery_place_zh",
+        "price_term", "delivery_place", "delivery_place_zh", "fx_cny_per_usd",
     ):
         if column not in sales_columns:
             connection.execute(f"ALTER TABLE sales ADD COLUMN {column} TEXT")
@@ -1492,6 +1493,70 @@ WAYBILL_FIELDS = (
 )
 
 
+def _valid_review_fields(analysis):
+    issues = analysis.get("validation", {}).get("issues", [])
+    blocked = {
+        str(issue["field"]).upper()
+        for issue in issues
+        if issue.get("field") and issue.get("type") in {
+            "missing", "invalid_format", "conflict", "missing_evidence"
+        }
+    }
+    for parser in ("coo_parser", "obl_parser", "phyto_parser"):
+        blocked.update(
+            str(field).upper()
+            for field in analysis.get(parser, {}).get("conflicting_fields", [])
+        )
+        blocked.update(
+            str(field).upper()
+            for field in analysis.get(parser, {}).get("withheld_fields", [])
+        )
+    if "WEIGHT_UNIT" in blocked:
+        blocked.update(("BL_NET_WEIGHT", "GROSS_WEIGHT"))
+    candidates = {}
+    for source in (analysis.get("fields") or {}, analysis.get("waybill") or {}):
+        for name, value in source.items():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            canonical = name.upper() if name.upper() in WAYBILL_FIELDS else name
+            candidates.setdefault(canonical, []).append(value.strip())
+    valid = {}
+    for name, values in candidates.items():
+        if name.upper() in blocked or len({v.casefold() for v in values}) != 1:
+            continue
+        value = values[0]
+        validator = FIELD_VALIDATORS.get(name)
+        if validator and not validator.fullmatch(value):
+            continue
+        if any(ord(character) < 32 for character in value):
+            continue
+        valid[name] = value
+    return valid
+
+
+def _auto_create_reviewed_bill(connection, user_id, order_id, document_id, analysis):
+    if analysis.get("category") != "bill_of_lading":
+        return
+    issues = analysis.get("validation", {}).get("issues", [])
+    if not issues or any(
+        issue.get("type") != "qwen_error" and not issue.get("field")
+        or issue.get("field") == "category"
+        for issue in issues
+    ):
+        return
+    fields = _valid_review_fields(analysis)
+    if not fields.get("BL_NUMBER"):
+        return
+    if connection.execute(
+        "SELECT 1 FROM waybills WHERE order_id = ? LIMIT 1", (order_id,)
+    ).fetchone():
+        return
+    safe_analysis = {"category": "bill_of_lading", "fields": fields}
+    _merge_recognized_waybill(connection, user_id, order_id, document_id, safe_analysis)
+    if safe_analysis.get("waybill_error"):
+        analysis["waybill_error"] = safe_analysis["waybill_error"]
+
+
 def _merge_recognized_waybill(connection, user_id, order_id, document_id, analysis, *, allow_create=False):
     category = analysis.get("category")
     analysis.pop("waybill_error", None)
@@ -1997,6 +2062,9 @@ def update_order_related_analysis(document_id, user_id, order_id, analysis):
         if analysis.get("validation", {}).get("status") != "needs_review":
             _merge_recognized_waybill(
                 connection, user_id, order_id, document_id, analysis)
+        else:
+            _auto_create_reviewed_bill(
+                connection, user_id, order_id, document_id, analysis)
         cursor = connection.execute(
             """UPDATE order_related_documents
                SET category = ?, analysis_json = ?, analysis_status = 'complete',
@@ -2054,6 +2122,47 @@ def update_order_related_review(
             (summary, recognized_text, document_id, user_id, order_id),
         )
         return cursor.rowcount
+
+
+def confirm_order_related_review(document_id, user_id, order_id, summary):
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            """SELECT d.analysis_json, d.analysis_status, wd.BL_NUMBER
+               FROM order_related_documents d
+               LEFT JOIN waybill_documents wd ON wd.related_document_id = d.id
+               WHERE d.id = ? AND d.user_id = ? AND d.order_id = ?""",
+            (document_id, user_id, order_id),
+        ).fetchone()
+        if not row:
+            return 0
+        raw, status, number = row
+        if status != "complete" or not raw:
+            raise ValueError("Document analysis is not complete")
+        analysis = json.loads(raw)
+        fields = _valid_review_fields(analysis)
+        analysis["reviewed_fields"] = fields
+        if number and (
+            analysis.get("category") != "warehouse_manifest"
+            or analysis.get("warehouse_receipt")
+        ):
+            safe_analysis = {
+                "category": analysis.get("category"),
+                "fields": {**fields, "BL_NUMBER": number},
+            }
+            if analysis.get("category") == "warehouse_manifest":
+                safe_analysis["warehouse_receipt"] = analysis["warehouse_receipt"]
+            _merge_recognized_waybill(
+                connection, user_id, order_id, document_id, safe_analysis)
+            if safe_analysis.get("waybill_error"):
+                raise WaybillBindingError(safe_analysis["waybill_error"])
+        connection.execute(
+            """UPDATE order_related_documents SET summary = ?, analysis_json = ?
+               WHERE id = ? AND user_id = ? AND order_id = ?""",
+            (summary, json.dumps(analysis, ensure_ascii=False, allow_nan=False),
+             document_id, user_id, order_id),
+        )
+        return 1
 
 
 def list_goods_transfers(user_id, order_id):

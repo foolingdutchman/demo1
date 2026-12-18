@@ -810,8 +810,19 @@ async function initOrderDocumentsPage() {
 		textLabel.textContent = App.t("order.document.recognized_text");
 		const recognized = document.createElement("textarea");
 		recognized.rows = 2;
+		recognized.readOnly = true;
 		recognized.value = file.recognized_text || file.analysis?.text || "";
 		textLabel.append(recognized);
+		const fieldsLabel = document.createElement("label");
+		fieldsLabel.className = "review-field";
+		fieldsLabel.textContent = App.t("order.document.review_fields");
+		const fields = document.createElement("textarea");
+		fields.readOnly = true;
+		fields.rows = 8;
+		fields.value = JSON.stringify(file.analysis?.fields || {}, null, 2);
+		fieldsLabel.append(fields);
+		const reviewHint = document.createElement("p");
+		reviewHint.textContent = App.t("order.document.review_valid_only");
 		let suggestionLabel;
 		const suggestedNumber = file.analysis?.suggested_fields?.BL_NUMBER;
 		if (suggestedNumber && !file.analysis?.fields?.BL_NUMBER && !file.analysis?.waybill?.BL_NUMBER) {
@@ -885,7 +896,6 @@ async function initOrderDocumentsPage() {
 					headers: { "Content-Type": "application/json" },
 					body: JSON.stringify({
 						summary: summary.value,
-						recognized_text: recognized.value,
 					}),
 				});
 				close();
@@ -896,7 +906,7 @@ async function initOrderDocumentsPage() {
 			}
 		});
 		actions.append(cancel, save);
-		dialog.append(title, summaryLabel, textLabel);
+		dialog.append(title, summaryLabel, textLabel, fieldsLabel, reviewHint);
 		if (suggestionLabel) dialog.append(suggestionLabel);
 		if (documentAiDetails) dialog.append(documentAiDetails);
 		if (cooDetails) dialog.append(cooDetails);

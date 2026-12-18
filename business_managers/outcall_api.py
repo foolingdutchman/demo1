@@ -549,6 +549,17 @@ def get_cached_product_price(product, fetcher):
     return quote
 
 
+def get_usd_cny_rate():
+    rate_parser = BankOfChinaRateParser()
+    rate_parser.feed(fetch_public_html(BOC_EXCHANGE_RATES_API_URL))
+    if rate_parser.usd_cells is None or len(rate_parser.usd_cells) <= 3:
+        raise ValueError("Bank of China USD exchange rate was not found")
+    rate = float(rate_parser.usd_cells[3]) / 100
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError("Invalid Bank of China USD exchange rate")
+    return round(rate, 4)
+
+
 def get_market_prices():
     prices = {}
     primary_failures = 0
@@ -586,12 +597,7 @@ def get_market_prices():
         primary_failures += 1
         logging.warning("Could not retrieve ZCE cotton price: %s", type(error).__name__)
     try:
-        boc_rates = fetch_public_html(BOC_EXCHANGE_RATES_API_URL)
-        rate_parser = BankOfChinaRateParser()
-        rate_parser.feed(boc_rates)
-        if rate_parser.usd_cells is None or len(rate_parser.usd_cells) <= 3:
-            raise ValueError("Bank of China USD exchange rate was not found")
-        prices["usd_cny"] = round(float(rate_parser.usd_cells[3]) / 100, 4)
+        prices["usd_cny"] = get_usd_cny_rate()
     except (URLError, TimeoutError, OSError, ValueError, KeyError, TypeError) as error:
         primary_failures += 1
         logging.warning("Could not retrieve USD/CNY rate: %s", type(error).__name__)

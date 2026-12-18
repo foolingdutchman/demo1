@@ -450,7 +450,7 @@ def list_sales(user_id, order_id=None):
                       s.seller_name, s.seller_address, s.product, s.currency, s.price_unit,
                       s.unit_price, s.quantity, s.quantity_unit, s.price_currency, s.total_amount,
                       s.delivery_date, s.created_at, s.price_term, s.delivery_place,
-                      s.delivery_place_zh,
+                      s.delivery_place_zh, s.fx_cny_per_usd,
                       (SELECT short_name FROM suppliers WHERE suppliers.id = s.buyer_id) AS buyer_short_name
                FROM sales s WHERE {where} ORDER BY s.id DESC""",
             parameters,
@@ -535,9 +535,13 @@ def save_sale(user_id, order_id, fields, sale_id=None):
         "quantity", "delivery_date", "waybills",
     }
     if not required <= fields.keys() or fields.keys() - required - {
-        "quantity_unit", "price_currency", "product", *PRICE_TERM_FIELDS,
+        "quantity_unit", "price_currency", "product", "fx_cny_per_usd", *PRICE_TERM_FIELDS,
     }:
         raise ValueError("Invalid sale fields")
+    exchange_rate = (
+        _positive_number(fields["fx_cny_per_usd"])
+        if "fx_cny_per_usd" in fields else None
+    )
     supplied_terms = fields.keys() & set(PRICE_TERM_FIELDS)
     if supplied_terms and supplied_terms != set(PRICE_TERM_FIELDS):
         raise ValueError("Incomplete sale price term")
@@ -734,6 +738,9 @@ def save_sale(user_id, order_id, fields, sale_id=None):
                 if previous is not None else (None, None, None)
             )
         values += term_values
+        values += (exchange_rate if exchange_rate is not None else (
+            previous["fx_cny_per_usd"] if previous is not None else None
+        ),)
         if previous is None:
             order_value = order_id
             order_not_null = connection.execute(
@@ -749,8 +756,8 @@ def save_sale(user_id, order_id, fields, sale_id=None):
                 seller_foreign_bank_account, seller_cny_bank_account, buyer_name,
                 buyer_address, product, currency, price_unit, unit_price, quantity,
                 quantity_unit, total_amount, delivery_date, price_currency, seller_id,
-                price_term, delivery_place, delivery_place_zh)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                price_term, delivery_place, delivery_place_zh, fx_cny_per_usd)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (order_value, user_id, *values),
             )
             sale_id = cursor.lastrowid
@@ -772,7 +779,7 @@ def save_sale(user_id, order_id, fields, sale_id=None):
                    buyer_address = ?, product = ?, currency = ?, price_unit = ?, unit_price = ?,
                    quantity = ?, quantity_unit = ?, total_amount = ?, delivery_date = ?,
                    price_currency = ?, seller_id = ?, price_term = ?, delivery_place = ?,
-                   delivery_place_zh = ? WHERE id = ? AND user_id = ?""",
+                   delivery_place_zh = ?, fx_cny_per_usd = ? WHERE id = ? AND user_id = ?""",
                 (stored_anchor, *values, sale_id, user_id),
             )
             connection.execute("DELETE FROM sale_waybills WHERE sale_id = ?", (sale_id,))

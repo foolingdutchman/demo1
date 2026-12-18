@@ -21,6 +21,7 @@ function element() {
 test("sale detail shows linked order prices and waybill allocations", async () => {
 	const elements = new Map();
 	const deleted = [];
+	let hasTransfer = true;
 	const listeners = new Map();
 	const document = {
 		title: "", body: element(),
@@ -43,10 +44,12 @@ test("sale detail shows linked order prices and waybill allocations", async () =
 		},
 		App: {
 			t(key) { return key; }, setNotice() {},
+			async confirm() { return true; },
 			async download(url) { this.downloads = [...(this.downloads || []), url]; },
 			async api(url, options = {}) {
 				if (options.method === "DELETE") {
 					deleted.push(url);
+					if (url === "/api/orders/5/related-documents/41") hasTransfer = false;
 					return { ok: true };
 				}
 				if (url === "/api/sales/7/receipts" && options.method === "POST") {
@@ -91,15 +94,16 @@ test("sale detail shows linked order prices and waybill allocations", async () =
 						warehouse_receipt: {
 							total_net_weight: "10", containers: [{
 								container_number: "C1", net_weight: "10",
-							}],
+								sales_amounts: { 7: { amount: "105000.00", currency: "CNY" } },
+							}, { container_number: "C2", net_weight: "10" }],
 						},
-						outbound_containers: [], invoiced_containers: [],
+						outbound_containers: hasTransfer ? ["C1"] : [], invoiced_containers: [],
 					}],
-					goods_transfers: [{
+					goods_transfers: hasTransfer ? [{
 						id: 31, sale_id: 7, document_id: 41, filename: "transfer.pdf",
 						created_at: "2027-01-01", BL_NUMBER: "BL-1", containers: ["C1"],
-						buyer_name: "Buyer", net_weight_kg: "10000", approved: 1,
-					}],
+						buyer_name: "Buyer", net_weight_kg: "10000", approved: 0,
+					}] : [],
 					sale_invoices: [{
 						id: 11, sale_id: 7, invoice_no: "INV-11", BL_NUMBER: "BL-1",
 						containers: ["C1"], buyer_name: "Buyer", payable_weight_kg: "10",
@@ -138,6 +142,14 @@ test("sale detail shows linked order prices and waybill allocations", async () =
 	assert.equal(waybillSections[0].className, "warehouse-receipt");
 	assert.equal(waybillSections[0].children[1].children[0].textContent, "transfer.create");
 	assert.equal(waybillSections[0].children[1].children[3].textContent, "sale_invoice.create");
+	const receiptTable = waybillSections[0].children[3].children[0].children[0];
+	assert.equal(receiptTable.children[0].children[0].children[7].textContent, "warehouse_receipt.receivable_reference");
+	assert.equal(receiptTable.children[1].children[0].children[7].textContent, "105000.00 CNY");
+	assert.equal(receiptTable.children[0].children[0].children[8].textContent, "warehouse_receipt.outbound_status");
+	assert.equal(receiptTable.children[1].children[0].children[8].textContent, "transfer.outbound");
+	assert.equal(receiptTable.children[1].children[1].children[8].textContent, "transfer.not_outbound");
+	assert.equal(vm.runInContext('containerOutboundStatus({}, {container_number: "C1"})', context), "transfer.outbound_unknown");
+	assert.equal(vm.runInContext('containerOutboundStatus({outbound_containers: []}, {container_number: ""})', context), "transfer.outbound_unknown");
 	assert.equal(elements.get("sale-detail-transfers").children.length, 1);
 	assert.equal(elements.get("sale-detail-invoices").children.length, 1);
 	const transferTable = elements.get("sale-detail-transfers").children[0].children[0];
@@ -175,4 +187,8 @@ test("sale detail shows linked order prices and waybill allocations", async () =
 	assert.equal(documents[4].children[1].textContent, "sale_invoice.download_packing");
 	await documents[4].children[3].children[0].events.click();
 	assert.equal(context.App.downloads.at(-1), "/api/orders/5/sale-invoices/11/packing-list");
+	await transferTable.children[1].children[0].children[6].children[1].events.click();
+	const refreshedTable = elements.get("sale-detail-waybills").children[0].children[3].children[0].children[0];
+	assert.equal(refreshedTable.children[1].children[0].children[8].textContent, "transfer.not_outbound");
+	assert.equal(deleted.at(-1), "/api/orders/5/related-documents/41");
 });

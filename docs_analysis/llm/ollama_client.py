@@ -1,11 +1,29 @@
+import ipaddress
 import json
+import os
 from typing import Literal
+from urllib.parse import urlsplit
 
-from ollama import chat
+from ollama import Client
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 MODEL_NAME = "qwen3:4b"
+
+
+def _create_client():
+    host = os.environ.get("OLLAMA_HOST") or None
+    address = host or "127.0.0.1:11434"
+    parsed = urlsplit(address if "://" in address else f"http://{address}")
+    hostname = (parsed.hostname or "127.0.0.1").rstrip(".").lower()
+    try:
+        local = hostname == "localhost" or ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        local = False
+    return Client(host=host, trust_env=not local)
+
+
+chat = _create_client().chat
 
 DocumentType = Literal[
     "bill_of_lading",

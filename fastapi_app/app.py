@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 import logging
 import os
 import threading
+from urllib.error import URLError
 
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
@@ -153,6 +154,15 @@ def market_prices(request: Request):
         return json_response(outcall_api.get_market_prices())
     except outcall_api.MarketDataUnavailable as error:
         raise ApiError(502, "market_data_unavailable", message(request, "market.unavailable")) from error
+
+
+@app.get("/api/usd-cny-rate")
+def usd_cny_rate(request: Request):
+    try:
+        return json_response({"usd_cny": outcall_api.get_usd_cny_rate()})
+    except (URLError, TimeoutError, OSError, ValueError, TypeError) as error:
+        logging.warning("Could not retrieve USD/CNY rate: %s", type(error).__name__)
+        raise ApiError(502, "exchange_rate_unavailable", message(request, "market.fx_unavailable")) from error
 
 
 @app.get("/api/market-history")

@@ -69,7 +69,8 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 		{ BL_NUMBER: "BL-2", product: "cotton", origin: "Sudan", BL_NET_WEIGHT: 5, WEIGHT_UNIT: "MT",
 			outbound_containers: ["AAA"], invoiced_containers: ["AAA", "BBB"],
 			warehouse_receipt: { containers: [
-				{ container_number: "AAA" }, { container_number: "BBB" },
+				{ container_number: "AAA", purchase_amount: { amount: "1100.00", currency: "USD" } },
+				{ container_number: "BBB", purchase_amount: { error: "invalid_weight" } },
 			] } },
 	];
 	const sales = [
@@ -176,6 +177,12 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(receipt.children[1].children[0].disabled, false);
 	assert.equal(elements.get("order-payment-list").children[0].tagName, "TABLE");
 	const receiptRows = receipt.children[3].children[1].children;
+	assert.equal(receipt.children[3].children[0].children[0].children[7].textContent, "warehouse_receipt.payable_amount");
+	assert.equal(receiptRows[0].children[7].textContent, "1100.00 USD");
+	assert.equal(receiptRows[1].children[7].textContent, "warehouse_receipt.amount_invalid_weight");
+	assert.equal(receipt.children[3].children[0].children[0].children[8].textContent, "warehouse_receipt.outbound_status");
+	assert.equal(receiptRows[0].children[8].textContent, "transfer.outbound");
+	assert.equal(receiptRows[1].children[8].textContent, "transfer.not_outbound");
 	receipt.children[1].children[0].events.click();
 	assert.equal(receiptRows[0].children.at(-2).children[0].disabled, true);
 	assert.equal(receiptRows[1].children.at(-2).children[0].disabled, false);
@@ -347,6 +354,8 @@ test("order detail renders snapshots, edits fields and confirms deletion", async
 	assert.equal(calls.at(-4).options.method, "DELETE");
 	assert.equal(calls.filter((call) => call.url === "/api/orders/5/sales").length, previousSalesLoads + 1);
 	assert.equal(elements.get("order-transfer-list").textContent, "transfer.empty");
+	assert.equal(elements.get("order-waybill-table").children[1].children[3]
+		.children[1].children[0].children[8].textContent, "transfer.not_outbound");
 	assert.equal(elements.get("order-waybill-table").children[1].children[1].children[0].disabled, false);
 	assert.equal(elements.get("order-sales-table").children[0].children[0].children[1].children[0].children[12].textContent, "0");
 	assert.equal(progressView.children[1].children[5].children[0].children[0].textContent, "0%");

@@ -28,6 +28,9 @@ async function initNewSalePage() {
 	const orderSummary = document.getElementById("sale-order-summary");
 	const priceTerm = document.getElementById("sale-price-term");
 	const product = document.getElementById("sale-product");
+	const fxInput = document.getElementById("sale-fx");
+	let fxManual = false;
+	fxInput.addEventListener("input", () => { fxManual = true; });
 	let suppliers = [];
 	let profiles = [];
 	let waybillInputs = [];
@@ -300,7 +303,7 @@ async function initNewSalePage() {
 
 	function currentFields() {
 		const [priceCurrency, priceUnit] = document.getElementById("sale-unit").value.split("/");
-		return {
+		const fields = {
 			buyer_id: buyer.value, seller_id: seller.value,
 			product: product.value.trim(),
 			currency: priceCurrency === "USC" ? "USD" : priceCurrency,
@@ -319,6 +322,8 @@ async function initNewSalePage() {
 				quantity_unit: item.unit.value,
 			})),
 		};
+		if (fxInput.value) fields.fx_cny_per_usd = fxInput.value;
+		return fields;
 	}
 
 	function isSavedSaleUnchanged(fields) {
@@ -401,6 +406,7 @@ async function initNewSalePage() {
 		document.getElementById("sale-quantity-unit").value = editingSale.quantity_unit;
 		selectProduct(editingSale.product || "");
 		document.getElementById("sale-delivery").value = editingSale.delivery_date;
+		fxInput.value = editingSale.fx_cny_per_usd || "";
 		for (const allocation of editingSale.waybills || []) {
 			const item = waybillInputs.find((entry) => entry.number === allocation.bl_number);
 			if (!item) throw new Error(App.t("sale.waybill_invalid"));
@@ -482,6 +488,13 @@ async function initNewSalePage() {
 		save.disabled = true;
 		generateContract.disabled = true;
 		try {
+			if (saleId === null && !fxManual) {
+				if (!await loadCurrentExchangeRate(true)) {
+					fxInput.value = "";
+					return null;
+				}
+				fields.fx_cny_per_usd = fxInput.value;
+			}
 			const endpoint = id === null
 				? `/api/sales${saleId === null ? "" : `/${saleId}`}`
 				: `/api/orders/${id}/sales${saleId === null ? "" : `/${saleId}`}`;
@@ -502,6 +515,9 @@ async function initNewSalePage() {
 				document.getElementById("sale-price").value = "";
 				document.getElementById("sale-quantity").value = "";
 				document.getElementById("sale-delivery").value = "";
+				fxInput.value = "";
+				fxManual = false;
+				await loadCurrentExchangeRate();
 				for (const item of waybillInputs) {
 					item.checkbox.checked = false;
 					item.quantity.value = "";
@@ -520,6 +536,19 @@ async function initNewSalePage() {
 		} finally {
 			save.disabled = false;
 			generateContract.disabled = id === null;
+		}
+	}
+
+	async function loadCurrentExchangeRate(refresh = false) {
+		try {
+			const result = await App.api("/api/usd-cny-rate");
+			const rate = Number(result?.usd_cny);
+			if (!Number.isFinite(rate) || rate <= 0) throw new Error("Invalid exchange rate");
+			if (!fxManual && (refresh || !fxInput.value)) fxInput.value = String(rate);
+			return true;
+		} catch (error) {
+			App.setNotice(App.t("market.fx_unavailable"));
+			return false;
 		}
 	}
 
@@ -650,6 +679,7 @@ async function initNewSalePage() {
 		}
 		renderWaybills(loadedWaybills);
 		if (saleId !== null) prefillSale(sales);
+		else await loadCurrentExchangeRate();
 		renderCurrentInfo();
 		save.disabled = false;
 		generateContract.disabled = id === null;

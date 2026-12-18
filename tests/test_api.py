@@ -36,6 +36,7 @@ from mail_server import mail_server
 import docs_analysis.pdf_analysis as pdf_analysis
 import pandas as pd
 from openpyxl import Workbook, load_workbook
+from ollama import ResponseError
 from pypdf import PdfReader
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.units import mm
@@ -821,7 +822,6 @@ class ApiIntegrationTests(unittest.TestCase):
                 "PATCH",
                 json.dumps({
                     "summary": "提单核验完成",
-                    "recognized_text": "edited OCR content",
                 }).encode(),
                 headers,
             ).code,
@@ -835,7 +835,7 @@ class ApiIntegrationTests(unittest.TestCase):
             if item["id"] == related_document["id"]
         )
         self.assertEqual(reviewed["summary"], "提单核验完成")
-        self.assertEqual(reviewed["recognized_text"], "edited OCR content")
+        self.assertNotEqual(reviewed["recognized_text"], "edited OCR content")
         origin_document = next(
             item for item in uploaded_documents
             if item["filename"] == "origin.png"
@@ -1312,6 +1312,41 @@ class ApiIntegrationTests(unittest.TestCase):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection:
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM sales").fetchone()[0], 0)
 
+    def test_order_creation_fetches_exchange_rate_and_accepts_manual_fallback(self):
+        headers = {"Content-Type": "application/json"}
+        body = lambda value: json.dumps(value).encode()
+        self.assertEqual(self.register().code, 201)
+        supplier = self.request("/api/suppliers", "POST", body({
+            "short_name": "S", "company_name": "Supplier",
+            "company_address": "Address", "bank_account": "",
+        }), headers)
+        supplier_id = json.loads(supplier.read())["supplier"]["id"]
+        fields = {f"pricing_{name}": "" for name in order_manager.PRICING_FIELDS}
+        fields.update({
+            "product": "cotton", "benchmark_source": "manual",
+            "supplier_id": str(supplier_id), "delivery_date": "2027-01-10",
+            "quotation_quotation_date": "2026-12-18",
+            "pricing_quantity_tons": "10", "pricing_supplier_quote_usd_per_ton": "1000",
+            "pricing_supplier_quote_basis": "CIF",
+        })
+        with patch.object(outcall_api, "get_usd_cny_rate", return_value=6.7195):
+            response = self.request("/api/orders", "POST", body(fields), headers)
+        self.assertEqual(response.code, 201)
+        order_id = json.loads(response.read())["order"]["id"]
+        stored = json.loads(self.request(f"/api/orders/{order_id}").read())["order"]
+        self.assertEqual(stored["pricing_inputs"]["fx_cny_per_usd"], "6.7195")
+        with patch.object(outcall_api, "get_usd_cny_rate", side_effect=OSError("unavailable")):
+            response = self.request("/api/orders", "POST", body(fields), headers)
+            self.assertEqual(response.code, 503)
+            self.assertEqual(json.loads(response.read())["error"]["code"], "exchange_rate_unavailable")
+            response = self.request("/api/orders", "POST", body({
+                **fields, "pricing_fx_cny_per_usd": "6.7188",
+            }), headers)
+        self.assertEqual(response.code, 201)
+        order_id = json.loads(response.read())["order"]["id"]
+        stored = json.loads(self.request(f"/api/orders/{order_id}").read())["order"]
+        self.assertEqual(stored["pricing_inputs"]["fx_cny_per_usd"], "6.7188")
+
     def test_sale_contract_endpoint_generates_pdf_for_saved_sale(self):
         headers = {"Content-Type": "application/json"}
         body = lambda value: json.dumps(value).encode()
@@ -1355,13 +1390,20 @@ class ApiIntegrationTests(unittest.TestCase):
             {"delivery_place_zh": "{bad}"}, {"delivery_place": "A\nB"},
         ):
             self.assertEqual(self.request(
-                "/api/orders/1/sales", "POST", body({**sale, **changes}), headers
+                "/api/orders/1/sales", "POST", body({**sale, "fx_cny_per_usd": "6.8", **changes}), headers
             ).code, 400)
         incomplete = {key: value for key, value in sale.items() if key != "delivery_place_zh"}
+        incomplete["fx_cny_per_usd"] = "6.8"
         self.assertEqual(self.request("/api/orders/1/sales", "POST", body(incomplete), headers).code, 400)
-        saved = self.request("/api/orders/1/sales", "POST", body(sale), headers)
+        with patch.object(outcall_api, "get_usd_cny_rate", side_effect=OSError("unavailable")):
+            response = self.request("/api/orders/1/sales", "POST", body(sale), headers)
+        self.assertEqual(response.code, 503)
+        self.assertEqual(json.loads(response.read())["error"]["code"], "exchange_rate_unavailable")
+        with patch.object(outcall_api, "get_usd_cny_rate", return_value=6.8):
+            saved = self.request("/api/orders/1/sales", "POST", body(sale), headers)
         sale_id = json.loads(saved.read())["sale"]["id"]
         listed = json.loads(self.request("/api/orders/1/sales").read())["sales"][0]
+        self.assertEqual(listed["fx_cny_per_usd"], "6.8")
         self.assertEqual(listed["price_term_en"], "EXW SHANGHAI BONDED WAREHOUSE")
         self.assertEqual(listed["price_term_zh"], "仓库交货（EXW）上海保税仓库")
         legacy_patch = {key: value for key, value in sale.items()
@@ -1371,6 +1413,15 @@ class ApiIntegrationTests(unittest.TestCase):
         ).code, 200)
         listed = json.loads(self.request("/api/sales").read())["sales"][0]
         self.assertEqual(listed["price_term_en"], "EXW SHANGHAI BONDED WAREHOUSE")
+        self.assertEqual(listed["fx_cny_per_usd"], "6.8")
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE sales SET fx_cny_per_usd = NULL WHERE id = ?", (sale_id,))
+            connection.execute("UPDATE orders SET pricing_inputs = '{}' WHERE id = 1")
+        response = self.request(f"/api/orders/1/sales/{sale_id}/contract?locale=zh-CN")
+        self.assertEqual(response.code, 400)
+        self.assertEqual(json.loads(response.read())["error"]["code"], "exchange_rate_required")
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE sales SET fx_cny_per_usd = '6.8' WHERE id = ?", (sale_id,))
         response = self.request(f"/api/orders/1/sales/{sale_id}/contract")
 
         self.assertEqual(response.code, 200)
@@ -1382,6 +1433,7 @@ class ApiIntegrationTests(unittest.TestCase):
         self.assertIn("SUDANESE COTTON SALES CONTRACT", text)
         self.assertIn("卖方公司", text)
         self.assertIn("BL-1", text)
+        self.assertIn("6.8", text)
         self.assertIn("EXW SHANGHAI BONDED WAREHOUSE", text)
         self.assertIn("仓库交货（EXW）上海保税仓库", text)
         changed = {**sale, "price_term": "CIF", "delivery_place": "QINGDAO",
@@ -3181,6 +3233,67 @@ Gross/Net Weight: 120000/98500 KGS
         self.assertEqual(db_manager.delete_order_related_document(1, 1, document["id"]), 1)
         self.assertEqual(json.loads(self.request("/api/orders/1").read())["progress"]["warehouse_percent"], 5000)
 
+    def test_manifest_remains_reviewable_when_qwen_is_unavailable(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1000, 'CIF', '{}', '{}')"""
+            )
+            connection.execute(
+                "INSERT INTO waybills (BL_NUMBER, order_id) VALUES ('BL-7227', 1)"
+            )
+        workbook = Workbook()
+        sheet = workbook.active
+        for row in (
+            ("提单号", "BL-7227"),
+            ("集装箱号", "毛重(KG)", "皮重(KG)", "净重(KG)", "包数"),
+            ("TEMU0000001", 20010, 10, 20000, 1000),
+        ):
+            sheet.append(row)
+        content = io.BytesIO()
+        workbook.save(content)
+        workbook.close()
+        document = db_manager.create_order_related_document(
+            1, 1, "manifest.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            content.getvalue(),
+        )
+        with patch(
+            "docs_analysis.llm.ollama_client.analyze_document_with_qwen",
+            side_effect=ResponseError("unavailable", status_code=502),
+        ):
+            api_server.analyze_related_document(1, 1, document["id"], "zh-CN")
+
+        stored = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(stored["analysis_status"], "complete")
+        self.assertEqual(stored["category"], "warehouse_manifest")
+        self.assertEqual(stored["binding_status"], "pending")
+        self.assertEqual(stored["analysis"]["validation"]["qwen_status"], "failed")
+        self.assertIsNone(stored["analysis"]["qwen"])
+        self.assertIsNone(db_manager.list_waybills(1, 1)[0]["warehouse_receipt"])
+        self.assertEqual(stored["analysis"]["warehouse_receipt"]["total_net_weight"], "20000")
+        path = f"/api/orders/1/related-documents/{document['id']}"
+        headers = {"Content-Type": "application/json"}
+        response = self.request(
+            f"{path}/waybill", "PATCH",
+            json.dumps({"mode": "existing", "BL_NUMBER": "BL-7227"}).encode(),
+            headers,
+        )
+        self.assertEqual(response.code, 200)
+        self.assertEqual(
+            db_manager.list_waybills(1, 1)[0]["warehouse_receipt"]["total_net_weight"], "20000"
+        )
+        response = self.request(
+            path, "PATCH", json.dumps({"summary": "reviewed"}).encode(), headers
+        )
+        self.assertEqual(response.code, 200)
+        self.assertEqual(
+            db_manager.list_waybills(1, 1)[0]["warehouse_receipt"]["total_net_weight"], "20000"
+        )
+
     def test_manifest_before_bill_and_legacy_analysis_keep_waybill_weights_separate(self):
         self.assertEqual(self.register().code, 201)
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
@@ -3393,12 +3506,15 @@ Gross/Net Weight: 120000/98500 KGS
         sale = {
             "buyer_id": buyer_id, "seller_id": "default", "currency": "USD",
             "price_currency": "USC", "price_unit": "LB", "unit_price": "75",
+            "fx_cny_per_usd": "7.1",
             "quantity": "1000", "quantity_unit": "KG",
             "delivery_date": "2027-01-10",
             "waybills": [{"bl_number": "BL-FX", "quantity": "1000", "quantity_unit": "KG"}],
         }
         created = self.request("/api/orders/1/sales", "POST", body(sale), headers)
         sale_id = json.loads(created.read())["sale"]["id"]
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute("UPDATE sales SET fx_cny_per_usd = NULL WHERE id = ?", (sale_id,))
         receipt = {
             "weight_unit": "KG", "total_net_weight": "1000",
             "total_gross_weight": "1020", "total_package_count": "20",
@@ -3414,6 +3530,12 @@ Gross/Net Weight: 120000/98500 KGS
             "category": "warehouse_manifest", "fields": {"BL_NUMBER": "BL-FX"},
             "waybill": {"BL_NUMBER": "BL-FX", "BL_NET_WEIGHT": "1000", "WEIGHT_UNIT": "KG"},
             "warehouse_receipt": receipt,
+        })
+        response = self.request("/api/orders/1/documents")
+        container = json.loads(response.read())["waybills"][0]["warehouse_receipt"]["containers"][0]
+        self.assertEqual(container["purchase_amount"], {"amount": "1000.00", "currency": "USD"})
+        self.assertEqual(container["sales_amounts"][str(sale_id)], {
+            "amount": "11739.62", "currency": "CNY",
         })
         response = self.request(
             "/api/orders/1/waybills/BL-FX/sale-invoices", "POST",
@@ -3516,6 +3638,23 @@ Gross/Net Weight: 120000/98500 KGS
             connection.execute("UPDATE receipts SET amount = 50 WHERE sale_id = ?", (sale_id,))
         preview = goods_transfer.approve_transfer(1, 1, transfer_id)
         self.assertEqual(preview["current_amount"], "50.00")
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                "UPDATE sales SET currency = 'USD', price_currency = 'USC', "
+                "price_unit = 'LB', unit_price = '75', fx_cny_per_usd = '6.8' WHERE id = ?",
+                (sale_id,),
+            )
+            connection.execute("UPDATE orders SET pricing_inputs = '{\"fx_cny_per_usd\":\"7.1\"}' WHERE id = 1")
+            connection.execute("UPDATE receipts SET amount = 1000 WHERE sale_id = ?", (sale_id,))
+        self.assertEqual(
+            goods_transfer.approve_transfer(1, 1, transfer_id)["current_amount"], "562.18"
+        )
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                "UPDATE sales SET currency = 'CNY', price_currency = NULL, price_unit = 'KG', "
+                "unit_price = '1', fx_cny_per_usd = NULL WHERE id = ?", (sale_id,),
+            )
+            connection.execute("UPDATE receipts SET amount = 50 WHERE sale_id = ?", (sale_id,))
         goods_transfer.approve_transfer(1, 1, transfer_id, commit=True)
         self.assertEqual(
             sale_manager.list_sales(1)[0]["verified_delivered_weight_kg"], "50"
@@ -4146,6 +4285,48 @@ DATE: 11/5/2026
         )
         self.assertEqual(response.code, 200)
 
+    def test_contract_uses_order_package_unit_when_waybill_unit_is_missing(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                "INSERT INTO suppliers (user_id, short_name, company_name, company_address) "
+                "VALUES (1, 'middle', 'Middle Ltd', 'Middle address')"
+            )
+            connection.executemany(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result, package_unit, intermediary_id)
+                   VALUES (1, '', 1, 1000, 'CIF', '{}', '{}', ?, ?)""",
+                [("BALES", None), ("CARTONS", 1)],
+            )
+        document = db_manager.create_order_related_document(
+            1, 2, "bill.pdf", "application/pdf", b"pdf"
+        )
+        db_manager.update_order_related_analysis(
+            document["id"], 1, 2,
+            {"category": "bill_of_lading", "fields": {
+                "BL_NUMBER": "BL-EMPTY", "PACK_UNIT": "",
+            }},
+        )
+        for order_id, unit, types in (
+            (1, "BALES", ("purchase_contract",)),
+            (2, "CARTONS", ("supplier_intermediary_contract", "intermediary_user_contract")),
+        ):
+            with self.subTest(order_id=order_id):
+                self.assertEqual(
+                    self.request(f"/api/orders/{order_id}/documents/purchase_contract", "POST").code,
+                    201,
+                )
+                for document_type in types:
+                    response = self.request(
+                        f"/api/orders/{order_id}/documents/{document_type}/content"
+                    )
+                    text = " ".join(
+                        page.extract_text() or ""
+                        for page in PdfReader(io.BytesIO(response.read())).pages
+                    )
+                    self.assertIn(f"Packing: In {unit}", " ".join(text.split()))
+
     def test_contract_uses_latest_updated_waybill_package_unit(self):
         self.assertEqual(self.register().code, 201)
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
@@ -4496,6 +4677,81 @@ DATE: 11/5/2026
         )
         self.assertIn(document["id"], waybill["related_document_ids"])
 
+    def test_document_review_saves_valid_fields_without_resending_ocr(self):
+        self.assertEqual(self.register().code, 201)
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        document = db_manager.create_order_related_document(1, 1, "bill.pdf", "application/pdf", b"pdf")
+        recognized_text = "识别内容\n" * 4000
+        db_manager.update_order_related_analysis(document["id"], 1, 1, {
+            "category": "bill_of_lading",
+            "fields": {"BL_NUMBER": "BL-123", "BL_NET_WEIGHT": "25000",
+                       "PACK_NUMBER": "not-a-number", "PACK_UNIT": "BALES"},
+            "text": recognized_text,
+            "validation": {"status": "needs_review", "issues": [
+                {"type": "invalid_format", "field": "PACK_NUMBER"},
+                {"type": "qwen_error", "field": None},
+            ]},
+        })
+        db_manager.update_waybill(1, 1, "BL-123", {
+            "BL_NET_WEIGHT": "100", "PACK_NUMBER": "555",
+        })
+        path = f"/api/orders/1/related-documents/{document['id']}"
+        headers = {"Content-Type": "application/json"}
+        payload = json.dumps({"summary": "已复核"}, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(self.request(path, "PATCH", payload, headers).code, 200)
+        stored = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(stored["recognized_text"], recognized_text)
+        self.assertEqual(stored["summary"], "已复核")
+        self.assertNotIn("PACK_NUMBER", stored["analysis"]["reviewed_fields"])
+        waybill = db_manager.list_waybills(1, 1)[0]
+        self.assertEqual((waybill["BL_NUMBER"], waybill["BL_NET_WEIGHT"]), ("BL-123", "25000"))
+        self.assertEqual(waybill["PACK_NUMBER"], "555")
+        self.assertEqual(stored["analysis"]["validation"]["status"], "needs_review")
+
+    def test_document_review_rejects_resubmitted_ocr_text(self):
+        self.assertEqual(self.register().code, 201)
+        payload = json.dumps({"summary": "", "recognized_text": "not accepted"}).encode()
+        with closing(self.request(
+            "/api/orders/1/related-documents/1", "PATCH", payload,
+            {"Content-Type": "application/json"},
+        )) as response:
+            self.assertEqual(response.code, 400)
+
+    def test_bill_auto_creation_requires_unambiguous_valid_number(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.executemany(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')""",
+                [()] * 5,
+            )
+        for order_id, number, issues in (
+            (1, "BL-123", [{"type": "missing", "field": "PACK_UNIT"}, {"type": "qwen_error", "field": None}]),
+            (2, "", [{"type": "missing", "field": "BL_NUMBER"}]),
+            (3, "invalid!", [{"type": "invalid_format", "field": "BL_NUMBER"}]),
+            (4, "BL-456", [{"type": "conflict", "field": "BL_NUMBER"}]),
+            (5, "BL-123", [{"type": "qwen_error", "field": None}]),
+        ):
+            document = db_manager.create_order_related_document(1, order_id, "bill.pdf", "application/pdf", b"pdf")
+            db_manager.update_order_related_analysis(document["id"], 1, order_id, {
+                "category": "bill_of_lading",
+                "fields": {"BL_NUMBER": number, "PACK_UNIT": "BAD"},
+                "validation": {"status": "needs_review", "issues": issues},
+            })
+        self.assertEqual(db_manager.list_waybills(1, 1)[0]["BL_NUMBER"], "BL-123")
+        self.assertFalse(db_manager.list_waybills(1, 1)[0]["PACK_UNIT"])
+        for order_id in (2, 3, 4, 5):
+            self.assertEqual(db_manager.list_waybills(1, order_id), [])
+        conflict = db_manager.list_order_related_documents(1, 5)[0]
+        self.assertEqual(conflict["analysis"]["waybill_error"], "bl_number_conflict")
+
     def test_validation_review_prevents_automatic_waybill_link(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
             connection.execute(
@@ -4515,6 +4771,31 @@ DATE: 11/5/2026
         self.assertEqual(stored["analysis"]["validation"]["status"], "needs_review")
         db_manager.bind_order_document(1, 1, document["id"], "create", "BL-123")
         self.assertEqual(db_manager.list_waybills(1, 1)[0]["BL_NUMBER"], "BL-123")
+
+    def test_review_bill_does_not_change_an_existing_order_waybill(self):
+        with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:
+            connection.execute(
+                """INSERT INTO orders
+                   (user_id, benchmark_source, quantity_tons, supplier_price_usd_per_ton,
+                    supplier_quote_basis, pricing_inputs, pricing_result)
+                   VALUES (1, '', 1, 1, '', '{}', '{}')"""
+            )
+        original = db_manager.create_order_related_document(1, 1, "first.pdf", "application/pdf", b"pdf")
+        db_manager.update_order_related_analysis(original["id"], 1, 1, {
+            "category": "bill_of_lading",
+            "fields": {"BL_NUMBER": "BL-123", "BL_NET_WEIGHT": "100"},
+        })
+        document = db_manager.create_order_related_document(1, 1, "second.pdf", "application/pdf", b"pdf")
+        db_manager.update_order_related_analysis(document["id"], 1, 1, {
+            "category": "bill_of_lading",
+            "fields": {"BL_NUMBER": "BL-123", "BL_NET_WEIGHT": "999"},
+            "validation": {"status": "needs_review", "issues": [
+                {"type": "qwen_error", "field": None},
+            ]},
+        })
+        self.assertEqual(db_manager.list_waybills(1, 1)[0]["BL_NET_WEIGHT"], "100")
+        pending = db_manager.list_order_related_documents(1, 1)[0]
+        self.assertEqual(pending["binding_status"], "pending")
 
     def test_related_document_uses_checkpointed_workflow(self):
         from workflows import document_graph as workflow
@@ -4541,7 +4822,7 @@ DATE: 11/5/2026
         self.assertEqual(stored["analysis_status"], "complete")
         self.assertEqual(stored["analysis"]["validation"]["status"], "needs_review")
         self.assertTrue(Path(stored["analysis"]["exports"]["json"]).exists())
-        self.assertEqual(db_manager.list_waybills(1, 1), [])
+        self.assertEqual(db_manager.list_waybills(1, 1)[0]["BL_NUMBER"], "TEST1234")
 
     def test_existing_coo_reanalysis_runs_once_and_retains_link(self):
         with closing(sqlite3.connect(db_manager.DATABASE_PATH)) as connection, connection:

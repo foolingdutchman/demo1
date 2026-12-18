@@ -1,7 +1,7 @@
 from contextlib import closing
 from copy import copy
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP, localcontext
 from io import BytesIO
 import json
 from pathlib import Path
@@ -18,6 +18,7 @@ from reportlab.pdfgen import canvas
 
 import db_manager
 from business_managers import sale_manager
+from business_managers.contract_maker import domestic_sale_contract
 from business_managers.contract_maker.purchase_contract import DOCUMENT_FONT
 
 
@@ -56,6 +57,48 @@ def _packages(value):
 def _format_number(value):
     text = format(value, "f")
     return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def add_container_contract_amounts(order, waybills, sales):
+    for waybill in waybills:
+        receipt = waybill.get("warehouse_receipt")
+        if not isinstance(receipt, dict) or not isinstance(receipt.get("containers"), list):
+            continue
+        matching_sales = [
+            sale for sale in sales
+            if any(item.get("bl_number") == waybill.get("BL_NUMBER")
+                   for item in sale.get("waybills", []))
+        ]
+        for entry in receipt["containers"]:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                weight = _weight(entry.get("net_weight"), receipt.get("weight_unit"))
+            except (TransferError, sale_manager.SaleAllocationError):
+                entry["purchase_amount"] = {"error": "invalid_weight"}
+                entry["sales_amounts"] = {
+                    str(sale["id"]): {"error": "invalid_weight"} for sale in matching_sales
+                }
+                continue
+            with localcontext() as context:
+                context.prec = 100
+                try:
+                    price = domestic_sale_contract._decimal(order.get("supplier_price_usd_per_ton"))
+                    amount = (weight * price / Decimal(1000)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    entry["purchase_amount"] = {"amount": format(amount, "f"), "currency": "USD"}
+                except (domestic_sale_contract.SaleContractGenerationError, ArithmeticError):
+                    entry["purchase_amount"] = {"error": "invalid_price"}
+                sale_amounts = {}
+                for sale in matching_sales:
+                    try:
+                        cny_per_kg, _, _ = domestic_sale_contract._contract_prices_per_kg(sale, order)
+                        amount = (weight * cny_per_kg).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                        sale_amounts[str(sale["id"])] = {"amount": format(amount, "f"), "currency": "CNY"}
+                    except domestic_sale_contract.SaleContractExchangeRateError:
+                        sale_amounts[str(sale["id"])] = {"error": "invalid_exchange_rate"}
+                    except (domestic_sale_contract.SaleContractGenerationError, ArithmeticError):
+                        sale_amounts[str(sale["id"])] = {"error": "invalid_price"}
+                entry["sales_amounts"] = sale_amounts
 
 
 def _render_pdf(values):
@@ -349,7 +392,7 @@ def approve_transfer(user_id, order_id, transfer_id, commit=False):
         connection.execute("BEGIN IMMEDIATE")
         connection.row_factory = sqlite3.Row
         transfer = connection.execute(
-            """SELECT g.*, s.unit_price, s.price_currency, s.currency, s.price_unit,
+            """SELECT g.*, s.unit_price, s.price_currency, s.currency, s.price_unit, s.fx_cny_per_usd,
                       s.product, o.pricing_inputs
                FROM goods_transfers g JOIN sales s ON s.id = g.sale_id
                JOIN orders o ON o.id = g.order_id
@@ -367,7 +410,9 @@ def approve_transfer(user_id, order_id, transfer_id, commit=False):
         if product == "cotton" or "棉" in product:
             try:
                 pricing_inputs = json.loads(transfer["pricing_inputs"] or "{}")
-                exchange_rate = Decimal(str(pricing_inputs["fx_cny_per_usd"]))
+                exchange_rate = Decimal(str(transfer["fx_cny_per_usd"] or pricing_inputs["fx_cny_per_usd"]))
+                if not exchange_rate.is_finite() or exchange_rate <= 0:
+                    raise ValueError("Invalid exchange rate")
             except (KeyError, TypeError, ValueError, ArithmeticError, json.JSONDecodeError):
                 if price_currency != "CNY":
                     raise TransferApprovalError(

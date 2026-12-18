@@ -1,5 +1,6 @@
 import json
 import re
+import math
 
 import db_manager
 from business_managers import quotation_manager
@@ -63,6 +64,10 @@ def validate_order(fields, allow_quotation_id):
         raise ValueError("Invalid package unit")
     if not pricing["quantity_tons"].strip() or not pricing["supplier_quote_usd_per_ton"].strip():
         raise ValueError("Quantity and supplier price are required")
+    if pricing["fx_cny_per_usd"].strip():
+        rate = float(pricing["fx_cny_per_usd"])
+        if not math.isfinite(rate) or rate <= 0:
+            raise ValueError("Invalid exchange rate")
     hidden_pricing_available = (
         pricing["domestic_benchmark_cny_per_ton"].strip()
         and pricing["fx_cny_per_usd"].strip()

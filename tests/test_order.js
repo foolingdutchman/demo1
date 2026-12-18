@@ -177,7 +177,8 @@ test("order page locks an existing quote and converts the supplier price", async
 	const find = (fields, name) =>
 		fields.find((field) => field.children[0].textContent === name).children[1];
 	const pricing = elements.get("order-pricing-fields").children;
-	assert.equal(pricing.length, 3);
+	assert.equal(pricing.length, 4);
+	assert.equal(find(pricing, "market.sudan_fx_label").value, "6.7");
 	const quantity = find(pricing, "order.quantity_required");
 	let netWeight = find(quoteFields, "market.cotton_column.net_weight_tons");
 	quantity.value = "33";
@@ -338,6 +339,7 @@ test("order list redirects to login and returns after authentication", async () 
 				t(key) { return key; },
 				setNotice(message) { if (message) throw new Error(message); },
 				async api(url) {
+					if (url === "/api/usd-cny-rate") return { usd_cny: 6.7195 };
 					if (url === "/api/suppliers") {
 						return { suppliers: [] };
 					}
@@ -359,6 +361,8 @@ test("order list redirects to login and returns after authentication", async () 
 		assert.equal(quoteDate.readOnly, false);
 		assert.equal(elements.get("order-delivery-date").value, "2026-12-10");
 		assert.equal(elements.get("order-package-unit").value, "CASES");
+		assert.equal(elements.get("order-pricing-fields").children
+			.find((field) => field.children[0].textContent === "market.sudan_fx_label").children[1].value, "6.7195");
 		const supplierPrice = elements.get("order-pricing-fields").children
 			.find((field) => field.children[0].textContent === "order.price_required").children[1];
 		assert.equal(supplierPrice.value, "50");

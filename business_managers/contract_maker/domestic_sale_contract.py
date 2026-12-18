@@ -41,6 +41,10 @@ class SaleContractGenerationError(ValueError):
     pass
 
 
+class SaleContractExchangeRateError(SaleContractGenerationError):
+    pass
+
+
 def _decimal(value):
     try:
         number = Decimal(str(value))
@@ -131,30 +135,30 @@ def _product_type(sale, order):
     return ""
 
 
-def build_sale_contract_context(sale, order, profile=None):
-    profile = profile or {}
-    product_type = _product_type(sale, order)
-    is_cotton = product_type == "cotton"
-    quantity_unit = sale.get("quantity_unit") or sale.get("price_unit")
+def _contract_prices_per_kg(sale, order):
+    is_cotton = _product_type(sale, order) == "cotton"
     price_unit = sale.get("price_unit")
-    if quantity_unit not in WEIGHT_IN_KG or price_unit not in WEIGHT_IN_KG:
+    if price_unit not in WEIGHT_IN_KG:
         raise SaleContractGenerationError("Unsupported contract unit")
-    quantity = _decimal(sale.get("quantity"))
     unit_price = _decimal(sale.get("unit_price"))
-    quantity_kg = quantity * WEIGHT_IN_KG[quantity_unit]
     price_currency = sale.get("price_currency") or sale.get("currency")
     pricing_inputs = order.get("pricing_inputs") or {}
-    exchange_rate_value = pricing_inputs.get("fx_cny_per_usd")
-    exchange_rate = Decimal(str(exchange_rate_value)) if exchange_rate_value not in (None, "") else None
+    exchange_rate_value = sale.get("fx_cny_per_usd") or pricing_inputs.get("fx_cny_per_usd")
+    try:
+        exchange_rate = Decimal(str(exchange_rate_value)) if exchange_rate_value not in (None, "") else None
+    except (InvalidOperation, ValueError, TypeError) as error:
+        raise SaleContractExchangeRateError("Invalid exchange rate") from error
     if exchange_rate is not None and (not exchange_rate.is_finite() or exchange_rate <= 0):
-        raise SaleContractGenerationError("Invalid exchange rate")
+        raise SaleContractExchangeRateError("Invalid exchange rate")
 
     if price_currency == "USC":
         usd_per_kg = unit_price / Decimal(100) / WEIGHT_IN_KG[price_unit]
     elif price_currency == "USD":
         usd_per_kg = unit_price / WEIGHT_IN_KG[price_unit]
-    else:
+    elif price_currency == "CNY":
         usd_per_kg = None
+    else:
+        raise SaleContractGenerationError("Unsupported contract currency")
 
     if price_currency == "CNY":
         cny_per_kg = unit_price / WEIGHT_IN_KG[price_unit]
@@ -163,16 +167,30 @@ def build_sale_contract_context(sale, order, profile=None):
     else:
         cny_per_kg = None
 
+    if cny_per_kg is None:
+        raise SaleContractExchangeRateError("Exchange rate is required for the sales contract")
     if usd_per_kg is None:
         if cny_per_kg is None or exchange_rate is None:
             if is_cotton:
-                raise SaleContractGenerationError("Exchange rate is required for the sales contract")
+                raise SaleContractExchangeRateError("Exchange rate is required for the sales contract")
             usd_per_kg = Decimal(0)
         else:
             usd_per_kg = cny_per_kg / exchange_rate
     if exchange_rate is None and is_cotton and price_currency == "CNY":
-        raise SaleContractGenerationError("Exchange rate is required for the sales contract")
+        raise SaleContractExchangeRateError("Exchange rate is required for the sales contract")
+    return cny_per_kg, usd_per_kg, exchange_rate
 
+
+def build_sale_contract_context(sale, order, profile=None):
+    profile = profile or {}
+    product_type = _product_type(sale, order)
+    is_cotton = product_type == "cotton"
+    quantity_unit = sale.get("quantity_unit") or sale.get("price_unit")
+    if quantity_unit not in WEIGHT_IN_KG:
+        raise SaleContractGenerationError("Unsupported contract unit")
+    quantity = _decimal(sale.get("quantity"))
+    quantity_kg = quantity * WEIGHT_IN_KG[quantity_unit]
+    cny_per_kg, usd_per_kg, exchange_rate = _contract_prices_per_kg(sale, order)
     cny_per_mt = cny_per_kg * WEIGHT_IN_KG["MT"]
     cny_total = cny_per_kg * quantity_kg
     seller_name = _text(sale.get("seller_name"))

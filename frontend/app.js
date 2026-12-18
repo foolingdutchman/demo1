@@ -1746,6 +1746,21 @@ async function selectMailAttachmentOrder(endpoint, attachment, refresh = loadAss
 	}
 }
 
+function formatContainerContractAmount(value) {
+	if (!value) return App.t("warehouse_receipt.amount_missing");
+	if (value.error) return App.t(`warehouse_receipt.amount_${value.error}`);
+	return `${value.amount} ${value.currency}`;
+}
+
+function containerOutboundStatus(waybill, entry) {
+	if (!Array.isArray(waybill.outbound_containers)
+		|| typeof entry.container_number !== "string" || !entry.container_number.trim()) {
+		return App.t("transfer.outbound_unknown");
+	}
+	return App.t(waybill.outbound_containers.includes(entry.container_number)
+		? "transfer.outbound" : "transfer.not_outbound");
+}
+
 function setupTransferSelection(section, table, waybill, orderId, onSaved, next, mode = "transfer", saleId = null) {
 	const entries = waybill.warehouse_receipt?.containers || [];
 	const outbound = waybill.outbound_containers || [];

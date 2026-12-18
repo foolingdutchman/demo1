@@ -310,6 +310,8 @@ async function initOrderDetailPage() {
 				["package_count", "warehouse_receipt.package_count"],
 				["package_variance", "warehouse_receipt.package_variance"],
 				["net_weight_variance", "warehouse_receipt.net_weight_variance"],
+				["purchase_amount", "warehouse_receipt.payable_amount"],
+				["outbound_status", "warehouse_receipt.outbound_status"],
 			];
 			for (const [, label] of columns) {
 				const th = document.createElement("th");
@@ -322,7 +324,13 @@ async function initOrderDetailPage() {
 				const tr = document.createElement("tr");
 				for (const [field] of columns) {
 					const td = document.createElement("td");
-					td.textContent = entry[field] ?? "—";
+					if (field === "purchase_amount") {
+						td.textContent = formatContainerContractAmount(entry.purchase_amount);
+					} else if (field === "outbound_status") {
+						td.textContent = containerOutboundStatus(row, entry);
+					} else {
+						td.textContent = entry[field] ?? "—";
+					}
 					tr.append(td);
 				}
 				tbody.append(tr);

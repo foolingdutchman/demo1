@@ -120,7 +120,8 @@ def _render_documents(sale, order, waybill, receipt, selected, invoice_no, invoi
         if price_currency != "CNY":
             try:
                 exchange_rate = Decimal(str(
-                    sales_profit_inputs.get("fx_cny_per_usd")
+                    sale.get("fx_cny_per_usd")
+                    or sales_profit_inputs.get("fx_cny_per_usd")
                     or pricing_inputs["fx_cny_per_usd"]
                 ))
             except (KeyError, ArithmeticError, TypeError, ValueError):
