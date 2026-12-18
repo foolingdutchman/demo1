@@ -13,7 +13,7 @@ from business_managers.contract_maker import domestic_sale_contract, import_invo
 from business_managers.contract_maker.purchase_contract import _contract_abbreviation, _contract_date_code
 
 
-TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
+TEMPLATE_DIR = Path(__file__).resolve().parent.parent.parent / "templates"
 
 
 class SaleInvoiceError(ValueError):

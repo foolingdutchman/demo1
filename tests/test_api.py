@@ -23,7 +23,7 @@ import api_server
 import db_manager
 from fastapi_app.app import app
 from business_managers import goods_transfer
-from business_managers import sale_invoice
+from business_managers.contract_maker import sale_invoice
 from business_managers import receipt_manager
 import docs_analysis.excel_analysis as excel_analysis
 import docs_analysis.image_analysis as image_analysis

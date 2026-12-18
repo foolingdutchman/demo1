@@ -4,8 +4,8 @@ import unittest
 from pypdf import PdfReader
 from pypdf.generic import ContentStream
 
-from business_managers.contract_maker import domestic_sale_contract
-from business_managers import goods_transfer, sale_invoice
+from business_managers.contract_maker import domestic_sale_contract, sale_invoice
+from business_managers import goods_transfer
 
 
 class DomesticSaleContractTests(unittest.TestCase):

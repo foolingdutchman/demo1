@@ -13,6 +13,7 @@ from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
 import api_server
+from business_managers.contract_maker import sale_invoice
 import db_manager
 from business_managers import (
     goods_transfer,
@@ -21,7 +22,6 @@ from business_managers import (
     order_progress,
     outcall_api,
     receipt_manager,
-    sale_invoice,
     sale_manager,
 )
 import business_managers.contract_maker.domestic_sale_contract as domestic_sale_contract
